@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::buffer::TextBuffer;
-use crate::markdown::{ParsedDocument, parse};
+use crate::markdown::{ParsedDocument, parse, parse_provisional};
 use crate::selection::Selection;
 use crate::transaction::{AppliedTransaction, Edit, EditKind, Transaction, apply};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
     #[default]
-    Wysiwyg,
+    Projection,
     Source,
 }
 
@@ -20,15 +20,15 @@ impl ViewMode {
     #[must_use]
     pub fn toggled(self) -> Self {
         match self {
-            Self::Wysiwyg => Self::Source,
-            Self::Source => Self::Wysiwyg,
+            Self::Projection => Self::Source,
+            Self::Source => Self::Projection,
         }
     }
 
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Wysiwyg => "Write",
+            Self::Projection => "Projection",
             Self::Source => "Source",
         }
     }
@@ -65,6 +65,9 @@ pub struct Document {
     redo: Vec<HistoryEntry>,
     parsed: ParsedDocument,
     parsed_revision: u64,
+    /// The line that is not allowed to act as structure while it is typed.
+    typing_line: Option<usize>,
+    parsed_typing: Option<usize>,
     last_edit_at: Instant,
     history_limit: usize,
 }
@@ -88,7 +91,7 @@ impl Document {
         Self {
             buffer: TextBuffer::new(""),
             selection: Selection::caret(0),
-            mode: ViewMode::Wysiwyg,
+            mode: ViewMode::Projection,
             path: None,
             revision: 0,
             saved_text: String::new(),
@@ -97,6 +100,8 @@ impl Document {
             redo: Vec::new(),
             parsed,
             parsed_revision: 0,
+            typing_line: None,
+            parsed_typing: None,
             last_edit_at: Instant::now() - Duration::from_secs(10),
             history_limit: 200,
         }
@@ -109,7 +114,7 @@ impl Document {
         Self {
             buffer: TextBuffer::new(text),
             selection: Selection::caret(initial),
-            mode: ViewMode::Wysiwyg,
+            mode: ViewMode::Projection,
             path: None,
             revision: 0,
             saved_text: text.to_owned(),
@@ -118,6 +123,8 @@ impl Document {
             redo: Vec::new(),
             parsed,
             parsed_revision: 0,
+            typing_line: None,
+            parsed_typing: None,
             last_edit_at: Instant::now() - Duration::from_secs(10),
             history_limit: 200,
         }
@@ -212,10 +219,12 @@ impl Document {
 
     pub fn set_mode(&mut self, mode: ViewMode) {
         self.mode = mode;
+        self.typing_line = None;
     }
 
     pub fn toggle_mode(&mut self) {
         self.mode = self.mode.toggled();
+        self.typing_line = None;
     }
 
     #[must_use]
@@ -228,11 +237,41 @@ impl Document {
         self.buffer.is_empty()
     }
 
+    /// The line that is read as literal text while it is being typed.
+    #[must_use]
+    pub fn typing_line(&self) -> Option<usize> {
+        self.typing_line
+    }
+
+    /// Keep `line` (a line start) out of the block structure until the caller
+    /// commits it. Pass `None` to commit.
+    ///
+    /// The offset is normalised to a line start inside the document; anything
+    /// else is treated as `None`.
+    pub fn set_typing_line(&mut self, line: Option<usize>) {
+        let text = self.buffer.as_str();
+        self.typing_line = line.filter(|&at| {
+            at < text.len().max(1)
+                && at <= text.len()
+                && text.is_char_boundary(at)
+                && (at == 0 || text[..at].ends_with('\n'))
+        });
+    }
+
     #[must_use]
     pub fn parsed(&mut self) -> &ParsedDocument {
-        if self.parsed_revision != self.revision {
-            self.parsed = parse(&self.buffer.as_str());
+        let typing = self.typing_line.filter(|&at| {
+            let text = self.buffer.as_str();
+            at <= text.len() && text.is_char_boundary(at) && (at == 0 || text[..at].ends_with('\n'))
+        });
+        if self.parsed_revision != self.revision || self.parsed_typing != typing {
+            let text = self.buffer.as_str();
+            self.parsed = match typing {
+                Some(line) => parse_provisional(&text, line),
+                None => parse(&text),
+            };
             self.parsed_revision = self.revision;
+            self.parsed_typing = typing;
         }
         &self.parsed
     }
@@ -412,6 +451,7 @@ impl Document {
         let Some(entry) = self.undo.pop() else {
             return false;
         };
+        self.typing_line = None;
         self.buffer.reset(&entry.before);
         let text = self.buffer.as_str();
         self.selection = entry.selection_before.clamped(&text);
@@ -425,6 +465,7 @@ impl Document {
         let Some(entry) = self.redo.pop() else {
             return false;
         };
+        self.typing_line = None;
         self.buffer.reset(&entry.after);
         let text = self.buffer.as_str();
         self.selection = entry.selection_after.clamped(&text);
@@ -436,6 +477,7 @@ impl Document {
 
     /// Replace the entire document, e.g. after a reload. This is one undo step.
     pub fn reset_text(&mut self, text: &str, selection: Selection) {
+        self.typing_line = None;
         let before = self.buffer.as_str();
         let selection_before = self.selection;
         if before == text {
@@ -576,6 +618,31 @@ Start writing. Everything you type is Markdown, byte for byte.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typing_line_is_read_as_text_until_committed() {
+        let md = "```\na\n```\n\n```\n\n```js\nb\n```\n";
+        let line = md.find("\n\n```\n\n").expect("typed fence") + 2;
+        let mut doc = Document::from_text(md);
+        assert_eq!(doc.parsed().blocks.len(), 2);
+
+        doc.set_typing_line(Some(line));
+        assert_eq!(doc.typing_line(), Some(line));
+        assert_eq!(doc.parsed().blocks.len(), 3);
+        assert_eq!(doc.parsed().blocks[1].plain_text(), "```");
+
+        doc.set_typing_line(None);
+        assert_eq!(doc.parsed().blocks.len(), 2);
+    }
+
+    #[test]
+    fn a_typing_line_that_is_not_a_line_start_is_ignored() {
+        let mut doc = Document::from_text("```\na\n```\n");
+        doc.set_typing_line(Some(1));
+        assert_eq!(doc.typing_line(), None);
+        doc.set_typing_line(Some(999));
+        assert_eq!(doc.typing_line(), None);
+    }
 
     #[test]
     fn typing_coalesces_and_undoes_as_a_group() {

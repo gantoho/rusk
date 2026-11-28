@@ -6,12 +6,16 @@
 
 mod blocks;
 mod inline;
+mod literal;
 
 pub use blocks::{
     Block, BlockKind, CodeBlockInfo, ImageInfo, InlineMarker, InlineStyle, InlineToken, ListKind,
     ListMarker, MarkerKind, OutlineItem, ParsedDocument, Prefix, PrefixKind, TableCell, TableData,
-    TableRowData, TokenKind, parse,
+    TableRowData, TokenKind, parse, parse_provisional,
 };
+
+/// Column alignment of a GFM table, re-exported for renderers.
+pub use pulldown_cmark::Alignment;
 
 /// Render canonical Markdown to HTML for export. Inline HTML is passed through
 /// by pulldown-cmark, matching the editor's source-first philosophy.

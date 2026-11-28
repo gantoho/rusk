@@ -33,4 +33,4 @@ jobs:
         run: cargo test --workspace
 
       - name: Release build
-        run: cargo build --release -p rusk-app
+        run: cargo build --release -p app

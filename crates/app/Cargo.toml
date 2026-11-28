@@ -1,0 +1,21 @@
+[package]
+name = "app"
+description = "Rusk — a native, source-first Markdown editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rusk"
+path = "src/main.rs"
+
+[dependencies]
+core.workspace = true
+iced = { version = "0.14", features = ["advanced", "image-without-codecs"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+muda = { version = "0.22", default-features = false }

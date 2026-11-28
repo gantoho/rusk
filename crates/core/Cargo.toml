@@ -1,6 +1,6 @@
 [package]
-name = "rusk-core"
-description = "Source-of-truth Markdown document model, transactions, and projection engine for Rusk"
+name = "core"
+description = "Rusk document core: source-of-truth Markdown model, transactions, and projection engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

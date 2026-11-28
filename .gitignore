@@ -20,6 +20,7 @@
 *.suo
 *.user
 .history/
+.dsh/
 
 # OS metadata
 .DS_Store

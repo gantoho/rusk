@@ -6,6 +6,7 @@
 pub mod buffer;
 pub mod document;
 pub mod markdown;
+pub mod nodes;
 pub mod projection;
 pub mod selection;
 pub mod transaction;

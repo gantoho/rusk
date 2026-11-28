@@ -250,7 +250,7 @@ impl InlineCollector {
 
     pub fn footnote(&mut self, label: &str, range: Range<usize>) {
         self.push_token(InlineToken {
-            text: format!("[^{label}]"),
+            text: footnote_label(label),
             source: range,
             style: InlineStyle {
                 footnote: true,
@@ -303,6 +303,20 @@ impl InlineCollector {
     ) {
         self.finish_image_alt();
         (self.tokens, self.markers, self.image)
+    }
+}
+
+/// Render a footnote label without its source marker: numbers become
+/// superscript digits, anything else is shown in brackets.
+fn footnote_label(label: &str) -> String {
+    const SUPERSCRIPT: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    if !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()) {
+        label
+            .bytes()
+            .map(|byte| SUPERSCRIPT[(byte - b'0') as usize])
+            .collect()
+    } else {
+        format!("[{label}]")
     }
 }
 

@@ -150,17 +150,29 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
-/// Reveal syntax when the caret/selection is *inside* the construct. Callers
-/// additionally reveal at both outer boundaries for inline constructs, where
-/// a hidden marker still represents a real caret stop.
+/// Whether the selection reveals a construct's delimiters.
+///
+/// The caret must be *strictly* inside the construct (or a selection must
+/// overlap it). The construct's two outer edges are rendered-side positions:
+/// a hidden marker has no visual width, so the caret sitting just before or just
+/// after a construct is outside it. Every layer — projection, hit testing,
+/// stepping, deletion — uses this one predicate.
+#[must_use]
+pub fn reveals(selection: Selection, outer: &Range<usize>) -> bool {
+    if selection.is_caret() {
+        outer.start < selection.head && selection.head < outer.end
+    } else {
+        selection.start() < outer.end && outer.start < selection.end()
+    }
+}
+
+/// Reveal syntax when the caret/selection is inside the construct, including a
+/// caret placed inside one of the delimiter runs itself.
 fn construct_revealed(reveal: Selection, outer: &Range<usize>, marker: &Range<usize>) -> bool {
     if marker.start < reveal.head && reveal.head < marker.end {
         return true;
     }
-    if reveal.is_caret() {
-        return outer.start < reveal.head && reveal.head < outer.end;
-    }
-    reveal.start() < outer.end && outer.start < reveal.end()
+    reveals(reveal, outer)
 }
 
 #[derive(Clone, Debug)]
@@ -174,25 +186,13 @@ struct Piece {
 
 /// Build the display projection for a block.
 ///
-/// `reveal` is the current selection. Syntax markers whose construct touches
+/// `reveal` is the current selection. Syntax markers whose construct contains
 /// the caret/selection are shown in a dim syntax style; otherwise they are
-/// omitted entirely.
+/// omitted entirely. This is a pure function of `(block, selection)`: there is
+/// no "the user is typing" state, because a freshly typed closing delimiter
+/// leaves the caret outside the construct and therefore renders immediately.
 #[must_use]
 pub fn project(block: &Block, source: &str, reveal: Selection) -> Projection {
-    project_with_completion(block, source, reveal, false)
-}
-
-/// Like [`project`], but a completed inline construct is rendered without its
-/// delimiters even while the caret is inside it. This is used right after the
-/// user types the closing marker; moving the caret or clicking returns to the
-/// normal editing projection.
-#[must_use]
-pub fn project_with_completion(
-    block: &Block,
-    source: &str,
-    reveal: Selection,
-    hide_completed: bool,
-) -> Projection {
     let mut pieces: Vec<Piece> = Vec::new();
 
     for token in &block.tokens {
@@ -217,26 +217,7 @@ pub fn project_with_completion(
     }
 
     for marker in &block.markers {
-        // Both edges of an inline construct are real caret positions even
-        // though the marker bytes are hidden. Reveal there as well as inside,
-        // otherwise the same invisible boundary behaves differently depending
-        // on whether the caret arrived from the left or the right.
-        let closed = hide_completed
-            && block.markers.iter().any(|other| {
-                other.outer == marker.outer && other.range.start == marker.outer.start
-            })
-            && block
-                .markers
-                .iter()
-                .any(|other| other.outer == marker.outer && other.range.end == marker.outer.end);
-        let at_construct_boundary = reveal.is_caret()
-            && (reveal.head == marker.outer.start || reveal.head == marker.outer.end);
-        let touched = if closed {
-            false
-        } else {
-            at_construct_boundary || construct_revealed(reveal, &marker.outer, &marker.range)
-        };
-        if !touched {
+        if !construct_revealed(reveal, &marker.outer, &marker.range) {
             continue;
         }
         let raw = &source[marker.range.clone()];
@@ -255,12 +236,15 @@ pub fn project_with_completion(
         });
     }
 
-    // Headings reveal their hashes while the caret is in the heading.
+    // A heading reveals its hashes while the caret is inside the heading's own
+    // text. The block range ends after the line's newline, so it cannot be used
+    // as the bound: a caret at the start of the next paragraph would otherwise
+    // reveal the heading above it.
     let heading_touched = block.heading_level().is_some()
         && if reveal.is_caret() {
-            block.range.start <= reveal.head && reveal.head <= block.range.end
+            block.range.start < reveal.head && reveal.head <= block.content.end
         } else {
-            reveal.start() <= block.range.end && block.range.start <= reveal.end()
+            reveal.start() <= block.content.end && block.range.start < reveal.end()
         };
     if heading_touched {
         for prefix in &block.prefix {
@@ -357,13 +341,14 @@ mod tests {
     }
 
     #[test]
-    fn completed_inline_renders_immediately_when_requested() {
+    fn completed_inline_renders_when_the_caret_is_just_past_it() {
         let md = "A **bold** word";
         let doc = parse(md);
-        let editing = project_with_completion(&doc.blocks[0], md, Selection::caret(5), false);
-        assert_eq!(editing.text, "A **bold** word");
-        let rendered = project_with_completion(&doc.blocks[0], md, Selection::caret(5), true);
-        assert_eq!(rendered.text, "A bold word");
+        // Typing the closing `**` leaves the caret at the construct's outer
+        // edge; that is outside, so the construct renders immediately.
+        let p = project(&doc.blocks[0], md, Selection::caret(10));
+        assert_eq!(p.text, "A bold word");
+        assert_eq!(p.source_to_display(10, true), 6);
     }
 
     #[test]
@@ -372,6 +357,20 @@ mod tests {
         let doc = parse(md);
         let p = project(&doc.blocks[0], md, Selection::caret(5));
         assert_eq!(p.text, "A **bold** word");
+    }
+
+    #[test]
+    fn construct_edges_stay_rendered() {
+        let md = "A **bold** word";
+        let doc = parse(md);
+        for head in [2, 10] {
+            let p = project(&doc.blocks[0], md, Selection::caret(head));
+            assert_eq!(p.text, "A bold word", "outer edge {head} keeps it rendered");
+        }
+        for head in [4, 8] {
+            let p = project(&doc.blocks[0], md, Selection::caret(head));
+            assert_eq!(p.text, "A **bold** word", "content edge {head} reveals");
+        }
     }
 
     #[test]
@@ -384,29 +383,29 @@ mod tests {
     }
 
     #[test]
-    fn link_reveals_at_both_boundaries() {
+    fn link_reveals_inside_its_text_but_not_at_its_outer_edges() {
         let md = "[Rusk](https://example.com) is here";
         let doc = parse(md);
         for head in [0, 27] {
             let p = project(&doc.blocks[0], md, Selection::caret(head));
-            assert_eq!(p.text, md, "boundary {head}");
+            assert_eq!(p.text, "Rusk is here", "outer edge {head}");
         }
+        let p = project(&doc.blocks[0], md, Selection::caret(3));
+        assert_eq!(p.text, md);
     }
 
     #[test]
-    fn italic_marker_reveals_at_its_opening_boundary() {
+    fn italic_marker_reveals_inside_its_content() {
         let md = "A *italic* word";
         let doc = parse(md);
-        let p = project(&doc.blocks[0], md, Selection::caret(2));
-        assert_eq!(p.text, "A *italic* word");
-    }
-
-    #[test]
-    fn italic_marker_reveals_at_its_closing_boundary() {
-        let md = "A *italic* word";
-        let doc = parse(md);
-        let p = project(&doc.blocks[0], md, Selection::caret(10));
-        assert_eq!(p.text, "A *italic* word");
+        for head in [3, 9] {
+            let p = project(&doc.blocks[0], md, Selection::caret(head));
+            assert_eq!(p.text, "A *italic* word", "content edge {head}");
+        }
+        for head in [2, 10] {
+            let p = project(&doc.blocks[0], md, Selection::caret(head));
+            assert_eq!(p.text, "A italic word", "outer edge {head}");
+        }
     }
 
     #[test]
@@ -427,13 +426,21 @@ mod tests {
     }
 
     #[test]
-    fn heading_marker_reveals_at_its_block_boundaries() {
+    fn heading_is_rendered_from_its_block_start() {
         let md = "# Title";
         let doc = parse(md);
-        for head in [0, 7] {
-            let p = project(&doc.blocks[0], md, Selection::caret(head));
-            assert_eq!(p.text, "# Title", "boundary {head}");
-        }
+        let p = project(&doc.blocks[0], md, Selection::caret(0));
+        assert_eq!(p.text, "Title");
+        let p = project(&doc.blocks[0], md, Selection::caret(7));
+        assert_eq!(p.text, "# Title");
+    }
+
+    #[test]
+    fn heading_does_not_reveal_from_the_line_below() {
+        let md = "# Title\nbody\n";
+        let doc = parse(md);
+        let p = project(&doc.blocks[0], md, Selection::caret(8));
+        assert_eq!(p.text, "Title", "the next paragraph must not reveal it");
     }
 
     #[test]

@@ -127,12 +127,27 @@ pub enum BlockKind {
     Table,
     Html,
     Image(ImageInfo),
+    /// A YAML front-matter block at the start of the document.
+    FrontMatter,
 }
 
 #[derive(Clone, Debug)]
 pub struct TableCell {
     pub range: Range<usize>,
     pub text: String,
+    /// Styled runs of `text`, mapped back to their source bytes. Tables hide
+    /// their row syntax, so a cell's inline markup (`**a**`) would otherwise
+    /// lose both its style and its caret mapping.
+    pub spans: Vec<CellSpan>,
+}
+
+/// One styled run inside a table cell.
+#[derive(Clone, Debug)]
+pub struct CellSpan {
+    pub source: Range<usize>,
+    pub text: String,
+    pub style: InlineStyle,
+    pub atomic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +290,71 @@ struct ListContext {
 struct CellBuilder {
     range: Range<usize>,
     text: String,
+    spans: Vec<CellSpan>,
+    style: InlineStyle,
+    style_stack: Vec<InlineStyle>,
+}
+
+impl CellBuilder {
+    fn push_style(&mut self, set: impl FnOnce(&mut InlineStyle)) {
+        self.style_stack.push(self.style);
+        set(&mut self.style);
+    }
+
+    fn pop_style(&mut self) {
+        if let Some(previous) = self.style_stack.pop() {
+            self.style = previous;
+        }
+    }
+
+    fn span(&mut self, text: &str, source: Range<usize>, style: InlineStyle, atomic: bool) {
+        self.text.push_str(text);
+        self.spans.push(CellSpan {
+            source,
+            text: text.to_owned(),
+            style,
+            atomic,
+        });
+    }
+}
+
+/// Trim the whitespace the parser leaves at a cell's edges, keeping the styled
+/// spans and their source ranges aligned with the trimmed text.
+fn trim_cell_spans(spans: &mut Vec<CellSpan>) {
+    while spans
+        .first()
+        .is_some_and(|span| span.text.trim_start().is_empty())
+    {
+        spans.remove(0);
+    }
+    if let Some(first) = spans.first_mut() {
+        let trimmed = first.text.trim_start();
+        let cut = first.text.len() - trimmed.len();
+        if cut > 0 {
+            if first.source.len() == first.text.len() {
+                first.source.start += cut;
+            }
+            first.text = trimmed.to_owned();
+            first.atomic = true;
+        }
+    }
+    while spans
+        .last()
+        .is_some_and(|span| span.text.trim_end().is_empty())
+    {
+        spans.pop();
+    }
+    if let Some(last) = spans.last_mut() {
+        let trimmed = last.text.trim_end();
+        let cut = last.text.len() - trimmed.len();
+        if cut > 0 {
+            if last.source.len() == last.text.len() {
+                last.source.end -= cut;
+            }
+            last.text = trimmed.to_owned();
+            last.atomic = true;
+        }
+    }
 }
 
 struct Builder {
@@ -338,8 +418,204 @@ impl Builder {
 /// Parse the source into blocks. This is intentionally a full reparse: a
 /// typical note parses in well under a millisecond, and a single code path is
 /// much easier to keep correct than an incremental parser.
+///
+/// The result is the *reading* of the document, not raw CommonMark: block
+/// markers that are still missing their declaration key are literal text, and a
+/// fence without a closer never becomes code. See [`super::literal`] for the
+/// rules and the reasoning.
 #[must_use]
 pub fn parse(source: &str) -> ParsedDocument {
+    let blocks = parse_literal(source, &[]);
+    document_of(with_front_matter(source, blocks))
+}
+
+/// Split a leading YAML front-matter block out of the document.
+///
+/// Pulldown has no notion of front matter: it reads the opening `---` as a
+/// thematic break and the closing one as a setext underline, which would turn
+/// the YAML into a stray heading. The lines are therefore carved out of the
+/// parse result and become a single [`BlockKind::FrontMatter`] block, which
+/// renders as a code card and stays editable like any other line.
+fn with_front_matter(source: &str, mut blocks: Vec<Block>) -> Vec<Block> {
+    let Some(range) = front_matter_range(source) else {
+        return blocks;
+    };
+    blocks.retain(|block| block.range.end <= range.start || block.range.start >= range.end);
+    blocks.insert(0, front_matter_block(range));
+    blocks
+}
+
+/// The byte range of the front-matter block, including its closing delimiter
+/// line and newline.
+fn front_matter_range(source: &str) -> Option<Range<usize>> {
+    let first_end = source.find('\n').map_or(source.len(), |offset| offset + 1);
+    if source[..first_end].trim_end_matches(['\n', '\r']).trim() != "---" {
+        return None;
+    }
+
+    let mut offset = first_end;
+    while offset < source.len() {
+        let end = source[offset..]
+            .find('\n')
+            .map_or(source.len(), |index| offset + index + 1);
+        let text = source[offset..end].trim_end_matches(['\n', '\r']).trim();
+        if text == "---" || text == "..." {
+            return Some(0..end);
+        }
+        offset = end;
+    }
+    None
+}
+
+fn front_matter_block(range: Range<usize>) -> Block {
+    Block {
+        kind: BlockKind::FrontMatter,
+        range: range.clone(),
+        content: range,
+        prefix: Vec::new(),
+        quote_depth: 0,
+        list_depth: 0,
+        list_marker: None,
+        line: 0,
+        tokens: Vec::new(),
+        markers: Vec::new(),
+        table: None,
+        image: None,
+    }
+}
+
+/// Parse with one line read as literal text, as if it were not structure at all.
+///
+/// This is what keeps a block marker that is still being typed from reshaping
+/// its neighbours: a ` ``` ` line being typed must not close the block above or
+/// steal the closer of the block below, so while the caret sits on it the line
+/// is masked out of the structure. The mask keeps every byte offset valid, and
+/// the displayed text is read back from the real source, so the line looks like
+/// plain text in exactly the place it has.
+///
+/// `line_start` must be a line start; anything else is ignored.
+#[must_use]
+pub fn parse_provisional(source: &str, line_start: usize) -> ParsedDocument {
+    let Some(range) = provisional_line_range(source, line_start) else {
+        return parse(source);
+    };
+    let blocks = parse_literal(source, &[range]);
+    document_of(with_front_matter(source, blocks))
+}
+
+fn document_of(blocks: Vec<Block>) -> ParsedDocument {
+    let outline = outline_of(&blocks);
+    ParsedDocument { blocks, outline }
+}
+
+/// The byte range of the line that starts at `line_start`, without its newline.
+fn provisional_line_range(source: &str, line_start: usize) -> Option<Range<usize>> {
+    if line_start > source.len() || !source.is_char_boundary(line_start) {
+        return None;
+    }
+    if line_start > 0 && !source[..line_start].ends_with('\n') {
+        return None;
+    }
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |offset| line_start + offset);
+    let content_end = line_start + source[line_start..line_end].trim_end_matches('\r').len();
+    (content_end > line_start).then_some(line_start..content_end)
+}
+
+/// Parse until every fenced block that pulldown reports as unclosed has been
+/// turned into literal text.
+///
+/// Pulldown reads an unclosed fence as a code block that runs to the end of the
+/// document. Rusk cannot use that reading: the lines below an opener that is
+/// still being typed would stop being paragraphs. Masking the opener run (same
+/// length, so every offset stays valid) and parsing again makes the rest of the
+/// document readable exactly as it was written. Each pass masks one run for
+/// good, so the loop is bounded by the number of fence runs in the document.
+///
+/// `extra` holds ranges that must be masked before the first pass (the
+/// provisional line). A document whose fences all close and that has nothing to
+/// mask is parsed exactly once and never copied.
+fn parse_literal(source: &str, extra: &[Range<usize>]) -> Vec<Block> {
+    if extra.is_empty() {
+        let blocks = parse_committed(source);
+        let Some(run) = first_unclosed_fence(&blocks, source) else {
+            return finish_blocks(blocks, source, &[]);
+        };
+        let mut masked = source.as_bytes().to_vec();
+        mask_range(&mut masked, &run);
+        return chase_fences(masked, vec![run], source);
+    }
+
+    let mut masked = source.as_bytes().to_vec();
+    for run in extra {
+        mask_range(&mut masked, run);
+    }
+    chase_fences(masked, extra.to_vec(), source)
+}
+
+/// Mask and re-parse until no unclosed fence is left, then apply the reading
+/// rules to the last parse.
+fn chase_fences(mut masked: Vec<u8>, mut runs: Vec<Range<usize>>, source: &str) -> Vec<Block> {
+    loop {
+        let text = std::str::from_utf8(&masked).expect("masking preserves UTF-8");
+        let blocks = parse_committed(text);
+        match first_unclosed_fence(&blocks, text) {
+            Some(run) => {
+                mask_range(&mut masked, &run);
+                runs.push(run);
+            }
+            None => return finish_blocks(blocks, source, &runs),
+        }
+    }
+}
+
+/// Replace a run's bytes with `x`, keeping newlines and the byte length.
+///
+/// `x` is chosen over a space on purpose: a blank line would disappear from the
+/// parse and take its text with it, while a letter run survives as a paragraph
+/// whose displayed text is restored from the real source afterwards.
+fn mask_range(bytes: &mut [u8], range: &Range<usize>) {
+    for byte in &mut bytes[range.clone()] {
+        if !matches!(*byte, b'\n' | b'\r') {
+            *byte = b'x';
+        }
+    }
+}
+
+fn first_unclosed_fence(blocks: &[Block], source: &str) -> Option<Range<usize>> {
+    blocks
+        .iter()
+        .find_map(|block| super::literal::unclosed_fence_run(block, source))
+}
+
+/// Apply the reading rules that cannot be expressed while pulldown is running:
+/// restore text that was hidden behind a mask, and demote markers that never got
+/// their declaration key.
+fn finish_blocks(mut blocks: Vec<Block>, source: &str, runs: &[Range<usize>]) -> Vec<Block> {
+    super::literal::repair_literal_tokens(&mut blocks, source, runs);
+    super::literal::demote_uncommitted(&mut blocks, source);
+    blocks.sort_by_key(|block| (block.range.start, block.range.end));
+    blocks
+}
+
+fn outline_of(blocks: &[Block]) -> Vec<OutlineItem> {
+    blocks
+        .iter()
+        .filter_map(|block| {
+            let level = block.heading_level()?;
+            let text = block.plain_text();
+            Some(OutlineItem {
+                level,
+                text,
+                byte: block.content.start,
+                line: block.line,
+            })
+        })
+        .collect()
+}
+
+fn parse_committed(source: &str) -> Vec<Block> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -601,6 +877,9 @@ pub fn parse(source: &str) -> ParsedDocument {
                     builder.current_cell = Some(CellBuilder {
                         range: range.clone(),
                         text: String::new(),
+                        spans: Vec::new(),
+                        style: InlineStyle::default(),
+                        style_stack: Vec::new(),
                     });
                 }
                 continue;
@@ -611,9 +890,13 @@ pub fn parse(source: &str) -> ParsedDocument {
                     && let Some(row) = builder.current_row.as_mut()
                 {
                     let trimmed = trim_range(source, &cell.range);
+                    let mut spans = cell.spans;
+                    trim_cell_spans(&mut spans);
+                    let text = spans.iter().map(|span| span.text.as_str()).collect();
                     row.cells.push(TableCell {
                         range: trimmed,
-                        text: cell.text.trim().to_owned(),
+                        text,
+                        spans,
                     });
                 }
                 continue;
@@ -663,13 +946,40 @@ pub fn parse(source: &str) -> ParsedDocument {
                 BlockKind::Table => {
                     if let Some(cell) = builder.current_cell.as_mut() {
                         match &event {
-                            Event::Text(text) | Event::Code(text) | Event::Html(text) => {
-                                cell.text.push_str(text)
+                            Event::Text(text) | Event::Html(text) => {
+                                let atomic = source.get(range.clone()) != Some(text.as_ref());
+                                cell.span(text, range.clone(), cell.style, atomic);
                             }
-                            Event::SoftBreak | Event::HardBreak => cell.text.push(' '),
+                            Event::Code(text) => {
+                                let mut style = cell.style;
+                                style.code = true;
+                                cell.span(text, range.clone(), style, true);
+                            }
                             Event::InlineMath(text) | Event::DisplayMath(text) => {
-                                cell.text.push_str(text)
+                                let mut style = cell.style;
+                                style.math = true;
+                                cell.span(text, range.clone(), style, true);
                             }
+                            Event::SoftBreak | Event::HardBreak => {
+                                cell.span(" ", range.clone(), cell.style, true);
+                            }
+                            Event::Start(tag) => match tag {
+                                Tag::Strong => cell.push_style(|style| style.bold = true),
+                                Tag::Emphasis => cell.push_style(|style| style.italic = true),
+                                Tag::Strikethrough => {
+                                    cell.push_style(|style| style.strikethrough = true)
+                                }
+                                Tag::Link { .. } => cell.push_style(|style| style.link = true),
+                                Tag::Image { .. } => cell.push_style(|style| style.image = true),
+                                _ => {}
+                            },
+                            Event::End(
+                                TagEnd::Strong
+                                | TagEnd::Emphasis
+                                | TagEnd::Strikethrough
+                                | TagEnd::Link
+                                | TagEnd::Image,
+                            ) => cell.pop_style(),
                             _ => {}
                         }
                         cell.range.start = cell.range.start.min(range.start);
@@ -730,21 +1040,7 @@ pub fn parse(source: &str) -> ParsedDocument {
     }
 
     blocks.sort_by_key(|block| (block.range.start, block.range.end));
-    let outline = blocks
-        .iter()
-        .filter_map(|block| {
-            let level = block.heading_level()?;
-            let text = block.plain_text();
-            Some(OutlineItem {
-                level,
-                text,
-                byte: block.content.start,
-                line: block.line,
-            })
-        })
-        .collect();
-
-    ParsedDocument { blocks, outline }
+    blocks
 }
 
 fn begin_paragraph(
@@ -996,10 +1292,18 @@ fn fenced_parts(source: &str, range: &Range<usize>) -> (Range<usize>, Option<Ran
         .map_or(content_start, |i| content_start + i + 1);
     let last_line = source[last_line_start..block_end].trim_start();
     if is_fence_line(last_line) {
-        let content_end = source[..last_line_start]
-            .trim_end_matches(['\n', '\r'])
-            .len()
-            .max(content_start);
+        // Drop exactly the newline that terminates the last body line. Blank
+        // lines the author typed above the closer are content: they are what
+        // makes Enter inside a code card visible.
+        let mut content_end = last_line_start;
+        if content_end > content_start {
+            if source[..content_end].ends_with("\r\n") {
+                content_end -= 2;
+            } else if source[..content_end].ends_with('\n') {
+                content_end -= 1;
+            }
+        }
+        let content_end = content_end.max(content_start);
         return (content_start..content_end, Some(last_line_start..range.end));
     }
     (content_start..block_end, None)
@@ -1136,6 +1440,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trailing_blank_lines_inside_a_fence_are_content() {
+        let md = "```\na\n\n```\n";
+        let doc = parse(md);
+        assert_eq!(&md[doc.blocks[0].content.clone()], "a\n");
+
+        let md = "```\na\n\n\n```\n";
+        let doc = parse(md);
+        assert_eq!(&md[doc.blocks[0].content.clone()], "a\n\n");
+    }
+
+    #[test]
+    fn a_provisional_line_does_not_steal_the_closer_below() {
+        let md = "```rust\na\n```\n\n```\n\n```js\nb\n```\n";
+        // The typed fence is a real opener to pulldown: it pairs with the last
+        // ``` and swallows the js block.
+        let plain = parse(md);
+        assert_eq!(plain.blocks.len(), 2);
+        assert_eq!(
+            &md[plain.blocks[1].content.clone()],
+            "\n```js\nb",
+            "without the rule the block below is eaten"
+        );
+
+        // Read as text, the line keeps both original blocks intact.
+        let line = md.find("\n\n```\n\n").expect("typed line") + 2;
+        let provisional = parse_provisional(md, line);
+        assert_eq!(provisional.blocks.len(), 3);
+        assert_eq!(provisional.blocks[1].plain_text(), "```");
+        assert_eq!(
+            &md[provisional.blocks[1].content.clone()],
+            "```",
+            "the line still displays its own bytes"
+        );
+        let BlockKind::CodeBlock(info) = &provisional.blocks[2].kind else {
+            panic!("the js block survives");
+        };
+        assert_eq!(info.language.as_deref(), Some("js"));
+        assert_eq!(&md[provisional.blocks[2].content.clone()], "b");
+    }
+
+    #[test]
+    fn a_provisional_line_joins_the_paragraph_it_sits_in() {
+        let md = "hello\n```\nworld\n";
+        let line = 6;
+        let provisional = parse_provisional(md, line);
+        assert_eq!(provisional.blocks.len(), 1, "it reads as text in place");
+        assert_eq!(provisional.blocks[0].plain_text(), "hello\n```\nworld");
+    }
+
+    #[test]
     fn parses_headings_and_inline_ranges() {
         let md = "# Hello **world**\n\nA *small* paragraph with `code`.\n";
         let doc = parse(md);
@@ -1209,6 +1563,23 @@ mod tests {
     }
 
     #[test]
+    fn front_matter_is_one_block_and_stays_out_of_the_outline() {
+        let md = "---\ntitle: x\n---\n\n# Hi\n";
+        let doc = parse(md);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::FrontMatter));
+        assert_eq!(doc.blocks[0].range, 0..17);
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.outline.len(), 1);
+        assert_eq!(doc.outline[0].text, "Hi");
+    }
+
+    #[test]
+    fn unclosed_front_matter_is_not_a_front_matter_block() {
+        let doc = parse("---\ntitle: x\n");
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Rule));
+    }
+
+    #[test]
     fn fenced_code_content_excludes_fence() {
         let md = "```rust\nfn main() {}\n```\n";
         let doc = parse(md);
@@ -1221,11 +1592,23 @@ mod tests {
     }
 
     #[test]
-    fn empty_fences_do_not_panic_and_have_no_content() {
-        for md in ["```", "```\n", "```rust", "```rust\n", "```\n```\n"] {
+    fn unclosed_fences_are_literal_and_closed_empty_fences_are_code() {
+        for md in ["```", "```\n", "```rust", "```rust\n"] {
             let doc = parse(md);
             let block = &doc.blocks[0];
-            assert!(block.content.is_empty(), "{md:?} content");
+            assert!(
+                matches!(block.kind, BlockKind::Paragraph),
+                "{md:?} is literal until it closes"
+            );
+            assert_eq!(block.plain_text(), md.trim_end_matches('\n'), "{md:?}");
+        }
+        for md in ["```\n```\n", "```rust\n```"] {
+            let doc = parse(md);
+            assert!(
+                matches!(doc.blocks[0].kind, BlockKind::CodeBlock(_)),
+                "{md:?} is code once it closes"
+            );
+            assert!(doc.blocks[0].content.is_empty(), "{md:?} content");
         }
         let md = "```rust\n```";
         let doc = parse(md);

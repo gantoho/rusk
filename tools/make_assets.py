@@ -1,8 +1,10 @@
+"""Generate the sample cover image used by samples/tour.md."""
+
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
-import random, math, os
+import random
+import os
 
 os.makedirs("samples/assets", exist_ok=True)
-os.makedirs("assets", exist_ok=True)
 W, H = 1200, 620
 img = Image.new("RGB", (W, H), "#f4efe6")
 pix = img.load()
@@ -45,14 +47,4 @@ d.text((88, 214), "The source is the document.", font=small, fill=(120, 93, 72))
 d.text((88, H - 123), "MARKDOWN  /  NATIVE  /  SOURCE-FIRST", font=mono, fill=(125, 108, 88))
 d.text((W - 210, H - 123), "0.1", font=mono, fill=(125, 108, 88))
 img.save("samples/assets/cover.png", optimize=True)
-
-# App icon
-icon = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
-di = ImageDraw.Draw(icon)
-di.rounded_rectangle((8, 8, 248, 248), radius=58, fill=(177, 88, 50, 255))
-di.rounded_rectangle((8, 8, 248, 248), radius=58, outline=(140, 64, 34, 255), width=4)
-font = ImageFont.truetype("C:/Windows/Fonts/segoeuib.ttf", 150)
-bbox = di.textbbox((0, 0), "R", font=font)
-di.text(((256 - (bbox[2] - bbox[0])) / 2 - bbox[0], (256 - (bbox[3] - bbox[1])) / 2 - bbox[1] - 8), "R", font=font, fill=(255, 250, 244, 255))
-icon.save("assets/icon.png")
 print("done")

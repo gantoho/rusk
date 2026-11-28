@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rusk-core", "crates/rusk-app"]
+members = ["crates/core", "crates/app"]
 resolver = "2"
 
 [workspace.package]
@@ -10,7 +10,7 @@ license = "MIT"
 repository = "https://github.com/gantoho/rusk"
 
 [workspace.dependencies]
-rusk-core = { path = "crates/rusk-core" }
+core = { path = "crates/core" }
 
 [profile.release]
 lto = "thin"

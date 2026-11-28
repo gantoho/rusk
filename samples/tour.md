@@ -2,7 +2,7 @@
 
 A native Markdown editor where the **source is the document**. Styling is a projection of the bytes you type — never a second, lossy document model.
 
-Press **Ctrl+/** to see the same page as source. Move the caret into formatted text to reveal its Markdown.
+Press **Ctrl+M** to see the same page as source. Move the caret into formatted text to reveal its Markdown.
 
 ![Rusk cover](assets/cover.png)
 
@@ -18,8 +18,8 @@ Math stays readable: $E = mc^2$. Footnotes look like this.[^note]
 
 - Write in Markdown, see the page.
 - Press Enter to continue a list.
-- Press Tab to nest an item.
-- Press Shift+Tab to outdent.
+- Press Ctrl+Enter to append a list item or table row.
+- Every list is still plain Markdown in Source mode.
 
 1. Ordered lists continue their numbering.
 2. This one was written as `2.` in the source.
@@ -62,7 +62,7 @@ def project(source: str, caret: int) -> str:
 | :--- | :---: | --- |
 | Text buffer | `ropey` | O(log n) edits |
 | Markdown | `pulldown-cmark` | byte ranges for every event |
-| Render | `eframe` / wgpu | native, no WebView |
+| Render | `iced` / wgpu | native, no WebView |
 | Source of truth | Markdown | no round-trip loss |
 
 ---

@@ -1,0 +1,277 @@
+# Rusk 架构
+
+Rusk 的目标不是“渲染 Markdown”，而是在不破坏源码唯一性的前提下得到尽可能直接的原位编辑体验。本文记录当前实现（`iced` 自绘）的不变量、数据流与关键算法。
+
+## 1. 核心不变式
+
+1. **Markdown 源码是唯一文档。**
+2. **所有永久编辑都经过事务写回源码。**
+3. **视觉呈现是源码的投影，不产生可序列化的第二文档模型。**
+4. **光标、选区、撤销、文件保存全部以源码字节偏移为准。**
+5. **平台壳不解析 Markdown；语义全部收敛在 `core`。**
+
+由此推出的直接结果：没有往返序列化，没有“导出时再修正”，也没有视图状态与文档状态两套真相。
+
+## 2. 数据流
+
+```text
+文件 / 键盘 / 指针
+       │
+       ▼
+Document ── TextBuffer(ropey) + Selection + ViewMode + 撤销历史
+       │
+       │ parse（按 revision 缓存）
+       ▼
+ParsedDocument：blocks / tokens / markers，全部带源码字节范围
+       │
+       │ nodes::segment
+       ▼
+NodeMap：源码行 → 归属节点，每节点带 EchoStrategy
+       │
+       │ projection::project + 编辑器逐行投影
+       ▼
+Projected：显示文本 + display ↔ source 映射
+       │
+       ▼
+iced 自绘 Widget：排版、绘制、命中测试、光标、输入
+       │
+       └── 编辑 → Transaction → Document
+```
+
+## 3. crate 划分
+
+工作区有两个包：
+
+- `crates/core`（包名 `core`）：无 UI 依赖的文档内核。
+  - `buffer.rs`：`ropey` 封装；对外使用 UTF-8 字节偏移，提供行列、切片、字素移动与 `snap_byte`。
+  - `transaction.rs`：在 before 坐标下互不重叠的 `Edit` 集合，应用与逆事务。
+  - `selection.rs`：以字节偏移表示的 anchor / head。
+  - `document.rs`：文本、选区、模式、撤销栈、按 revision 缓存的解析、文件 IO。
+  - `markdown/blocks.rs`：块级 CST 与行内 token，全部保存源码范围。
+  - `markdown/inline.rs`：行内构造与样式。
+  - `markdown/literal.rs`：“声明键”与未闭合 fence 的字面量化。
+  - `nodes.rs`：把叶子块切成节点，建立“源码行 → 节点”的归属表与回显策略。
+  - `projection.rs`：把块投影成显示字符串 + 源码段映射；`reveals()` 是唯一的揭示判定。
+- `crates/app`（包名 `app`，二进制名 `rusk`）：`iced` 原生外壳。
+  - `app.rs`：应用状态、消息、状态栏、非 Windows 工具栏、文件对话框。
+  - `editor.rs`：自绘编辑器 Widget：排版、绘制、命中测试、键盘/指针/IME、滚动条。
+  - `sidebar.rs`：`Files` / `Outline` 两个 tab、文件树、打开面板。
+  - `theme.rs`：外壳配色。
+  - `menu.rs`：Windows 原生菜单（`muda`）与事件桥接。
+
+`core` 不含任何 GUI 类型；`app` 不含任何 Markdown 语义判断。
+
+## 4. 文本与事务
+
+`TextBuffer` 封装 `ropey::Rope`：
+
+- 对外全部使用 UTF-8 **字节偏移**，因为 `pulldown-cmark` 与投影都使用字节范围。
+- 在 rope 边界转换为字符索引；`snap_byte` 把任意偏移夹到字符边界。
+- `prev_grapheme` / `next_grapheme` 处理 Emoji 与组合字符。
+- 永久修改只从 `Document` 进入。
+
+`Transaction` 是一组**在 before 坐标下互不重叠**的 `Edit { range, replacement }`，加上编辑后的选择与类型标签。应用步骤：
+
+1. 校验范围与重叠；
+2. 按起始位置升序计算每个 edit 应用后的位置；
+3. 生成逆 edit（在 after 坐标下删除插入内容、恢复原文）；
+4. 从后向前应用编辑，保证前面的坐标不受影响。
+
+`Document` 用“编辑前后快照 + 选择”的历史条目实现撤销，上限 200 条；类型相同（Insert/Delete）、选择连续、间隔不超过 700ms 的连续输入合并为一步。
+
+## 5. Markdown 解析
+
+### 5.1 事件驱动
+
+`pulldown-cmark` 的 `into_offset_iter()` 为每个事件提供源码字节范围。Rusk 不构造 HTML/AST，而是把事件流重建成“块 + 行内段”：
+
+- 容器状态：`BlockQuote` 深度、`List` 栈、`Item` 栈。
+- 叶块：heading、paragraph、fenced/indented code、HTML block、table、rule、image。
+- 行内：Strong / Emphasis / Strikethrough / Link / Image / Code / Math / Footnote / HTML / SoftBreak / HardBreak。
+
+每个 `Block` 保存：
+
+- `range`：完整叶块源码范围；
+- `content`：可编辑内容范围（去掉 `# `、列表标记、围栏等）；
+- `prefix`：可隐藏的块级标记；
+- `quote_depth` / `list_depth` / `list_marker`；
+- `tokens`：显示文本及其源码范围；
+- `markers`：应被隐藏、但在光标进入时揭示的标记范围。
+
+块引用续行带有 `> `。段落事件范围覆盖 `first **bold**\n> second`，Rusk 直接收集主事件流中的 `Text`/`Strong` 范围，`> ` 自然成为源码间隙，投影时跳过，而不是对 content 子串重新解析。
+
+### 5.2 声明键：未完成的构造就是字面量
+
+渲染器是源码的纯函数，不能问“用户打完了没有”。Rusk 从语法本身判断：
+
+- 块级标记必须有**声明键**（标记后的空格 / tab：`# `、`- `、`> `、`1. `）；
+- 围栏代码必须有**闭合 fence**。
+
+没有声明键的 `#`、`-`、`+`、`*`、`1.`、`1)` 一律按段落显示；没有 closer 的 fence 行也按段落显示，且不会吞掉下面的内容。规则实现在 `markdown/literal.rs`：`parse` 先按“已提交”解析，再把没有声明键的块降级为字面段落。未闭合 fence 采用逐轮处理：把 opener 的反引号 run 等长遮罩成 `x` 后重新解析，直到没有未闭合 fence，被遮住的 token 文本再从原始源码读回。
+
+代价是这些退化源码与 CommonMark 的读法不同（编辑器里是文本）：只有 `#` 的行、只有 `-`/`1.` 的空列表项、未闭合的 fence。完整、合法的文档没有任何差异。
+
+### 5.3 暂定行
+
+在两张卡片之间刚打下 ` ``` ` 时，这一行既可能是新块 opener，也可能被 `pulldown` 当成下方块的 closer。`Document` 因此记录一个 `typing_line`（正在输入的 fence 行行首）。`parsed()` 在它存在时调用 `parse_provisional`：该行被等长遮罩后参与解析，显示文本再从真实源码回填。
+
+提交时机只有两个：
+
+- `Enter`：插入 closer 并把光标放进正文；
+- 光标离开该行：清除暂定行；如果提交后这一行会与下方块的 closer 配对，立刻补一个 closer，把它变成一张空卡片。
+
+渲染器仍是纯函数，只是输入从 `source` 变成 `(source, typing_line)`。
+
+## 6. 节点切分与回显策略
+
+`nodes::segment(source, parsed)` 把源码切成节点：
+
+```text
+line_starts = 每个 \n 之后的位置（首行为 0）
+for each leaf block:
+    node = Node { block, source, start_line, end_line, strategy }
+    for line in start_line..=end_line:
+        line_nodes[line] = node
+```
+
+不变量：
+
+1. 节点与叶子块一一对应，互不重叠、按源码顺序排列；
+2. 每个非空行最多属于一个节点；
+3. **显示行数恒等于源码行数**：节点只改变“怎么显示”，不改变“有几行”。
+
+回显策略不是全局开关，而是每个节点自带：
+
+| 节点类型 | 策略 | 激活（光标在节点上） | 非激活 |
+| --- | --- | --- | --- |
+| Paragraph | `Content` | 只展开光标所在的行内构造 | 渲染，标记隐藏 |
+| Heading / HTML / Rule / Image | `Source` | 整行回显源码 | 渲染 |
+| Blockquote / List item | `Content` | 保留 `│` / `•` / 序号 / 复选框，只展开行内标记 | 同上 |
+| Fenced / Indented Code / Front Matter | `Rendered` | 代码卡片，围栏与语言不回显 | 同左 |
+| Table | `Rendered` | 表格网格，`|` 与分隔行不回显 | 同左 |
+
+当节点以 `Source` 回显时，该节点的块装饰必须跳过，避免“源码 + 装饰”叠加（例如 `---` 与横线同时出现）。
+
+## 7. 投影
+
+`project(block, source, reveal)` 输出显示文本与映射段：
+
+```rust
+MapSeg {
+    display: Range<usize>,  // 投影文本内的字节范围
+    source:  Range<usize>,  // 文档字节范围
+    atomic:  bool,          // 显示与源码不完全一致（实体、软换行、裁剪的 code span）
+    prefix:  bool,          // 块级结构前缀（#、-、>、围栏）
+}
+```
+
+构建步骤：
+
+1. 把每个 token 作为 piece（文本 + 源码 + 样式）；
+2. 若选区**严格**进入某个行内构造（含标记内部），把 marker 加入 piece 并标记为语法样式；构造的两个外边界（`outer.start` / `outer.end`）不揭示——隐藏标记没有宽度，那里本来就是“构造外”的规范停靠点；
+3. 按源码起点排序，拼成显示字符串，同时记录显示范围；
+4. 对显示与源码不一致的段标记 `atomic`。
+
+映射：
+
+- `display_to_source(byte)`：找包含该字节的段；普通段按字节差线性映射，atomic 段吸附边界。
+- `source_to_display(byte, prefer_next)`：找包含该字节的段；gap 中选择前一段末尾或后一段开头。
+- `prefix` 段用于把光标挡在结构前缀之外：在投影模式下，光标不会停在 `# `、`- ` 之前，否则在行首输入会静默改变块结构。
+- 选区两端分别用 `prefer_next=true/false` 映射为显示范围，绘制时按行切分。
+
+## 8. 排版与绘制
+
+`app/editor.rs` 是一个自定义 `iced` Widget（`advanced::Widget`），不是一列文本控件：
+
+- 投影文本交给 `cosmic-text` 编辑引擎排版，等宽字体、固定字号；一行源码对应一行显示。
+- 结构装饰单独绘制：
+  - 围栏代码：卡片背景 + 语言标签；
+  - 表格：等宽网格、表头底色、表体与表头之间的发丝线；
+  - 引用：左侧竖条与浅底；
+  - 列表 / 任务：项目符号、序号、`☐`/`☑`；
+  - 图片：本地文件按文档目录解析，失败显示占位符；
+  - 分割线：一条真实横线。
+- 光标与选区由同一份 `Projected` 计算，与命中测试共用坐标，不存在两套位置。
+- 滚动条自绘；只有光标移出可视区域时才跟随滚动。
+
+### 字体与中文
+
+- 编辑器在 Windows 上使用 `Consolas` 作为等宽拉丁字体，并**显式命名家族**而不是使用泛型 `Monospace`。泛型 `Monospace` 的 CJK 缺失字形会回退到日文 `MS Gothic`，字形明显偏小；命名家族则走 common fallback，中文落到 `Microsoft YaHei UI` 的同一字号字形。
+- 粗体同理：`Consolas` 缺 CJK 粗体时回退到 `Microsoft YaHei UI Bold`，字号不变。
+- 外壳（侧栏、工具栏、状态栏）通过 `default_font` 统一为 `Microsoft YaHei UI`，中西文标签同字号。
+- 斜体不请求 `Italic` 样式：CJK 字体普遍没有真正的斜体；Windows 的斜体回退会选到另一家族并按 0.8 倍缩放，正是“中文大大小小不统一”的来源。强调改为 `EMPHASIS` 颜色标识，排版度量保持一致。
+
+图片固有尺寸按路径缓存（只读一次），避免输入时反复读盘。
+
+## 9. 输入与光标
+
+- 命中测试：指针坐标 → 编辑引擎显示位置 → `display_to_source` → `snap_byte`。
+- 点击、拖选、滚轮、滚动条拖拽都在 Widget 内处理。
+- 键盘：
+  - `Enter`：解析当前行前缀，续写列表 / 任务 / 引用 / 表格；空列表项退出；fence 行末补 closer 并进入卡片；
+  - `Ctrl+Enter` / `Ctrl+Shift+Enter`：新增 / 删除结构化行（表格行或列表项）；
+  - 方向键、`Home` / `End`、`Shift` 扩选；
+  - `Ctrl+M` 切换模式；`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 撤销重做；`Ctrl+S` / `Ctrl+Shift+S` 保存 / 另存为；`Ctrl+O` 打开；`Ctrl+C/X/V/A` 剪贴板与全选。
+- IME：组合输入由 `iced` 文本引擎处理，提交通过 `InputMethod::Commit` 进入事务。
+- 删除按**可见字素**执行；隐藏标记没有宽度，不会成为删除目标。
+
+## 10. 模式
+
+`ViewMode::Projection | Source` 共用同一个 `Document`：
+
+- Projection：按节点投影 + 结构装饰。
+- Source：`Projected::from_source`，原始文本与恒等映射；不应用投影和投影装饰。
+- 切换只改 mode，不复制文本；光标 byte offset 直接保留。
+
+## 11. 外壳
+
+- `app.rs` 持有 `Document`、当前 `Projected`、大纲与 `Sidebar`；所有消息处理完后统一重算投影与大纲。
+- 状态栏显示文件名、未保存标记、行列位置与模式胶囊。
+- Windows 使用 `muda` 原生菜单；点击事件经后台线程转发为 `iced` subscription。其他平台显示应用内工具栏。
+- 侧栏 `Files` / `Outline` 两个 tab；`Open ▾` 展开面板，选择后调用 `rfd` 异步文件/文件夹对话框。
+- 命令行第一个非选项参数会在启动时作为文件打开，并自动在侧栏中定位。
+
+## 12. 渲染时机（规范）
+
+| 输入 | 渲染时机 |
+| --- | --- |
+| 行内语法（`**b**`、`*i*`、`` `c` ``、`[t](u)`、`~~s~~`） | 闭合分隔符敲下的那一帧就渲染；光标停在构造外 |
+| 块级声明键（`#␣`、`-␣`、`>␣`、`1.␣`、`[ ]␣`） | 空格作为声明键敲下的那一帧生效（裸标记仍是字面量） |
+| 围栏代码块 | 在裸围栏行行尾回车的那一帧：补 closer 并进入卡片正文 |
+| 表格 | 分隔行输入完的那一帧立即成表；显示行数等于源码行数 |
+| 分隔线 `---`、setext 下划线 | 整行构造：光标在该行时显示源码，离开后渲染 |
+| 空行 | 永远是一行，不折叠 |
+
+推论：渲染不得发明源码没有的结构；已经完整、且不可能再长出别的含义的语法必须当帧渲染。
+
+## 13. 性能
+
+当前策略：
+
+- 解析结果缓存到 `revision`（以及 `typing_line`）；
+- 每次消息后重建投影；编辑器按显示行重建排版；
+- 图片固有尺寸缓存；
+- 没有布局缓存、可视区域虚拟化或增量解析。
+
+因此适合普通笔记与中等文档；数 MB 文档需要块级虚拟化与增量解析，属于后续工作。
+
+## 14. 测试
+
+```powershell
+cargo test --workspace
+```
+
+覆盖重点：
+
+- `core`：UTF-8 安全编辑、字素移动、行列换算、事务逆操作与重叠拒绝、块解析、声明键、未闭合 fence 的字面量化、节点切分与回显策略、投影映射、撤销合并、解析缓存。
+- `app`：编辑器映射（结构前缀、reveal、原子段）、列表/引用续行、表格扩展、fence 提交、文件过滤。
+
+没有引入 UI 快照测试；视觉验证通过实际运行与投影不变量检查。
+
+## 15. 非目标
+
+- 不设计富文本影子模型；
+- 不设计“渲染态修改后回写”的路径；
+- 不执行 HTML；
+- 不做协作 / CRDT；
+- 不做 LaTeX 排版引擎（公式只做样式）。
