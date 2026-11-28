@@ -86,7 +86,6 @@ rusk/
 ├─ docs/ARCHITECTURE.md
 ├─ samples/tour.md             # 功能巡览
 ├─ samples/assets/cover.png
-├─ tools/make_assets.py        # 生成示例封面
 └─ README.md
 ```
 
