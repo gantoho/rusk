@@ -37,96 +37,47 @@ use iced::mouse;
 use iced::window;
 use iced::{Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Size};
 
+use crate::theme_ui::ui;
+
 type Renderer = iced::Renderer;
 type TextEngine = <Renderer as text::Renderer>::Editor;
 
-/// A monospace font for the source editor.
-///
-/// Naming the family (rather than using the generic `Monospace` keyword) makes
-/// cosmic-text resolve missing CJK glyphs through the common fallback list,
-/// which picks a full-size Chinese face. The generic keyword falls back to a
-/// Japanese face whose glyphs are smaller than the Latin text.
-#[cfg(target_os = "windows")]
-const FONT: Font = Font::with_name("Consolas");
-#[cfg(not(target_os = "windows"))]
-const FONT: Font = Font::MONOSPACE;
-/// Font size in logical pixels.
-const FONT_SIZE: f32 = 16.0;
-
-const BACKGROUND: Color = Color::from_rgb(0.071, 0.078, 0.094);
-const TEXT: Color = Color::from_rgb(0.855, 0.867, 0.890);
-/// Inline bold text. The monospace face may have no bold variant, so the colour
-/// also brightens to make emphasis unmistakable.
-const BOLD: Color = Color::from_rgb(0.985, 0.985, 1.0);
-/// Inline italic text.
-///
-/// CJK fonts rarely ship a true italic face, and font fallback for italics can
-/// land on a different family at a smaller size. Emphasis is therefore shown by
-/// tint instead of a slanted style, so Chinese and Latin stay the same size.
-const EMPHASIS: Color = Color::from_rgb(0.800, 0.720, 0.980);
-const CARET: Color = Color::from_rgb(0.478, 0.635, 0.968);
-const SELECTION: Color = Color::from_rgba(0.36, 0.56, 0.95, 0.30);
-const SYNTAX: Color = Color::from_rgb(0.455, 0.490, 0.560);
-const CODE: Color = Color::from_rgb(0.940, 0.700, 0.560);
-/// The subtle chip behind inline code.
-const CODE_BG: Color = Color::from_rgba(0.940, 0.700, 0.560, 0.10);
-const LINK: Color = Color::from_rgb(0.520, 0.735, 0.990);
-const CARD_BG: Color = Color::from_rgb(0.106, 0.114, 0.133);
-const CARD_BORDER: Color = Color::from_rgb(0.180, 0.192, 0.220);
-const RULE: Color = Color::from_rgb(0.290, 0.319, 0.384);
-const IMAGE: Color = Color::from_rgb(0.740, 0.640, 0.960);
-const BULLET: Color = Color::from_rgb(0.560, 0.710, 0.985);
-const QUOTE_BAR: Color = Color::from_rgb(0.478, 0.635, 0.968);
-const QUOTE_BG: Color = Color::from_rgba(0.40, 0.55, 0.90, 0.05);
-const TABLE_HEADER_BG: Color = Color::from_rgb(0.153, 0.165, 0.192);
-/// The hairline that separates a table's header row from its body.
-const TABLE_RULE: Color = Color::from_rgb(0.250, 0.268, 0.310);
-/// The drawn line through struck-through text.
-const STRIKE: Color = Color::from_rgb(0.700, 0.720, 0.760);
-const SCROLL_TRACK: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.035);
-const SCROLL_THUMB: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.13);
-const SCROLL_THUMB_ACTIVE: Color = Color::from_rgba(0.478, 0.635, 0.968, 0.75);
-
-/// Horizontal padding between the widget edge and the text column.
-const PAD_X: f32 = 34.0;
-/// Top padding above the first line.
-const PAD_TOP: f32 = 22.0;
-/// Bottom padding below the last line.
-const PAD_BOTTOM: f32 = 22.0;
-/// Width reserved on the right for the scrollbar.
-const SCROLLBAR_GUTTER: f32 = 14.0;
-/// The visual width of the scrollbar thumb and track.
-const SCROLLBAR_WIDTH: f32 = 5.0;
-/// The smallest height a scrollbar thumb can take.
-const SCROLLBAR_MIN_THUMB: f32 = 36.0;
-
-/// Accent colour per heading level (1-6).
-const HEADING: [Color; 6] = [
-    Color::from_rgb(0.99, 0.96, 0.90),
-    Color::from_rgb(0.96, 0.82, 0.58),
-    Color::from_rgb(0.70, 0.84, 0.99),
-    Color::from_rgb(0.68, 0.88, 0.78),
-    Color::from_rgb(0.76, 0.78, 0.85),
-    Color::from_rgb(0.70, 0.72, 0.79),
-];
-
 /// The line height used for the editor text.
 fn line_height() -> LineHeight {
-    LineHeight::Relative(1.5)
+    LineHeight::Relative(ui().line_height)
 }
 
 /// The line height in logical pixels for the current font size.
 fn line_height_px() -> f32 {
-    line_height().to_absolute(Pixels(FONT_SIZE)).0
+    line_height().to_absolute(Pixels(ui().font_size)).0
 }
 
 /// A box tall enough that the text engine never scrolls on its own. Wrapped
 /// layout is resolved by this widget, including decorations and hit-testing.
 const LAYOUT_HEIGHT: f32 = 1_000_000.0;
 
+/// The widest comfortable text column, in logical pixels. Wider windows grow
+/// their gutters instead of stretching the measure, which keeps paragraphs at a
+/// readable line length on large displays.
+pub const MEASURE: f32 = 780.0;
+
+/// Horizontal inset for the text column; `content_padding_x` is the minimum.
+fn content_padding(width: f32) -> f32 {
+    let metrics = ui().metrics;
+    let base = metrics.content_padding_x;
+    let available = (width - base * 2.0 - metrics.scrollbar_gutter).max(1.0);
+    if available <= MEASURE {
+        base
+    } else {
+        base + (available - MEASURE) * 0.5
+    }
+}
+
 /// The maximum vertical scroll for a viewport of the given height.
 fn scroll_limit(viewport_height: f32, content: f32) -> f32 {
-    (content + PAD_BOTTOM - (viewport_height - PAD_TOP)).max(0.0)
+    let metrics = ui().metrics;
+    (content + metrics.content_padding_bottom - (viewport_height - metrics.content_padding_top))
+        .max(0.0)
 }
 
 /// The scrollbar track and thumb for the current scroll position.
@@ -138,21 +89,24 @@ struct Scrollbar {
 
 /// Compute the scrollbar geometry, if the content overflows the viewport.
 fn scrollbar(bounds: Rectangle, scroll: f32, content: f32) -> Option<Scrollbar> {
-    let total = content + PAD_TOP + PAD_BOTTOM;
+    let metrics = ui().metrics;
+    let total = content + metrics.content_padding_top + metrics.content_padding_bottom;
     if total <= bounds.height + 0.5 {
         return None;
     }
 
     let track = Rectangle::new(
         Point::new(
-            bounds.x + bounds.width - SCROLLBAR_GUTTER * 0.5 - SCROLLBAR_WIDTH * 0.5,
+            bounds.x + bounds.width
+                - metrics.scrollbar_gutter * 0.5
+                - metrics.scrollbar_width * 0.5,
             bounds.y + 6.0,
         ),
-        Size::new(SCROLLBAR_WIDTH, (bounds.height - 12.0).max(1.0)),
+        Size::new(metrics.scrollbar_width, (bounds.height - 12.0).max(1.0)),
     );
 
     let ratio = (bounds.height / total).clamp(0.0, 1.0);
-    let thumb_height = (track.height * ratio).max(SCROLLBAR_MIN_THUMB);
+    let thumb_height = (track.height * ratio).max(metrics.scrollbar_min_thumb);
     let travel = (track.height - thumb_height).max(0.0);
     let max_scroll = scroll_limit(bounds.height, content);
     let offset = if max_scroll > 0.0 {
@@ -177,7 +131,7 @@ fn fill_card(renderer: &mut Renderer, bounds: Rectangle, color: Color) {
         renderer::Quad {
             bounds,
             border: Border {
-                color: CARD_BORDER,
+                color: ui().editor.card_border,
                 width: 1.0,
                 radius: Radius::from(8.0),
             },
@@ -882,6 +836,11 @@ enum Tone {
     QuoteBar,
     TableHeader,
     CodeLang,
+    /// A fenced-code token class (comment, keyword, string, number).
+    CodeComment,
+    CodeKeyword,
+    CodeString,
+    CodeNumber,
 }
 
 /// An inline style plus an optional visual tone.
@@ -1025,16 +984,18 @@ fn raw_block_line(block: &Block, source: &str, starts: &[usize], line: usize) ->
         false,
     );
     for token in &block.tokens {
-        if token.text.is_empty() || token.style.is_plain() {
+        // Every marker of this block is on screen, so the line is literal
+        // Markdown: painting the bold face on top of the visible `**` would
+        // count the emphasis twice. Other inline styles stay, they carry
+        // meaning the markers alone do not (links, code).
+        let style = InlineStyle {
+            bold: false,
+            ..token.style
+        };
+        if token.text.is_empty() || style.is_plain() {
             continue;
         }
-        add_run(
-            &mut out,
-            &token.source,
-            token.style,
-            line_start,
-            content_end,
-        );
+        add_run(&mut out, &token.source, style, line_start, content_end);
     }
     let syntax = syntax_style();
     for marker in &block.markers {
@@ -1466,6 +1427,14 @@ fn code_lines(
     start: usize,
     end: usize,
 ) -> Vec<Line> {
+    // The scanner keeps state across lines, so it has to see the content lines
+    // in order; fence lines are skipped and never feed it.
+    let language = match &block.kind {
+        BlockKind::CodeBlock(info) => info.language.as_deref(),
+        _ => None,
+    };
+    let mut highlighter = crate::highlight::Highlighter::new(language);
+
     let mut lines: Vec<Line> = (start..=end)
         .map(|line| {
             let (line_start, content_end, _) = line_bounds(source, starts, line);
@@ -1475,10 +1444,32 @@ fn code_lines(
                     && line_start < prefix.range.end
             });
             if is_fence {
-                Line::default()
-            } else {
-                raw_line(source, line_start, content_end, code_style(), false)
+                return Line::default();
             }
+            let content = &source[line_start..content_end];
+            let mut line = raw_line(
+                source,
+                line_start,
+                content_end,
+                InlineStyle::default(),
+                false,
+            );
+            for (range, kind) in highlighter.line(content) {
+                let tone = match kind {
+                    crate::highlight::Kind::Comment => Tone::CodeComment,
+                    crate::highlight::Kind::Keyword => Tone::CodeKeyword,
+                    crate::highlight::Kind::String => Tone::CodeString,
+                    crate::highlight::Kind::Number => Tone::CodeNumber,
+                };
+                line.runs.push((
+                    range,
+                    Run {
+                        style: InlineStyle::default(),
+                        tone,
+                    },
+                ));
+            }
+            line
         })
         .collect();
 
@@ -1790,32 +1781,57 @@ impl Highlighter for StyleHighlighter {
 /// Map a styled run to a renderer format.
 fn format_style(run: &Run) -> Format<Font> {
     let style = &run.style;
+    let ui = ui();
 
     match run.tone {
         Tone::Heading(level) => {
-            let index = (level.saturating_sub(1) as usize).min(HEADING.len() - 1);
-            let mut font = FONT;
+            let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
+            let mut font = ui.font;
             font.weight = Weight::Bold;
             return Format {
-                color: Some(HEADING[index]),
+                color: Some(ui.heading[index]),
                 font: Some(font),
             };
         }
         Tone::Bullet => {
             return Format {
-                color: Some(BULLET),
+                color: Some(ui.editor.bullet),
                 font: None,
             };
         }
         Tone::QuoteBar => {
             return Format {
-                color: Some(QUOTE_BAR),
+                color: Some(ui.editor.quote_bar),
                 font: None,
             };
         }
         Tone::CodeLang => {
             return Format {
-                color: Some(SYNTAX),
+                color: Some(ui.editor.syntax),
+                font: None,
+            };
+        }
+        Tone::CodeComment => {
+            return Format {
+                color: Some(ui.editor.code_comment),
+                font: None,
+            };
+        }
+        Tone::CodeKeyword => {
+            return Format {
+                color: Some(ui.editor.code_keyword),
+                font: None,
+            };
+        }
+        Tone::CodeString => {
+            return Format {
+                color: Some(ui.editor.code_string),
+                font: None,
+            };
+        }
+        Tone::CodeNumber => {
+            return Format {
+                color: Some(ui.editor.code_number),
                 font: None,
             };
         }
@@ -1824,31 +1840,31 @@ fn format_style(run: &Run) -> Format<Font> {
 
     if style.syntax {
         return Format {
-            color: Some(SYNTAX),
+            color: Some(ui.editor.syntax),
             font: None,
         };
     }
     if style.image {
         return Format {
-            color: Some(IMAGE),
+            color: Some(ui.editor.image),
             font: None,
         };
     }
     if style.code {
         return Format {
-            color: Some(CODE),
-            font: Some(FONT),
+            color: Some(ui.editor.code),
+            font: Some(ui.font),
         };
     }
     if style.link {
         return Format {
-            color: Some(LINK),
+            color: Some(ui.editor.link),
             font: None,
         };
     }
 
     let header = run.tone == Tone::TableHeader;
-    let mut font = FONT;
+    let mut font = ui.font;
     let mut changed = header;
     if header {
         font.weight = Weight::Bold;
@@ -1867,9 +1883,9 @@ fn format_style(run: &Run) -> Format<Font> {
             // Table headers stay on the normal colour so the header band reads
             // as the emphasis instead of turning every cell white.
             color: if style.italic && !header {
-                Some(EMPHASIS)
+                Some(ui.editor.emphasis)
             } else if style.bold && !header {
-                Some(BOLD)
+                Some(ui.editor.bold)
             } else {
                 None
             },
@@ -2185,19 +2201,21 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         }
 
         let bounds = limits.max();
+        let ui = ui();
 
         // Soft-wrap long lines so the text never spills past the viewport. The
         // engine is given a very tall box so it lays out (and shapes) every
         // line; scrolling stays under this widget's control.
+        let padding = content_padding(bounds.width);
         let engine_size = Size::new(
-            (bounds.width - PAD_X - PAD_X - SCROLLBAR_GUTTER).max(1.0),
+            (bounds.width - padding * 2.0 - ui.metrics.scrollbar_gutter).max(1.0),
             LAYOUT_HEIGHT,
         );
 
         state.engine.update(
             engine_size,
-            FONT,
-            Pixels(FONT_SIZE),
+            ui.font,
+            Pixels(ui.font_size),
             line_height(),
             Wrapping::WordOrGlyph,
             &mut PlainText,
@@ -2209,7 +2227,9 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             line_starts: self.projected.line_starts.clone(),
             current: 0,
         };
-        state.engine.highlight(FONT, &mut highlighter, format_style);
+        state
+            .engine
+            .highlight(ui.font, &mut highlighter, format_style);
 
         let selection = self.doc.selection();
         self.sync_engine(&mut state.engine, selection);
@@ -2346,7 +2366,10 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         // Keep the caret in view after cursor motions and edits.
         if let Some((top, bottom)) = caret_span {
             state.follow_caret = false;
-            let visible = (bounds.height - PAD_TOP - PAD_BOTTOM).max(lh);
+            let visible = (bounds.height
+                - ui.metrics.content_padding_top
+                - ui.metrics.content_padding_bottom)
+                .max(lh);
             if top < state.scroll {
                 state.scroll = top;
             } else if bottom > state.scroll + visible {
@@ -2373,9 +2396,15 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
     ) {
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds();
+        let ui = ui();
+        let metrics = ui.metrics;
         let line_height = line_height_px();
         let scroll = state.scroll;
-        let text_origin = Point::new(bounds.x + PAD_X, bounds.y + PAD_TOP - scroll);
+        let padding = content_padding(bounds.width);
+        let text_origin = Point::new(
+            bounds.x + padding,
+            bounds.y + metrics.content_padding_top - scroll,
+        );
         let translation = text_origin - Point::ORIGIN;
 
         renderer.with_layer(bounds, |renderer| {
@@ -2384,16 +2413,16 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     bounds,
                     ..renderer::Quad::default()
                 },
-                BACKGROUND,
+                ui.editor.background,
             );
 
             // Block visuals: rounded cards, quote bands and rules. Their
             // positions come from the wrapped layout, so they stay glued to
             // the text even when lines wrap.
-            let card_x = bounds.x + PAD_X - 12.0;
-            let card_width = (bounds.width - 2.0 * (PAD_X - 12.0)).max(0.0);
+            let card_x = bounds.x + padding - 12.0;
+            let card_width = (bounds.width - 2.0 * (padding - 12.0)).max(0.0);
             for &(visual, top, height) in &state.visuals {
-                let y = bounds.y + PAD_TOP + top - scroll;
+                let y = bounds.y + metrics.content_padding_top + top - scroll;
                 if height <= 0.0 || y + height < bounds.y || y > bounds.y + bounds.height {
                     continue;
                 }
@@ -2403,13 +2432,13 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         fill_card(
                             renderer,
                             Rectangle::new(Point::new(card_x, y), Size::new(card_width, height)),
-                            CARD_BG,
+                            ui.editor.card_bg,
                         );
                     }
                     BlockVisual::Table => {
                         let card =
                             Rectangle::new(Point::new(card_x, y), Size::new(card_width, height));
-                        fill_card(renderer, card, CARD_BG);
+                        fill_card(renderer, card, ui.editor.card_bg);
                         // A slightly lighter band behind the header row.
                         let header = Rectangle::new(
                             Point::new(card.x + 1.0, card.y + 1.0),
@@ -2428,7 +2457,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                                 },
                                 ..renderer::Quad::default()
                             },
-                            TABLE_HEADER_BG,
+                            ui.editor.table_header_bg,
                         );
                     }
                     BlockVisual::TableRule => {
@@ -2441,7 +2470,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                                 bounds: rule,
                                 ..renderer::Quad::default()
                             },
-                            TABLE_RULE,
+                            ui.editor.table_rule,
                         );
                     }
                     BlockVisual::Quote => {
@@ -2451,12 +2480,12 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             renderer::Quad {
                                 bounds: band,
                                 border: Border {
-                                    radius: Radius::from(8.0),
+                                    radius: Radius::from(metrics.card_radius),
                                     ..Border::default()
                                 },
                                 ..renderer::Quad::default()
                             },
-                            QUOTE_BG,
+                            ui.editor.quote_bg,
                         );
                         // The quote rule is the `│` glyph in the text itself;
                         // drawing a second bar here would double it up.
@@ -2467,7 +2496,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         };
                         let card =
                             Rectangle::new(Point::new(card_x, y), Size::new(card_width, height));
-                        fill_card(renderer, card, CARD_BG);
+                        fill_card(renderer, card, ui.editor.card_bg);
 
                         let (width, pixels) = spec.size;
                         if width == 0 || pixels == 0 {
@@ -2510,7 +2539,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                                 bounds: rule,
                                 ..renderer::Quad::default()
                             },
-                            RULE,
+                            ui.editor.rule,
                         );
                     }
                 }
@@ -2527,11 +2556,11 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         },
                         ..renderer::Quad::default()
                     },
-                    CODE_BG,
+                    ui.editor.code_bg,
                 );
             }
 
-            renderer.fill_editor(&state.engine, text_origin, TEXT, *viewport);
+            renderer.fill_editor(&state.engine, text_origin, ui.editor.text, *viewport);
 
             // Drawn strikethrough for `~~text~~` (the text engine has no
             // line-through format).
@@ -2541,7 +2570,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         bounds: *strike + translation,
                         ..renderer::Quad::default()
                     },
-                    STRIKE,
+                    ui.editor.strike,
                 );
             }
 
@@ -2561,7 +2590,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             },
                             ..renderer::Quad::default()
                         },
-                        Color::from_rgba(0.478, 0.635, 0.968, 0.25),
+                        ui.editor.caret_alpha(0.25),
                     );
                     let caret = Rectangle::new(
                         Point::new(position.x + translation.x, position.y + translation.y),
@@ -2576,7 +2605,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             },
                             ..renderer::Quad::default()
                         },
-                        CARET,
+                        ui.editor.caret,
                     );
                 }
                 editor::Selection::Range(rectangles) => {
@@ -2590,7 +2619,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                                 },
                                 ..renderer::Quad::default()
                             },
-                            SELECTION,
+                            ui.editor.selection,
                         );
                     }
                 }
@@ -2602,23 +2631,23 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     renderer::Quad {
                         bounds: bar.track,
                         border: Border {
-                            radius: Radius::from(SCROLLBAR_WIDTH * 0.5),
+                            radius: Radius::from(metrics.scrollbar_width * 0.5),
                             ..Border::default()
                         },
                         ..renderer::Quad::default()
                     },
-                    SCROLL_TRACK,
+                    ui.editor.scroll_track,
                 );
                 let thumb_color = if state.scrollbar.is_some() {
-                    SCROLL_THUMB_ACTIVE
+                    ui.editor.scroll_thumb_active
                 } else {
-                    SCROLL_THUMB
+                    ui.editor.scroll_thumb
                 };
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds: bar.thumb,
                         border: Border {
-                            radius: Radius::from(SCROLLBAR_WIDTH * 0.5),
+                            radius: Radius::from(metrics.scrollbar_width * 0.5),
                             ..Border::default()
                         },
                         ..renderer::Quad::default()
@@ -2711,7 +2740,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
 
                     state.focused = true;
                     state.follow_caret = false;
-                    let byte = self.hit_byte(state, point);
+                    let byte = self.hit_byte(state, point, bounds.width);
                     state.dragging = true;
                     state.drag_anchor = byte;
                     self.publish(shell, Message::Select(Selection::caret(byte)));
@@ -2752,7 +2781,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         shell.request_redraw();
                     }
 
-                    let byte = self.hit_byte(state, local);
+                    let byte = self.hit_byte(state, local, bounds.width);
                     self.publish(
                         shell,
                         Message::Select(Selection::new(state.drag_anchor, byte)),
@@ -2959,11 +2988,15 @@ impl<AppMessage> Editor<'_, AppMessage> {
 
     /// Hit-test a point (relative to the widget bounds) and return the source
     /// byte offset under it.
-    fn hit_byte(&self, state: &mut State, point: Point) -> usize {
+    fn hit_byte(&self, state: &mut State, point: Point, width: f32) -> usize {
         let projected = self.projected;
         // Map from widget space into the engine's text space: undo the padding
         // and the scroll offset.
-        let inner = Point::new(point.x - PAD_X, point.y - PAD_TOP + state.scroll);
+        let metrics = ui().metrics;
+        let inner = Point::new(
+            point.x - content_padding(width),
+            point.y - metrics.content_padding_top + state.scroll,
+        );
         state.engine.perform(editor::Action::Click(inner));
         let position = state.engine.cursor().position;
         let source = projected.display_to_source(projected.display_byte(position));
@@ -3096,13 +3129,129 @@ mod tests {
         // The caret sits inside the bold node, so its markers are revealed.
         let projection = Projected::new(source, &parsed, Selection::caret(5));
         assert!(
-            projection.runs.iter().any(|(_, run)| run.style.bold),
-            "no bold run"
-        );
-        assert!(
             projection.runs.iter().any(|(_, run)| run.style.syntax),
             "no syntax run"
         );
+        // With the `**` delimiters on screen the line reads as literal source,
+        // so the bold face must not be painted a second time.
+        assert!(
+            projection.runs.iter().all(|(_, run)| !run.style.bold),
+            "bold leaked into echoed source: {:?}",
+            projection.runs
+        );
+
+        // Away from the construct the markers stay hidden and the text is bold.
+        let rendered = Projected::new(source, &parsed, Selection::caret(0));
+        assert_eq!(rendered.text(), "a bold b\n");
+        assert!(
+            rendered.runs.iter().any(|(_, run)| run.style.bold),
+            "rendered bold is missing"
+        );
+    }
+
+    #[test]
+    fn code_blocks_get_syntax_runs() {
+        let source = "```rust\nfn main() { let x = 1; } // hi\n```\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        let tones: Vec<Tone> = projection.runs.iter().map(|(_, run)| run.tone).collect();
+        assert!(tones.contains(&Tone::CodeKeyword), "{tones:?}");
+        assert!(tones.contains(&Tone::CodeNumber), "{tones:?}");
+        assert!(tones.contains(&Tone::CodeComment), "{tones:?}");
+        assert!(tones.contains(&Tone::CodeLang), "language label lost");
+
+        // A language without rules keeps the card but paints no tokens.
+        let source = "```unknown\nfn main() {}\n```\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        assert!(
+            projection.runs.iter().all(|(_, run)| !matches!(
+                run.tone,
+                Tone::CodeComment | Tone::CodeKeyword | Tone::CodeString | Tone::CodeNumber
+            )),
+            "unknown language painted tokens: {:?}",
+            projection.runs
+        );
+    }
+
+    #[test]
+    fn code_tones_use_theme_colours() {
+        let cases = [
+            (Tone::CodeComment, ui().editor.code_comment),
+            (Tone::CodeKeyword, ui().editor.code_keyword),
+            (Tone::CodeString, ui().editor.code_string),
+            (Tone::CodeNumber, ui().editor.code_number),
+        ];
+        for (tone, color) in cases {
+            let format = format_style(&Run {
+                style: InlineStyle::default(),
+                tone,
+            });
+            assert_eq!(format.color, Some(color), "{tone:?}");
+            assert_eq!(format.font, None, "{tone:?}");
+        }
+    }
+
+    #[test]
+    fn echoed_source_never_paints_bold() {
+        // A bold span that contains a space. While its `**` delimiters are on
+        // screen the line reads as literal Markdown, so the glyphs must stay at
+        // regular weight: the markers already say it is bold.
+        let source = "joejgajoewa **jgorjo jhoreajfoewaghoah**\n";
+        let parsed = parse(source);
+        for caret in 14..=38 {
+            let projection = Projected::new(source, &parsed, Selection::caret(caret));
+            assert_eq!(projection.text(), source, "markers should be visible");
+            assert!(
+                projection.runs.iter().all(|(_, run)| !run.style.bold),
+                "caret {caret}: bold leaked into echoed source; runs={:?}",
+                projection.runs
+            );
+        }
+
+        // With the markers hidden the rendered text is bold again.
+        let rendered = Projected::new(source, &parsed, Selection::caret(0));
+        assert_eq!(rendered.text(), "joejgajoewa jgorjo jhoreajfoewaghoah\n");
+        assert!(
+            rendered.runs.iter().any(|(_, run)| run.style.bold),
+            "rendered bold is missing"
+        );
+    }
+
+    #[test]
+    fn every_echo_style_drops_bold() {
+        // Both echo paths must agree: `Source` nodes (headings) echo the whole
+        // line, `Content` nodes (paragraphs, list items, quotes) reveal only the
+        // construct under the caret. Neither may paint bold over a visible `**`.
+        let cases = [
+            "## **one two**\n",
+            "- **one two**\n",
+            "> **one two**\n",
+            "  **one two**\n",
+            "> > **one two**\n",
+        ];
+        for source in cases {
+            let parsed = parse(source);
+            let caret = source.find("one").expect("bold text") + 1;
+            for selection in [
+                Selection::caret(caret),
+                Selection {
+                    anchor: caret,
+                    head: caret + 4,
+                },
+            ] {
+                let projection = Projected::new(source, &parsed, selection);
+                assert!(
+                    projection.text().contains("**"),
+                    "markers should be visible for {source:?}"
+                );
+                assert!(
+                    projection.runs.iter().all(|(_, run)| !run.style.bold),
+                    "source {source:?}: bold leaked into echoed source; runs={:?}",
+                    projection.runs
+                );
+            }
+        }
     }
 
     #[test]

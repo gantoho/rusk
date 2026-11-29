@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gantoho/rusk/theme.schema.json",
+  "title": "Rusk theme",
+  "type": "object",
+  "required": ["schema", "meta"],
+  "properties": {
+    "schema": { "const": 1 },
+    "meta": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "author": { "type": "string" },
+        "version": { "type": "string" },
+        "extends": {
+          "type": "string",
+          "description": "builtin:dark, a theme name, or a path relative to this file"
+        }
+      },
+      "additionalProperties": true
+    },
+    "fonts": {
+      "type": "object",
+      "properties": {
+        "ui_family": { "type": "string" },
+        "mono_family": { "type": "string" },
+        "size": { "type": "number", "minimum": 8, "maximum": 48 },
+        "line_height": { "type": "number", "minimum": 1, "maximum": 3 }
+      },
+      "additionalProperties": true
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "radius": { "type": "number", "minimum": 0 },
+        "card_radius": { "type": "number", "minimum": 0 },
+        "sidebar_width": { "type": "number", "minimum": 160, "maximum": 480 },
+        "content_padding_x": { "type": "number", "minimum": 0 },
+        "content_padding_top": { "type": "number", "minimum": 0 },
+        "content_padding_bottom": { "type": "number", "minimum": 0 },
+        "scrollbar_width": { "type": "number", "exclusiveMinimum": 0 },
+        "scrollbar_gutter": { "type": "number", "exclusiveMinimum": 0 },
+        "scrollbar_min_thumb": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "colors": {
+      "type": "object",
+      "properties": {
+        "shell": { "$ref": "#/$defs/shell" },
+        "editor": { "$ref": "#/$defs/editor" },
+        "sidebar": { "$ref": "#/$defs/sidebar" },
+        "toolbar": { "$ref": "#/$defs/toolbar" },
+        "status_bar": { "$ref": "#/$defs/status_bar" },
+        "tabs": { "$ref": "#/$defs/tabs" },
+        "tree": { "$ref": "#/$defs/tree" },
+        "input": { "$ref": "#/$defs/input" },
+        "button": { "$ref": "#/$defs/button" },
+        "heading": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["level", "color"],
+            "properties": {
+              "level": { "type": "integer", "minimum": 1, "maximum": 6 },
+              "color": { "$ref": "#/$defs/color" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "color": {
+      "type": "string",
+      "pattern": "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+    },
+    "shell": {
+      "type": "object",
+      "properties": {
+        "window_bg": { "$ref": "#/$defs/color" },
+        "sidebar_bg": { "$ref": "#/$defs/color" },
+        "toolbar_bg": { "$ref": "#/$defs/color" },
+        "border": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "muted": { "$ref": "#/$defs/color" },
+        "subtle": { "$ref": "#/$defs/color" },
+        "accent": { "$ref": "#/$defs/color" },
+        "accent_soft": { "$ref": "#/$defs/color" },
+        "hover": { "$ref": "#/$defs/color" },
+        "pressed": { "$ref": "#/$defs/color" },
+        "current": { "$ref": "#/$defs/color" },
+        "ink": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    },
+    "editor": {
+      "type": "object",
+      "properties": {
+        "background": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "bold": { "$ref": "#/$defs/color" },
+        "emphasis": { "$ref": "#/$defs/color" },
+        "caret": { "$ref": "#/$defs/color" },
+        "selection": { "$ref": "#/$defs/color" },
+        "syntax": { "$ref": "#/$defs/color" },
+        "code": { "$ref": "#/$defs/color" },
+        "code_bg": { "$ref": "#/$defs/color" },
+        "link": { "$ref": "#/$defs/color" },
+        "card_bg": { "$ref": "#/$defs/color" },
+        "card_border": { "$ref": "#/$defs/color" },
+        "rule": { "$ref": "#/$defs/color" },
+        "image": { "$ref": "#/$defs/color" },
+        "bullet": { "$ref": "#/$defs/color" },
+        "quote_bar": { "$ref": "#/$defs/color" },
+        "quote_bg": { "$ref": "#/$defs/color" },
+        "table_header_bg": { "$ref": "#/$defs/color" },
+        "table_rule": { "$ref": "#/$defs/color" },
+        "strike": { "$ref": "#/$defs/color" },
+        "scroll_track": { "$ref": "#/$defs/color" },
+        "scroll_thumb": { "$ref": "#/$defs/color" },
+        "scroll_thumb_active": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    },
+    "sidebar": {
+      "type": "object",
+      "description": "Optional overrides; omitted fields inherit from colors.shell",
+      "properties": {
+        "background": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "muted": { "$ref": "#/$defs/color" },
+        "hover_bg": { "$ref": "#/$defs/color" },
+        "selected_bg": { "$ref": "#/$defs/color" },
+        "selected_text": { "$ref": "#/$defs/color" },
+        "border": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    },
+    "toolbar": {
+      "type": "object",
+      "description": "Optional overrides; omitted fields inherit from colors.shell",
+      "properties": {
+        "background": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "muted": { "$ref": "#/$defs/color" },
+        "border": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    },
+    "status_bar": {
+      "type": "object",
+      "description": "Optional overrides; omitted fields inherit from colors.shell",
+      "properties": {
+        "background": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "muted": { "$ref": "#/$defs/color" },
+        "accent": { "$ref": "#/$defs/color" },
+        "border": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    },
+    "tabs": {
+      "type": "object",
+      "description": "Optional overrides; omitted fields inherit from colors.shell",
+      "properties": {
+        "background": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "active_text": { "$ref": "#/$defs/color" },
+        "active_bg": { "$ref": "#/$defs/color" },
+        "hover_bg": { "$ref": "#/$defs/color" },
+        "border": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    },
+    "tree": {
+      "type": "object",
+      "description": "Optional overrides; omitted fields inherit from colors.shell",
+      "properties": {
+        "background": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "muted": { "$ref": "#/$defs/color" },
+        "selected_text": { "$ref": "#/$defs/color" },
+        "selected_bg": { "$ref": "#/$defs/color" },
+        "hover_bg": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    },
+    "input": {
+      "type": "object",
+      "description": "Optional overrides; omitted fields inherit from colors.shell",
+      "properties": {
+        "background": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "placeholder": { "$ref": "#/$defs/color" },
+        "border": { "$ref": "#/$defs/color" },
+        "focus_border": { "$ref": "#/$defs/color" },
+        "selection": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    },
+    "button": {
+      "type": "object",
+      "description": "Optional overrides; omitted fields inherit from colors.shell",
+      "properties": {
+        "background": { "$ref": "#/$defs/color" },
+        "text": { "$ref": "#/$defs/color" },
+        "border": { "$ref": "#/$defs/color" },
+        "hover_bg": { "$ref": "#/$defs/color" },
+        "pressed_bg": { "$ref": "#/$defs/color" },
+        "primary_bg": { "$ref": "#/$defs/color" },
+        "primary_text": { "$ref": "#/$defs/color" },
+        "primary_hover_bg": { "$ref": "#/$defs/color" },
+        "primary_pressed_bg": { "$ref": "#/$defs/color" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

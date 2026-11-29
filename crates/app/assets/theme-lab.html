@@ -1,0 +1,1127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusk 主题实验室</title>
+<style>
+  /* The lab chrome keeps its own colours so editing never moves the furniture;
+     only the preview window reads the theme variables below. */
+  :root {
+    --lab-bg: #0d0e10;
+    --lab-panel: #14161a;
+    --lab-panel-2: #181b20;
+    --lab-border: #262a31;
+    --lab-text: #c9ccd2;
+    --lab-muted: #7e848f;
+    --lab-strong: #f0f2f5;
+    --lab-accent: #6f8dff;
+
+    /* Preview defaults, replaced from /api/theme on load. */
+    --shell-window-bg: #1a1a1a;
+    --shell-sidebar-bg: #171717;
+    --shell-toolbar-bg: #171717;
+    --shell-border: #2b2b2b;
+    --shell-text: #e9e9e9;
+    --shell-muted: #9c9c9c;
+    --shell-subtle: #6d6d6d;
+    --shell-accent: #4766f0;
+    --shell-accent-soft: #4766f026;
+    --shell-hover: #232323;
+    --shell-pressed: #2a2a2a;
+    --shell-current: #303030;
+    --shell-ink: #ffffff;
+    --toolbar-background: #171717;
+    --toolbar-text: #e9e9e9;
+    --toolbar-muted: #6d6d6d;
+    --toolbar-border: #2b2b2b;
+    --sidebar-background: #171717;
+    --sidebar-text: #e9e9e9;
+    --sidebar-muted: #9c9c9c;
+    --sidebar-border: #2b2b2b;
+    --tabs-background: #171717;
+    --tabs-text: #6d6d6d;
+    --tabs-active-bg: #303030;
+    --tabs-active-text: #e9e9e9;
+    --tabs-hover-bg: #232323;
+    --tabs-border: #2b2b2b;
+    --tree-background: #171717;
+    --tree-text: #9c9c9c;
+    --tree-muted: #6d6d6d;
+    --tree-selected-bg: #303030;
+    --tree-selected-text: #e9e9e9;
+    --tree-hover-bg: #232323;
+    --status-bar-background: #171717;
+    --status-bar-text: #e9e9e9;
+    --status-bar-muted: #6d6d6d;
+    --status-bar-accent: #4766f0;
+    --status-bar-border: #2b2b2b;
+    --editor-background: #1c1c1c;
+    --editor-text: #d5d5d5;
+    --editor-bold: #f2f2f2;
+    --editor-emphasis: #c3b5f0;
+    --editor-caret: #4766f0;
+    --editor-selection: #4766f042;
+    --editor-syntax: #6f6f6f;
+    --editor-code: #d8a57c;
+    --editor-code-bg: #ffffff10;
+    --editor-link: #8aa9ff;
+    --editor-card-bg: #212121;
+    --editor-card-border: #2e2e2e;
+    --editor-rule: #3a3a3a;
+    --editor-bullet: #8f8f8f;
+    --editor-quote-bar: #4a4a4a;
+    --editor-quote-bg: #ffffff08;
+    --editor-table-header-bg: #232323;
+    --editor-table-rule: #2f2f2f;
+    --editor-strike: #8f8f8f;
+    --heading-1: #f5f5f5;
+    --heading-2: #ededed;
+    --heading-3: #e1e1e1;
+    --heading-4: #d1d1d1;
+    --heading-5: #bfbfbf;
+    --heading-6: #a9a9a9;
+    --input-background: #212121;
+    --input-text: #e9e9e9;
+    --input-placeholder: #6d6d6d;
+    --input-border: #2b2b2b;
+    --input-focus-border: #4766f0;
+    --button-background: #232323;
+    --button-text: #e9e9e9;
+    --button-border: #2b2b2b;
+    --button-hover-bg: #2a2a2a;
+    --button-primary-bg: #4766f0;
+    --button-primary-text: #ffffff;
+    --metrics-radius: 8px;
+    --metrics-card-radius: 12px;
+    --metrics-sidebar-width: 248px;
+    --metrics-content-padding-x: 48px;
+    --metrics-content-padding-top: 32px;
+    --metrics-content-padding-bottom: 48px;
+    --metrics-scrollbar-width: 5px;
+    --fonts-size: 15px;
+    --fonts-line-height: 1.65;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--lab-bg);
+    color: var(--lab-text);
+    font: 12px/1.45 "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+
+  .topbar {
+    height: 48px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 0 16px;
+    background: var(--lab-panel);
+    border-bottom: 1px solid var(--lab-border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    color: var(--lab-strong);
+    letter-spacing: .02em;
+  }
+  .mark {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: linear-gradient(140deg, #4c63d9, #7b8dff);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .theme-meta {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+    color: var(--lab-muted);
+  }
+  .theme-meta strong { color: var(--lab-strong); font-size: 13px; font-weight: 600; }
+  .theme-meta .path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 46vw;
+    font-family: Consolas, "SFMono-Regular", monospace;
+    font-size: 11px;
+  }
+  .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .toggle { display: flex; align-items: center; gap: 6px; color: var(--lab-muted); user-select: none; }
+
+  .ghost, .primary {
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 7px;
+    border: 1px solid var(--lab-border);
+    background: var(--lab-panel-2);
+    color: var(--lab-text);
+  }
+  .ghost:hover { border-color: #39404b; color: var(--lab-strong); }
+  .primary {
+    border-color: transparent;
+    background: var(--lab-accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  .primary:hover { filter: brightness(1.08); }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 196px minmax(0, 1fr) 384px;
+    height: calc(100vh - 48px);
+  }
+
+  .layers {
+    border-right: 1px solid var(--lab-border);
+    background: var(--lab-panel);
+    overflow: auto;
+    padding: 10px 8px;
+  }
+  .panel-title {
+    padding: 4px 8px 8px;
+    font-size: 10px;
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    color: var(--lab-muted);
+  }
+  .layer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 30px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--lab-text);
+    text-align: left;
+  }
+  .layer:hover { background: #1b1f25; }
+  .layer.active { background: #222733; color: var(--lab-strong); }
+  .layer .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #3a424e;
+  }
+  .layer.active .dot { background: var(--lab-accent); }
+  .layer .hint { margin-left: auto; color: var(--lab-muted); font-size: 10px; }
+
+  .canvas-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 26px;
+    overflow: auto;
+    background:
+      radial-gradient(1200px 600px at 50% -10%, #171b22 0%, transparent 60%),
+      var(--lab-bg);
+  }
+  .stage { width: 100%; max-width: 800px; }
+
+  /* ---------- preview window ---------- */
+  .window {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 540px;
+    border: 1px solid var(--shell-border);
+    border-radius: var(--metrics-card-radius);
+    background: var(--shell-window-bg);
+    color: var(--shell-text);
+    overflow: hidden;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .55);
+  }
+  .window .hl { outline: 2px solid var(--shell-accent); outline-offset: -2px; }
+
+  .menu-bar {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 30px;
+    padding: 0 8px;
+    background: var(--toolbar-background);
+    color: var(--toolbar-text);
+    border-bottom: 1px solid var(--toolbar-border);
+    flex: 0 0 auto;
+  }
+  .menu-bar span {
+    padding: 3px 8px;
+    border-radius: calc(var(--metrics-radius) * .6);
+    font-size: 11px;
+  }
+  .menu-bar span:hover { background: var(--shell-hover); }
+
+  .window-body {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 auto;
+    width: clamp(160px, var(--metrics-sidebar-width), 230px);
+    background: var(--sidebar-background);
+    color: var(--sidebar-text);
+    border-right: 1px solid var(--sidebar-border);
+    min-height: 0;
+  }
+  .brand-row {
+    padding: 12px 14px 8px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: .04em;
+    color: var(--sidebar-text);
+  }
+  .tabs {
+    display: flex;
+    gap: 4px;
+    padding: 0 10px 8px;
+    border-bottom: 1px solid var(--tabs-border);
+    background: var(--tabs-background);
+    color: var(--tabs-text);
+  }
+  .tab {
+    flex: 1;
+    padding: 5px 0;
+    border-radius: calc(var(--metrics-radius) * .7);
+    text-align: center;
+    font-size: 11px;
+  }
+  .tab:hover { background: var(--tabs-hover-bg); }
+  .tab.active { background: var(--tabs-active-bg); color: var(--tabs-active-text); }
+
+  .tree {
+    flex: 1 1 auto;
+    overflow: auto;
+    padding: 8px 6px;
+    background: var(--tree-background);
+    color: var(--tree-text);
+  }
+  .tree-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: calc(var(--metrics-radius) * .6);
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tree-row:hover { background: var(--tree-hover-bg); }
+  .tree-row.selected { background: var(--tree-selected-bg); color: var(--tree-selected-text); }
+  .tree-row.indent { padding-left: 20px; }
+  .tree-row .chev { color: var(--tree-muted); font-size: 9px; }
+  .tree-row .glyph { color: var(--tree-muted); font-size: 10px; }
+  .tree-row.selected .glyph { color: var(--tree-selected-text); }
+
+  .editor {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: auto;
+    padding: var(--metrics-content-padding-top) var(--metrics-content-padding-x) var(--metrics-content-padding-bottom);
+    background: var(--editor-background);
+    color: var(--editor-text);
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    font-size: var(--fonts-size);
+    line-height: var(--fonts-line-height);
+  }
+  .editor ::selection { background: var(--editor-selection); }
+  .editor .crumbs {
+    margin-bottom: 14px;
+    font-size: 10.5px;
+    color: var(--editor-syntax);
+    letter-spacing: .04em;
+  }
+  .editor h1, .editor h2, .editor h3 {
+    margin: 0 0 .5em;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+  .editor h1 { color: var(--heading-1); font-size: 1.9em; }
+  .editor h2 { color: var(--heading-2); font-size: 1.35em; margin-top: 1.3em; }
+  .editor h3 { color: var(--heading-3); font-size: 1.08em; }
+  .editor p { margin: 0 0 .9em; }
+  .editor strong { color: var(--editor-bold); font-weight: 700; }
+  .editor em { color: var(--editor-emphasis); font-style: italic; }
+  .editor a { color: var(--editor-link); text-decoration: none; border-bottom: 1px solid var(--shell-accent-soft); }
+  .editor del { color: var(--editor-strike); }
+  .editor ul { margin: 0 0 .9em; padding-left: 1.3em; }
+  .editor li { margin: .2em 0; }
+  .editor li::marker { color: var(--editor-bullet); }
+  .editor blockquote {
+    margin: 0 0 1em;
+    padding: .5em .9em;
+    border-left: 3px solid var(--editor-quote-bar);
+    border-radius: calc(var(--metrics-radius) * .5);
+    background: var(--editor-quote-bg);
+    color: var(--editor-text);
+  }
+  .editor code {
+    padding: .1em .35em;
+    border-radius: calc(var(--metrics-radius) * .5);
+    background: var(--editor-code-bg);
+    color: var(--editor-code);
+    font-family: Consolas, "SFMono-Regular", monospace;
+    font-size: .92em;
+  }
+  .editor pre {
+    margin: 0 0 1em;
+    padding: 12px 14px;
+    overflow: auto;
+    border: 1px solid var(--editor-card-border);
+    border-radius: var(--metrics-card-radius);
+    background: var(--editor-card-bg);
+  }
+  .editor pre code { padding: 0; background: transparent; color: var(--editor-text); }
+  .editor hr { border: 0; border-top: 1px solid var(--editor-rule); margin: 1.2em 0; }
+  .editor table {
+    width: 100%;
+    margin: 0 0 1em;
+    border-collapse: collapse;
+    font-size: .94em;
+  }
+  .editor th, .editor td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--editor-table-rule);
+    text-align: left;
+  }
+  .editor th {
+    background: var(--editor-table-header-bg);
+    color: var(--heading-4);
+    font-weight: 600;
+  }
+  .editor .card {
+    margin: 0 0 1em;
+    padding: 12px 14px;
+    border: 1px solid var(--editor-card-border);
+    border-radius: var(--metrics-card-radius);
+    background: var(--editor-card-bg);
+  }
+
+  .status-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex: 0 0 auto;
+    height: 26px;
+    padding: 0 14px;
+    background: var(--status-bar-background);
+    color: var(--status-bar-text);
+    border-top: 1px solid var(--status-bar-border);
+    font-size: 10.5px;
+  }
+  .status-bar .muted { color: var(--status-bar-muted); }
+  .status-bar .spacer { flex: 1; }
+  .status-bar .pill {
+    padding: 2px 9px;
+    border: 1px solid var(--status-bar-border);
+    border-radius: 999px;
+    color: var(--status-bar-muted);
+  }
+
+  .settings-overlay {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: rgba(0, 0, 0, .56);
+    z-index: 5;
+  }
+  .settings-overlay[hidden] { display: none; }
+  .settings-card {
+    width: 78%;
+    max-width: 460px;
+    overflow: hidden;
+    border: 1px solid var(--shell-border);
+    border-radius: var(--metrics-card-radius);
+    background: var(--shell-window-bg);
+    color: var(--shell-text);
+    box-shadow: 0 20px 60px rgba(0, 0, 0, .5);
+  }
+  .settings-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--shell-border);
+  }
+  .settings-head b { font-size: 13px; }
+  .settings-head small { color: var(--shell-muted); }
+  .settings-head .x {
+    margin-left: auto;
+    width: 22px;
+    height: 22px;
+    border: 1px solid var(--button-border);
+    border-radius: 6px;
+    background: var(--button-background);
+    color: var(--button-text);
+  }
+  .settings-body { display: flex; min-height: 220px; }
+  .settings-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 8px;
+    width: 112px;
+    border-right: 1px solid var(--shell-border);
+    background: var(--sidebar-background);
+    color: var(--sidebar-text);
+  }
+  .settings-nav span {
+    padding: 6px 10px;
+    border-radius: calc(var(--metrics-radius) * .7);
+    font-size: 11px;
+    color: var(--sidebar-muted);
+  }
+  .settings-nav span.on { background: var(--shell-current); color: var(--sidebar-text); }
+  .settings-pane { flex: 1; padding: 12px 14px; min-width: 0; }
+  .settings-section {
+    margin: 4px 0 8px;
+    font-size: 10px;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    color: var(--shell-subtle);
+  }
+  .theme-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 9px;
+    margin-bottom: 4px;
+    border: 1px solid var(--shell-border);
+    border-radius: calc(var(--metrics-radius) * .8);
+    background: var(--button-background);
+    color: var(--button-text);
+    font-size: 11.5px;
+  }
+  .theme-row.on { border-color: var(--shell-accent); }
+  .theme-row small { margin-left: auto; color: var(--shell-muted); font-size: 10px; }
+  .swatch {
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    border: 1px solid var(--shell-border);
+    background: linear-gradient(140deg, var(--editor-card-bg), var(--shell-accent));
+  }
+  .slider { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .slider .track {
+    position: relative;
+    flex: 1;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--sidebar-border);
+  }
+  .slider .fill {
+    position: absolute;
+    inset: 0 38% 0 0;
+    border-radius: 999px;
+    background: var(--shell-accent);
+  }
+  .slider .knob {
+    position: absolute;
+    left: 62%;
+    top: 50%;
+    width: 11px;
+    height: 11px;
+    transform: translate(-50%, -50%);
+    border-radius: 50%;
+    background: var(--shell-ink);
+    border: 1px solid var(--shell-accent);
+  }
+  .slider span { color: var(--shell-muted); font-size: 11px; }
+  .settings-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .settings-foot button {
+    height: 26px;
+    padding: 0 12px;
+    border-radius: calc(var(--metrics-radius) * .8);
+    border: 1px solid var(--button-border);
+    background: var(--button-background);
+    color: var(--button-text);
+    font-size: 11px;
+  }
+  .settings-foot button.primary {
+    border-color: transparent;
+    background: var(--button-primary-bg);
+    color: var(--button-primary-text);
+  }
+
+  /* ---------- inspector ---------- */
+  .inspector {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-left: 1px solid var(--lab-border);
+    background: var(--lab-panel);
+  }
+  .inspector > .panel-title { padding: 14px 14px 8px; }
+  .sections { flex: 1 1 auto; min-height: 0; overflow: auto; padding-bottom: 8px; }
+  .section-head {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 10px 14px 6px;
+    background: var(--lab-panel);
+    color: var(--lab-muted);
+    font-size: 10px;
+    letter-spacing: .12em;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 136px;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 14px;
+  }
+  .row:hover { background: #191d23; }
+  .row-label { min-width: 0; }
+  .row-label b {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--lab-text);
+    font-size: 11.5px;
+  }
+  .row-label code {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #626a76;
+    font-family: Consolas, "SFMono-Regular", monospace;
+    font-size: 10px;
+  }
+  .control { display: flex; align-items: center; gap: 6px; }
+  .control input[type="color"] {
+    width: 26px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid var(--lab-border);
+    border-radius: 5px;
+    background: transparent;
+    cursor: pointer;
+  }
+  .control input[type="text"], .control input[type="number"] {
+    width: 100%;
+    min-width: 0;
+    height: 22px;
+    padding: 0 6px;
+    border: 1px solid var(--lab-border);
+    border-radius: 5px;
+    background: var(--lab-panel-2);
+    color: var(--lab-text);
+    font-family: Consolas, "SFMono-Regular", monospace;
+    font-size: 10.5px;
+  }
+  .control input:focus { outline: 1px solid var(--lab-accent); border-color: var(--lab-accent); }
+  .control .unit { color: var(--lab-muted); font-size: 10px; }
+
+  .drawer {
+    flex: 0 0 auto;
+    border-top: 1px solid var(--lab-border);
+    background: var(--lab-panel-2);
+    max-height: 46%;
+    display: flex;
+    flex-direction: column;
+  }
+  .drawer summary {
+    padding: 9px 14px;
+    cursor: pointer;
+    color: var(--lab-muted);
+    font-size: 10px;
+    letter-spacing: .12em;
+    list-style: none;
+  }
+  .drawer summary::-webkit-details-marker { display: none; }
+  .drawer textarea {
+    width: 100%;
+    height: 148px;
+    resize: vertical;
+    padding: 10px 12px;
+    border: 0;
+    border-top: 1px solid var(--lab-border);
+    background: #101216;
+    color: #b7c0cd;
+    font-family: Consolas, "SFMono-Regular", monospace;
+    font-size: 11px;
+    line-height: 1.55;
+    tab-size: 2;
+  }
+  .drawer textarea:focus { outline: none; }
+  .diag {
+    max-height: 92px;
+    overflow: auto;
+    padding: 4px 12px;
+    border-top: 1px solid var(--lab-border);
+  }
+  .diag:empty { display: none; }
+  .diag-item {
+    display: flex;
+    gap: 8px;
+    padding: 3px 0;
+    font-size: 10.5px;
+  }
+  .diag-item .badge {
+    flex: 0 0 auto;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 9px;
+    line-height: 15px;
+  }
+  .diag-item.error .badge { background: #4a2226; color: #ff9aa2; }
+  .diag-item.warn .badge { background: #46391b; color: #f2c879; }
+  .diag-item .text { color: var(--lab-muted); min-width: 0; overflow-wrap: anywhere; }
+  .statusline {
+    flex: 0 0 auto;
+    padding: 7px 14px;
+    border-top: 1px solid var(--lab-border);
+    color: var(--lab-muted);
+    font-size: 10.5px;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #2c323b; border-radius: 999px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="mark">R</span>主题实验室</div>
+  <div class="theme-meta">
+    <strong id="theme-name">加载中…</strong>
+    <span class="path" id="theme-path"></span>
+  </div>
+  <div class="topbar-actions">
+    <label class="toggle"><input type="checkbox" id="show-settings"> 设置弹窗</label>
+    <button class="ghost" id="btn-reset">重置</button>
+    <button class="primary" id="btn-save">保存 TOML</button>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="layers">
+    <div class="panel-title">图层</div>
+    <button class="layer" data-target="layer-window"><span class="dot"></span>窗口<span class="hint">shell</span></button>
+    <button class="layer" data-target="layer-menu"><span class="dot"></span>菜单栏<span class="hint">toolbar</span></button>
+    <button class="layer" data-target="layer-sidebar"><span class="dot"></span>侧栏<span class="hint">sidebar</span></button>
+    <button class="layer" data-target="layer-tabs"><span class="dot"></span>侧栏标签<span class="hint">tabs</span></button>
+    <button class="layer" data-target="layer-tree"><span class="dot"></span>文件树<span class="hint">tree</span></button>
+    <button class="layer" data-target="layer-editor"><span class="dot"></span>编辑器<span class="hint">editor</span></button>
+    <button class="layer" data-target="layer-code"><span class="dot"></span>代码块<span class="hint">code</span></button>
+    <button class="layer" data-target="settings-card" data-show-settings="1"><span class="dot"></span>设置弹窗<span class="hint">dialog</span></button>
+    <button class="layer" data-target="layer-status"><span class="dot"></span>状态栏<span class="hint">status</span></button>
+  </aside>
+
+  <section class="canvas-wrap">
+    <div class="stage">
+      <div class="window" id="layer-window">
+        <div class="menu-bar" id="layer-menu">
+          <span>文件</span><span>编辑</span><span>查看</span><span>主题</span>
+        </div>
+        <div class="window-body">
+          <aside class="sidebar" id="layer-sidebar">
+            <div class="brand-row">Rusk</div>
+            <div class="tabs" id="layer-tabs">
+              <span class="tab active">文件</span><span class="tab">大纲</span>
+            </div>
+            <div class="tree" id="layer-tree">
+              <div class="tree-row"><span class="chev">▾</span><span class="glyph">▤</span>samples</div>
+              <div class="tree-row indent selected"><span class="glyph">▦</span>tour.md</div>
+              <div class="tree-row indent"><span class="glyph">▦</span>theme.toml</div>
+              <div class="tree-row"><span class="chev">▸</span><span class="glyph">▤</span>docs</div>
+              <div class="tree-row"><span class="chev">▸</span><span class="glyph">▤</span>crates</div>
+            </div>
+          </aside>
+          <article class="editor" id="layer-editor">
+            <div class="crumbs">samples / tour.md</div>
+            <h1>写在前面</h1>
+            <p>Rusk 是一个<strong>源码优先</strong>的 Markdown 编辑器，<em>预览与源码</em>始终一一对应。主题只描述语义，不描述布局。</p>
+            <blockquote>好的主题让文档成为唯一的焦点，界面自己退到背景里。</blockquote>
+            <h2>快速开始</h2>
+            <ul>
+              <li>打开一个 Markdown 文件</li>
+              <li>用 <code>Ctrl+M</code> 切换预览与源码</li>
+              <li>在右侧修改 token，窗口实时更新</li>
+            </ul>
+            <pre id="layer-code"><code>rusk --theme-lab
+# 修改 CSS 变量后点击「保存 TOML」</code></pre>
+            <table>
+              <thead><tr><th>Token</th><th>用途</th></tr></thead>
+              <tbody>
+                <tr><td>shell.accent</td><td>光标、链接与主操作</td></tr>
+                <tr><td>editor.text</td><td>正文颜色</td></tr>
+                <tr><td>metrics.card_radius</td><td>卡片与浮层圆角</td></tr>
+              </tbody>
+            </table>
+            <div class="card">卡片示例：引用、提示与嵌入内容共用相同的背景、边框与圆角。</div>
+            <p><a href="#">一个链接</a>、<del>已删除的文字</del>与<code>行内代码</code>。</p>
+          </article>
+        </div>
+        <div class="status-bar" id="layer-status">
+          <span>tour.md</span><span>●</span>
+          <span class="spacer"></span>
+          <span class="muted">行 12, 列 4</span>
+          <span class="pill">预览</span>
+        </div>
+
+        <div class="settings-overlay" id="layer-settings" hidden>
+          <div class="settings-card" id="settings-card">
+            <div class="settings-head">
+              <b>设置</b><small>主题、字体与外观</small>
+              <button class="x" id="settings-close">✕</button>
+            </div>
+            <div class="settings-body">
+              <nav class="settings-nav">
+                <span class="on">主题</span><span>字体</span><span>外观</span><span>行为</span>
+              </nav>
+              <div class="settings-pane">
+                <div class="settings-section">主题</div>
+                <div class="theme-row on"><span class="swatch"></span>当前主题<small>编辑中</small></div>
+                <div class="theme-row"><span class="swatch"></span>Rusk Light</div>
+                <div class="settings-section">字号</div>
+                <div class="slider">
+                  <div class="track"><div class="fill"></div><div class="knob"></div></div>
+                  <span>15</span>
+                </div>
+                <div class="settings-foot">
+                  <button>取消</button><button class="primary">应用</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="inspector">
+    <div class="panel-title">Token 检查器</div>
+    <div class="sections" id="inspector"></div>
+    <details class="drawer" open>
+      <summary>CSS 样式表</summary>
+      <textarea id="css" spellcheck="false"></textarea>
+      <div class="diag" id="diag"></div>
+    </details>
+    <div class="statusline"><span id="status">就绪</span></div>
+  </aside>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var params = new URLSearchParams(location.search);
+  var token = params.get("token") || "";
+  var root = document.documentElement;
+  var cssArea = document.getElementById("css");
+  var diag = document.getElementById("diag");
+  var inspector = document.getElementById("inspector");
+  var status = document.getElementById("status");
+  var nameEl = document.getElementById("theme-name");
+  var pathEl = document.getElementById("theme-path");
+
+  var cssText = "";
+  var timer = 0;
+
+  var GROUPS = [
+    ["shell", "窗口与外壳"],
+    ["editor", "编辑器"],
+    ["heading", "标题"],
+    ["sidebar", "侧栏"],
+    ["toolbar", "菜单栏"],
+    ["status_bar", "状态栏"],
+    ["tabs", "侧栏标签"],
+    ["tree", "文件树与大纲"],
+    ["input", "输入框"],
+    ["button", "按钮"],
+    ["metrics", "度量"],
+    ["fonts", "字体"]
+  ];
+
+  function api(path) {
+    return path + "?token=" + encodeURIComponent(token);
+  }
+
+  function setStatus(text) {
+    status.textContent = text;
+  }
+
+  function applyVars(vars) {
+    if (!vars) return;
+    Object.keys(vars).forEach(function (name) {
+      root.style.setProperty(name, vars[name]);
+    });
+  }
+
+  function renderDiagnostics(items) {
+    diag.textContent = "";
+    (items || []).forEach(function (item) {
+      var row = document.createElement("div");
+      row.className = "diag-item " + (item.warning ? "warn" : "error");
+      var badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = item.warning ? "警告" : "错误";
+      var text = document.createElement("span");
+      text.className = "text";
+      text.textContent = item.name + "：" + item.message;
+      row.appendChild(badge);
+      row.appendChild(text);
+      diag.appendChild(row);
+    });
+  }
+
+  function isOpaque(value) {
+    return /^#[0-9a-fA-F]{6}$/.test(value);
+  }
+
+  function setDecl(name, value) {
+    var escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    var pattern = new RegExp("(" + escaped + "\\s*:\\s*)([^;\\n]*)");
+    if (pattern.test(cssText)) {
+      cssText = cssText.replace(pattern, function (_match, head) {
+        return head + value;
+      });
+    } else {
+      if (cssText && !/\n$/.test(cssText)) cssText += "\n";
+      cssText += name + ": " + value + ";\n";
+    }
+    cssArea.value = cssText;
+    schedulePreview();
+  }
+
+  function schedulePreview() {
+    clearTimeout(timer);
+    timer = setTimeout(preview, 180);
+  }
+
+  async function preview() {
+    try {
+      var response = await fetch(api("/api/preview"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ css: cssText })
+      });
+      var data = await response.json();
+      applyVars(data.vars);
+      renderDiagnostics(data.diagnostics);
+      setStatus(data.ok ? "已同步到应用窗口" : "部分值无效，已忽略");
+    } catch (error) {
+      setStatus("预览失败：" + error.message);
+    }
+  }
+
+  async function save() {
+    try {
+      setStatus("保存中…");
+      var response = await fetch(api("/api/save"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ css: cssText })
+      });
+      var data = await response.json();
+      renderDiagnostics(data.diagnostics);
+      if (data.ok) {
+        pathEl.textContent = data.path || "";
+        setStatus("已保存：" + data.path);
+      } else {
+        setStatus(data.message || "保存失败");
+      }
+    } catch (error) {
+      setStatus("保存失败：" + error.message);
+    }
+  }
+
+  function hydrate(data) {
+    cssText = data.css || "";
+    cssArea.value = cssText;
+    nameEl.textContent = data.name || "自定义主题";
+    pathEl.textContent = data.path || "尚未保存到文件";
+    applyVars(data.vars);
+    renderInspector(data.entries || []);
+    renderDiagnostics([]);
+    setStatus("就绪");
+  }
+
+  async function loadTheme() {
+    try {
+      var response = await fetch(api("/api/theme"));
+      hydrate(await response.json());
+    } catch (error) {
+      setStatus("无法加载主题：" + error.message);
+    }
+  }
+
+  async function resetTheme() {
+    try {
+      var response = await fetch(api("/api/reset"), { method: "POST" });
+      hydrate(await response.json());
+      setStatus("已重置到起始主题");
+    } catch (error) {
+      setStatus("重置失败：" + error.message);
+    }
+  }
+
+  function colorControl(entry) {
+    var wrap = document.createElement("div");
+    wrap.className = "control";
+
+    var text = document.createElement("input");
+    text.type = "text";
+    text.value = entry.value;
+    text.spellcheck = false;
+    text.addEventListener("change", function () {
+      var value = text.value.trim();
+      if (!/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(value)) {
+        text.value = entry.value;
+        return;
+      }
+      entry.value = value;
+      if (picker) picker.value = value.slice(0, 7);
+      setDecl(entry.name, value);
+    });
+
+    var picker = null;
+    if (isOpaque(entry.value)) {
+      picker = document.createElement("input");
+      picker.type = "color";
+      picker.value = entry.value;
+      picker.addEventListener("input", function () {
+        entry.value = picker.value;
+        text.value = picker.value;
+        setDecl(entry.name, picker.value);
+      });
+      wrap.appendChild(picker);
+    }
+
+    wrap.appendChild(text);
+    return wrap;
+  }
+
+  function numberControl(entry) {
+    var wrap = document.createElement("div");
+    wrap.className = "control";
+
+    var input = document.createElement("input");
+    input.type = "number";
+    input.step = entry.unit === "px" ? "1" : "0.05";
+    input.value = entry.value;
+    input.addEventListener("change", function () {
+      var raw = input.value.trim();
+      if (raw === "" || isNaN(Number(raw))) {
+        input.value = entry.value;
+        return;
+      }
+      entry.value = raw;
+      setDecl(entry.name, raw + entry.unit);
+    });
+
+    wrap.appendChild(input);
+    if (entry.unit) {
+      var unit = document.createElement("span");
+      unit.className = "unit";
+      unit.textContent = entry.unit;
+      wrap.appendChild(unit);
+    }
+    return wrap;
+  }
+
+  function renderInspector(entries) {
+    inspector.textContent = "";
+    var byGroup = {};
+    entries.forEach(function (entry) {
+      (byGroup[entry.group] = byGroup[entry.group] || []).push(entry);
+    });
+
+    GROUPS.forEach(function (pair) {
+      var items = byGroup[pair[0]];
+      if (!items || !items.length) return;
+
+      var head = document.createElement("div");
+      head.className = "section-head";
+      head.textContent = pair[1];
+      inspector.appendChild(head);
+
+      items.forEach(function (entry) {
+        var row = document.createElement("div");
+        row.className = "row";
+
+        var label = document.createElement("div");
+        label.className = "row-label";
+        var title = document.createElement("b");
+        title.textContent = entry.label;
+        var code = document.createElement("code");
+        code.textContent = entry.name;
+        label.appendChild(title);
+        label.appendChild(code);
+
+        row.appendChild(label);
+        row.appendChild(entry.kind === "color" ? colorControl(entry) : numberControl(entry));
+        inspector.appendChild(row);
+      });
+    });
+  }
+
+  function syncSettings() {
+    var show = document.getElementById("show-settings").checked;
+    document.getElementById("layer-settings").hidden = !show;
+  }
+
+  document.querySelectorAll(".layer").forEach(function (button) {
+    button.addEventListener("click", function () {
+      document.querySelectorAll(".hl").forEach(function (element) {
+        element.classList.remove("hl");
+      });
+      document.querySelectorAll(".layer").forEach(function (other) {
+        other.classList.toggle("active", other === button);
+      });
+      var target = document.getElementById(button.dataset.target);
+      if (target) target.classList.add("hl");
+      if (button.dataset.showSettings) {
+        document.getElementById("show-settings").checked = true;
+        syncSettings();
+      }
+    });
+  });
+
+  document.getElementById("show-settings").addEventListener("change", syncSettings);
+  document.getElementById("settings-close").addEventListener("click", function () {
+    document.getElementById("show-settings").checked = false;
+    syncSettings();
+  });
+  document.getElementById("btn-save").addEventListener("click", save);
+  document.getElementById("btn-reset").addEventListener("click", resetTheme);
+
+  cssArea.addEventListener("input", function () {
+    cssText = cssArea.value;
+    schedulePreview();
+  });
+
+  loadTheme();
+})();
+</script>
+</body>
+</html>

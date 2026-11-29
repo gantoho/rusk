@@ -1,4 +1,21 @@
+---
+title: Markdown 全语法对照样例
+tags: [markdown, theme, sample]
+---
+
 # Markdown 全语法对照样例
+
+## 标题层级
+
+### 三级标题
+
+#### 四级标题
+
+##### 五级标题
+
+###### 六级标题
+
+### 带属性标题 {#custom-heading}
 
 这是一段普通段落，包含 **粗体**、*斜体*、~~删除线~~、`行内代码`、[链接](https://commonmark.org)、<https://example.com>、行内数学 $a^2+b^2=c^2$ 和脚注引用[^1]。
 
@@ -83,9 +100,15 @@ print("tilde fence")
   <strong>HTML block</strong>
 </div>
 
+## 数学公式块
+
+$$
+\int_0^1 x^2\,dx = \frac{1}{3}
+$$
+
 ## 图片
 
-![Rusk icon](../assets/icon.png)
+![Rusk cover](assets/cover.png)
 
 ## 链接引用
 

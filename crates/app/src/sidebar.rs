@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use iced::border::Radius;
-use iced::widget::space;
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
@@ -12,8 +11,7 @@ use core::Document;
 use core::markdown::OutlineItem;
 
 use crate::app::Message;
-use crate::editor;
-use crate::theme::*;
+use crate::theme_ui::ui;
 
 /// Which list the sidebar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,10 +20,9 @@ pub enum SidebarTab {
     Outline,
 }
 
-/// Sidebar state: the selected tab, the open panel, and the file tree.
+/// Sidebar state: the selected tab and the file tree.
 pub struct Sidebar {
     tab: SidebarTab,
-    open_menu: bool,
     explorer: Explorer,
 }
 
@@ -33,7 +30,6 @@ impl Default for Sidebar {
     fn default() -> Self {
         Self {
             tab: SidebarTab::Files,
-            open_menu: false,
             explorer: Explorer::default(),
         }
     }
@@ -42,15 +38,6 @@ impl Default for Sidebar {
 impl Sidebar {
     pub fn set_tab(&mut self, tab: SidebarTab) {
         self.tab = tab;
-        self.open_menu = false;
-    }
-
-    pub fn toggle_open_menu(&mut self) {
-        self.open_menu = !self.open_menu;
-    }
-
-    pub fn close_open_menu(&mut self) {
-        self.open_menu = false;
     }
 
     pub fn open_dir(&mut self, root: PathBuf) {
@@ -66,46 +53,40 @@ impl Sidebar {
     }
 
     pub fn view(&self, doc: &Document, outline: &[OutlineItem]) -> Element<'static, Message> {
-        let tabs = row![
-            tab_button("Files", SidebarTab::Files, self.tab == SidebarTab::Files),
-            tab_button(
-                "Outline",
-                SidebarTab::Outline,
-                self.tab == SidebarTab::Outline
-            ),
-        ]
-        .spacing(2);
-
-        let header =
-            row![tabs, space::horizontal(), open_button(self.open_menu)].align_y(Alignment::Center);
-
-        let mut body = column![header]
-            .spacing(8)
-            .padding(Padding {
-                top: 12.0,
-                right: 8.0,
-                bottom: 12.0,
-                left: 8.0,
-            })
+        let mut body = column![brand_row(), tab_strip(self.tab)]
+            .spacing(10)
+            .width(Length::Fill)
             .height(Length::Fill);
 
-        if self.open_menu {
-            body = body.push(self.open_panel());
-        }
+        body = body.push(section_label("工作区"));
 
         let content = match self.tab {
             SidebarTab::Files => self.files_panel(doc),
             SidebarTab::Outline => outline_items(doc, outline),
         };
-        body = body.push(scrollable(content).height(Length::Fill));
-
-        container(body)
-            .width(Length::Fixed(240.0))
+        let tree = container(scrollable(content).height(Length::Fill))
+            .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style {
-                background: Some(SIDEBAR_BG.into()),
+                background: Some(ui().tree.background.into()),
+                ..Default::default()
+            });
+        body = body.push(tree);
+
+        let sidebar = ui().sidebar;
+        container(body)
+            .width(Length::Fixed(ui().metrics.sidebar_width))
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 14.0,
+                right: 10.0,
+                bottom: 10.0,
+                left: 10.0,
+            })
+            .style(move |_| container::Style {
+                background: Some(sidebar.background.into()),
                 border: Border {
-                    color: BORDER,
+                    color: sidebar.border,
                     width: 1.0,
                     radius: Radius::from(0.0),
                 },
@@ -119,17 +100,17 @@ impl Sidebar {
         let mut tree = column![].spacing(1).width(Length::Fill);
         if self.explorer.entries.is_empty() {
             let hint = if self.explorer.root.is_some() {
-                "No Markdown files here"
+                "这里没有 Markdown 文件"
             } else {
-                "Open a folder or a file"
+                "打开文件夹或文件"
             };
             tree = tree.push(
-                container(text(hint).size(12).color(SUBTLE))
+                container(text(hint).size(11).color(ui().tree.muted))
                     .padding(Padding {
-                        top: 8.0,
+                        top: 10.0,
                         right: 8.0,
-                        bottom: 8.0,
-                        left: 4.0,
+                        bottom: 10.0,
+                        left: 8.0,
                     })
                     .width(Length::Fill),
             );
@@ -140,58 +121,41 @@ impl Sidebar {
         tree.into()
     }
 
-    /// The small drop-down panel behind the "Open" button.
-    fn open_panel(&self) -> Element<'static, Message> {
-        container(
-            column![
-                panel_item("Open Folder…", Message::OpenFolderDialog),
-                panel_item("Open File…", Message::Editor(editor::Message::Open)),
-            ]
-            .spacing(1),
-        )
-        .width(Length::Fill)
-        .padding(4)
-        .style(|_| container::Style {
-            background: Some(TOOLBAR_BG.into()),
-            border: Border {
-                color: BORDER,
-                width: 1.0,
-                radius: Radius::from(8.0),
-            },
-            ..Default::default()
-        })
-        .into()
-    }
-
     /// One row of the file tree: a folder that toggles, or a file that opens.
     fn explorer_row(&self, doc: &Document, entry: &ExplorerEntry) -> Element<'static, Message> {
         let selected = !entry.is_dir && doc.path() == Some(entry.path.as_path());
-        let arrow = if entry.is_dir {
+        let icon = if entry.is_dir {
             if self.explorer.expanded.contains(&entry.path) {
                 "▾"
             } else {
                 "▸"
             }
         } else {
-            " "
+            "▤"
         };
-        let indent = 6.0 + 12.0 * entry.depth as f32;
-        let color = if selected { TEXT } else { MUTED };
+        let indent = 4.0 + 12.0 * entry.depth as f32;
+        let tree = ui().tree;
+        let color = if selected {
+            tree.selected_text
+        } else {
+            tree.text
+        };
 
         let label = container(
             row![
-                text(arrow)
-                    .size(11)
-                    .color(SUBTLE)
-                    .width(Length::Fixed(12.0)),
-                text(entry.name.clone()).size(13).color(color),
+                text(icon)
+                    .size(10)
+                    .color(tree.muted)
+                    .width(Length::Fixed(14.0)),
+                text(entry.name.clone()).size(12).color(color),
             ]
+            .spacing(4)
             .align_y(Alignment::Center),
         )
         .padding(Padding {
-            top: 4.0,
+            top: 6.0,
             right: 8.0,
-            bottom: 4.0,
+            bottom: 6.0,
             left: indent,
         })
         .width(Length::Fill);
@@ -218,11 +182,11 @@ fn outline_items(doc: &Document, outline: &[OutlineItem]) -> Element<'static, Me
 
     if outline.is_empty() {
         items = items.push(
-            container(text("No headings yet").size(12).color(SUBTLE))
+            container(text("还没有标题").size(11).color(ui().tree.muted))
                 .padding(Padding {
-                    top: 8.0,
+                    top: 10.0,
                     right: 10.0,
-                    bottom: 8.0,
+                    bottom: 10.0,
                     left: 10.0,
                 })
                 .width(Length::Fill),
@@ -230,13 +194,18 @@ fn outline_items(doc: &Document, outline: &[OutlineItem]) -> Element<'static, Me
     } else {
         for (index, item) in outline.iter().enumerate() {
             let selected = current == Some(index);
-            let color = if selected { TEXT } else { MUTED };
+            let tree = ui().tree;
+            let color = if selected {
+                tree.selected_text
+            } else {
+                tree.text
+            };
             let indent = 8.0 + 14.0 * f32::from(item.level.saturating_sub(1));
 
-            let label = container(text(item.text.clone()).size(13).color(color)).padding(Padding {
-                top: 5.0,
+            let label = container(text(item.text.clone()).size(12).color(color)).padding(Padding {
+                top: 6.0,
                 right: 10.0,
-                bottom: 5.0,
+                bottom: 6.0,
                 left: indent,
             });
 
@@ -267,98 +236,120 @@ fn current_outline(doc: &Document, outline: &[OutlineItem]) -> Option<usize> {
     current
 }
 
-/// A sidebar tab ("Files" / "Outline").
-fn tab_button(label: &'static str, tab: SidebarTab, selected: bool) -> Element<'static, Message> {
-    let color = if selected { TEXT } else { SUBTLE };
-    button(text(label).size(12).color(color))
-        .on_press(Message::SelectTab(tab))
+/// The wordmark above the tabs, mirroring the theme lab's mock.
+fn brand_row() -> Element<'static, Message> {
+    let mut font = ui().ui_font;
+    font.weight = iced::font::Weight::Bold;
+    container(text("Rusk").font(font).size(12).color(ui().shell.text))
+        .width(Length::Fill)
         .padding(Padding {
-            top: 5.0,
-            right: 10.0,
-            bottom: 5.0,
-            left: 10.0,
-        })
-        .style(move |_theme, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(HOVER.into()),
-                _ if selected => Some(CURRENT.into()),
-                _ => None,
-            },
-            text_color: color,
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: Radius::from(6.0),
-            },
-            ..Default::default()
+            top: 0.0,
+            right: 4.0,
+            bottom: 2.0,
+            left: 4.0,
         })
         .into()
 }
 
-/// The "Open" button that reveals the open panel.
-fn open_button(open: bool) -> Element<'static, Message> {
-    let color = if open { TEXT } else { MUTED };
-    let label = if open { "Open ▴" } else { "Open ▾" };
-    button(text(label).size(11).color(color))
-        .on_press(Message::ToggleOpenMenu)
-        .padding(Padding {
-            top: 4.0,
-            right: 10.0,
-            bottom: 4.0,
-            left: 10.0,
-        })
-        .style(move |_theme, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(HOVER.into()),
-                _ if open => Some(CURRENT.into()),
-                _ => None,
-            },
-            text_color: color,
-            border: Border {
-                color: BORDER,
-                width: 1.0,
-                radius: Radius::from(6.0),
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-/// One row inside the open panel.
-fn panel_item(label: &'static str, message: Message) -> Element<'static, Message> {
-    button(
-        container(text(label).size(12).color(TEXT))
-            .width(Length::Fill)
-            .padding(Padding {
-                top: 5.0,
-                right: 8.0,
-                bottom: 5.0,
-                left: 8.0,
-            }),
+/// The Files / Outline switch, drawn as one rounded segment track.
+fn tab_strip(current: SidebarTab) -> Element<'static, Message> {
+    container(
+        row![
+            tab_button("文件", SidebarTab::Files, current == SidebarTab::Files),
+            tab_button("大纲", SidebarTab::Outline, current == SidebarTab::Outline),
+        ]
+        .spacing(2),
     )
-    .on_press(message)
     .width(Length::Fill)
-    .padding(0)
-    .style(|_theme, status| row_style(status, false))
+    .padding(2)
+    .style(|_| {
+        let tabs = ui().tabs;
+        container::Style {
+            background: Some(tabs.background.into()),
+            border: Border {
+                color: tabs.border,
+                width: 1.0,
+                radius: Radius::from(ui().metrics.radius),
+            },
+            ..Default::default()
+        }
+    })
     .into()
 }
 
-/// Rounded row background shared by tree, outline, and panel entries.
+fn section_label(label: &'static str) -> Element<'static, Message> {
+    container(text(label).size(10).color(ui().sidebar.muted))
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 2.0,
+            right: 2.0,
+            bottom: 0.0,
+            left: 2.0,
+        })
+        .into()
+}
+
+/// A sidebar tab ("Files" / "Outline").
+fn tab_button(label: &'static str, tab: SidebarTab, selected: bool) -> Element<'static, Message> {
+    button(text(label).size(11))
+        .on_press(Message::SelectTab(tab))
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 4.0,
+            right: 8.0,
+            bottom: 4.0,
+            left: 8.0,
+        })
+        .style(move |_theme, status| {
+            let tabs = ui().tabs;
+            let background = if selected {
+                Some(tabs.active_bg.into())
+            } else {
+                match status {
+                    button::Status::Hovered => Some(tabs.hover_bg.into()),
+                    button::Status::Pressed => Some(tabs.active_bg.into()),
+                    _ => None,
+                }
+            };
+            button::Style {
+                background,
+                text_color: if selected {
+                    tabs.active_text
+                } else {
+                    tabs.text
+                },
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: Radius::from((ui().metrics.radius - 2.0).max(1.0)),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+/// Rounded row background shared by tree and outline entries.
 fn row_style(status: button::Status, selected: bool) -> button::Style {
+    let tree = ui().tree;
     let background = match status {
-        button::Status::Hovered => Some(HOVER.into()),
-        button::Status::Pressed => Some(PRESSED.into()),
-        _ if selected => Some(CURRENT.into()),
+        button::Status::Hovered => Some(tree.hover_bg.into()),
+        button::Status::Pressed => Some(tree.selected_bg.into()),
+        _ if selected => Some(tree.selected_bg.into()),
         _ => None,
     };
 
     button::Style {
         background,
-        text_color: if selected { TEXT } else { MUTED },
+        text_color: if selected {
+            tree.selected_text
+        } else {
+            tree.text
+        },
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: Radius::from(6.0),
+            radius: Radius::from(ui().metrics.radius),
         },
         ..Default::default()
     }

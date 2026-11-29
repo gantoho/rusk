@@ -40,7 +40,7 @@ iced 自绘 Widget：排版、绘制、命中测试、光标、输入
 
 ## 3. crate 划分
 
-工作区有两个包：
+工作区有三个包：
 
 - `crates/core`（包名 `core`）：无 UI 依赖的文档内核。
   - `buffer.rs`：`ropey` 封装；对外使用 UTF-8 字节偏移，提供行列、切片、字素移动与 `snap_byte`。
@@ -52,12 +52,21 @@ iced 自绘 Widget：排版、绘制、命中测试、光标、输入
   - `markdown/literal.rs`：“声明键”与未闭合 fence 的字面量化。
   - `nodes.rs`：把叶子块切成节点，建立“源码行 → 节点”的归属表与回显策略。
   - `projection.rs`：把块投影成显示字符串 + 源码段映射；`reveals()` 是唯一的揭示判定。
+- `crates/theme`（包名 `theme`）：无 GUI 依赖的主题模型。
+  - `model.rs`：语义 token（颜色 / 字体 / 尺寸）、区域覆盖与内置深/浅色默认值。
+  - `color.rs`：颜色类型、`#RRGGBB[AA]` 解析与序列化。
+  - `loader.rs`：TOML/JSON 解析、区域合并、语义校验与完整主题写回。
+  - `metrics.rs`：WCAG 对比度诊断。
 - `crates/app`（包名 `app`，二进制名 `rusk`）：`iced` 原生外壳。
-  - `app.rs`：应用状态、消息、状态栏、非 Windows 工具栏、文件对话框。
+  - `app.rs`：应用状态、消息、菜单栏组装、状态栏、文件对话框。
   - `editor.rs`：自绘编辑器 Widget：排版、绘制、命中测试、键盘/指针/IME、滚动条。
   - `sidebar.rs`：`Files` / `Outline` 两个 tab、文件树、打开面板。
-  - `theme.rs`：外壳配色。
-  - `menu.rs`：Windows 原生菜单（`muda`）与事件桥接。
+  - `theme_ui.rs`：把主题 token（含区域覆盖）转成 iced 的颜色、字体与尺寸。
+  - `settings.rs`：设置对话框（主题 token 渲染的居中模态层）与颜色 token 表。
+  - `studio.rs`：独立主题工作台窗口：只读全语法示例 + token 编辑与保存。
+  - `theme_lab/`：浏览器主题实验室：token ↔ CSS 变量映射、只监听 loopback 的 HTTP 服务与内嵌页面。
+  - `native_dialog.rs`：系统原生颜色/字体对话框（Windows）。
+  - `menu.rs`：应用内菜单栏（文件 / 编辑 / 查看 / 主题）与下拉菜单，菜单项映射为编辑器命令。
 
 `core` 不含任何 GUI 类型；`app` 不含任何 Markdown 语义判断。
 
@@ -152,6 +161,8 @@ for each leaf block:
 
 当节点以 `Source` 回显时，该节点的块装饰必须跳过，避免“源码 + 装饰”叠加（例如 `---` 与横线同时出现）。
 
+同理，只要一个行内构造的分隔符（`**`、`*` 等）在屏幕上可见，它的正文就不再叠加加粗字重：源码本来就写着 `**`，再画一层粗体等于把强调算两遍，也不符合“看到的就是源码”的直觉。标记隐藏、恢复渲染时才重新加粗。
+
 ## 7. 投影
 
 `project(block, source, reveal)` 输出显示文本与映射段：
@@ -198,7 +209,7 @@ MapSeg {
 
 - 编辑器在 Windows 上使用 `Consolas` 作为等宽拉丁字体，并**显式命名家族**而不是使用泛型 `Monospace`。泛型 `Monospace` 的 CJK 缺失字形会回退到日文 `MS Gothic`，字形明显偏小；命名家族则走 common fallback，中文落到 `Microsoft YaHei UI` 的同一字号字形。
 - 粗体同理：`Consolas` 缺 CJK 粗体时回退到 `Microsoft YaHei UI Bold`，字号不变。
-- 外壳（侧栏、工具栏、状态栏）通过 `default_font` 统一为 `Microsoft YaHei UI`，中西文标签同字号。
+- 外壳（菜单栏、侧栏、状态栏）通过 `default_font` 统一为 `Microsoft YaHei UI`，中西文标签同字号。
 - 斜体不请求 `Italic` 样式：CJK 字体普遍没有真正的斜体；Windows 的斜体回退会选到另一家族并按 0.8 倍缩放，正是“中文大大小小不统一”的来源。强调改为 `EMPHASIS` 颜色标识，排版度量保持一致。
 
 图片固有尺寸按路径缓存（只读一次），避免输入时反复读盘。
@@ -227,8 +238,8 @@ MapSeg {
 
 - `app.rs` 持有 `Document`、当前 `Projected`、大纲与 `Sidebar`；所有消息处理完后统一重算投影与大纲。
 - 状态栏显示文件名、未保存标记、行列位置与模式胶囊。
-- Windows 使用 `muda` 原生菜单；点击事件经后台线程转发为 `iced` subscription。其他平台显示应用内工具栏。
-- 侧栏 `Files` / `Outline` 两个 tab；`Open ▾` 展开面板，选择后调用 `rfd` 异步文件/文件夹对话框。
+- 菜单栏完全自绘（文件 / 编辑 / 查看 / 主题），点击项经 `Message::Menu` 映射为编辑器命令；打开后点击菜单外区域或再次点击同一项关闭。
+- 侧栏 `Files` / `Outline` 两个 tab；打开文件/文件夹通过菜单栏「文件」进入。
 - 命令行第一个非选项参数会在启动时作为文件打开，并自动在侧栏中定位。
 
 ## 12. 渲染时机（规范）

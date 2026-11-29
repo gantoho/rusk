@@ -1,0 +1,55 @@
+# A sample third-party theme: it only overrides what differs from the
+# built-in dark palette. Copy it to
+#   <repo>/.rusk/themes/ocean-night.toml
+# or to the global theme directory, then run:
+#   rusk --theme ocean-night
+schema = 1
+
+[meta]
+name = "Ocean Night"
+author = "Rusk"
+version = "0.1.0"
+extends = "builtin:dark"
+
+[colors.shell]
+window_bg = "#071018"
+sidebar_bg = "#0a1722"
+toolbar_bg = "#08131d"
+border = "#1b2f3f"
+accent = "#4cc9f0"
+accent_soft = "#4cc9f024"
+hover = "#102435"
+pressed = "#153046"
+current = "#12394d"
+ink = "#04121a"
+
+[colors.editor]
+background = "#08131d"
+text = "#d7e6f0"
+bold = "#f4fbff"
+emphasis = "#8bd3f7"
+caret = "#4cc9f0"
+selection = "#4cc9f038"
+code = "#ffd08a"
+code_bg = "#ffd08a1a"
+link = "#72d6ff"
+card_bg = "#0d1e2b"
+card_border = "#1d3648"
+bullet = "#4cc9f0"
+quote_bar = "#4cc9f0"
+quote_bg = "#4cc9f00d"
+table_header_bg = "#102638"
+table_rule = "#1f3b50"
+scroll_thumb_active = "#4cc9f0bf"
+
+[[colors.heading]]
+level = 1
+color = "#e8f7ff"
+
+[[colors.heading]]
+level = 2
+color = "#9fe4ff"
+
+[[colors.heading]]
+level = 3
+color = "#7cc4e8"

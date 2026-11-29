@@ -13,9 +13,19 @@ path = "src/main.rs"
 
 [dependencies]
 core.workspace = true
-iced = { version = "0.14", features = ["advanced", "image-without-codecs"] }
+theme.workspace = true
+iced = { version = "0.14", features = ["advanced", "image-without-codecs", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 rfd = "0.15"
+serde_json = "1"
+tiny_http = "0.12"
 
 [target.'cfg(windows)'.dependencies]
-muda = { version = "0.22", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+] }

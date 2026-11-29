@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use crate::markdown::{Block, InlineStyle, MarkerKind, PrefixKind, TokenKind};
+use crate::markdown::{Block, InlineMarker, InlineStyle, MarkerKind, PrefixKind, TokenKind};
 use crate::selection::Selection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +195,15 @@ struct Piece {
 pub fn project(block: &Block, source: &str, reveal: Selection) -> Projection {
     let mut pieces: Vec<Piece> = Vec::new();
 
+    // A revealed construct shows its delimiters, so the text there reads as
+    // literal source: painting the bold face too would count the emphasis
+    // twice. Tokens outside a revealed construct keep their emphasis.
+    let revealed: Vec<&InlineMarker> = block
+        .markers
+        .iter()
+        .filter(|marker| construct_revealed(reveal, &marker.outer, &marker.range))
+        .collect();
+
     for token in &block.tokens {
         if token.text.is_empty() {
             continue;
@@ -207,19 +216,24 @@ pub fn project(block: &Block, source: &str, reveal: Selection) -> Projection {
             TokenKind::Footnote => SegmentKind::Text,
             TokenKind::Text => SegmentKind::Text,
         };
+        let mut style = token.style;
+        if revealed.iter().any(|marker| {
+            marker.kind == MarkerKind::Strong
+                && marker.outer.start <= token.source.start
+                && token.source.end <= marker.outer.end
+        }) {
+            style.bold = false;
+        }
         pieces.push(Piece {
             source: token.source.clone(),
             text: token.text.clone(),
-            style: token.style,
+            style,
             kind,
             atomic: token.atomic,
         });
     }
 
-    for marker in &block.markers {
-        if !construct_revealed(reveal, &marker.outer, &marker.range) {
-            continue;
-        }
+    for marker in revealed {
         let raw = &source[marker.range.clone()];
         if raw.is_empty() {
             continue;
@@ -371,6 +385,27 @@ mod tests {
             let p = project(&doc.blocks[0], md, Selection::caret(head));
             assert_eq!(p.text, "A **bold** word", "content edge {head} reveals");
         }
+    }
+
+    #[test]
+    fn revealed_strong_markers_drop_bold() {
+        // The markers are on screen, so the text is literal source and must not
+        // also carry the bold face.
+        let md = "A **bold** word";
+        let doc = parse(md);
+        let revealed = project(&doc.blocks[0], md, Selection::caret(6));
+        assert!(revealed.text.contains("**"));
+        assert!(
+            revealed.segments.iter().all(|segment| !segment.style.bold),
+            "bold leaked into echoed source"
+        );
+
+        // With the markers hidden the emphasis returns.
+        let rendered = project(&doc.blocks[0], md, Selection::caret(0));
+        assert!(
+            rendered.segments.iter().any(|segment| segment.style.bold),
+            "rendered bold is missing"
+        );
     }
 
     #[test]
