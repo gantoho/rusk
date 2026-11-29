@@ -9,6 +9,7 @@
 //! cursor, and emits [`Message`]s that the application applies back onto the
 //! document.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -60,6 +61,9 @@ const LAYOUT_HEIGHT: f32 = 1_000_000.0;
 /// their gutters instead of stretching the measure, which keeps paragraphs at a
 /// readable line length on large displays.
 pub const MEASURE: f32 = 780.0;
+
+/// Cap on how many find matches are resolved into rectangles per layout.
+const FIND_MAX: usize = 500;
 
 /// Horizontal inset for the text column; `content_padding_x` is the minimum.
 fn content_padding(width: f32) -> f32 {
@@ -1948,6 +1952,10 @@ fn format_style(run: &Run) -> Format<Font> {
 pub struct Editor<'a, AppMessage> {
     doc: &'a Document,
     projected: &'a Projected,
+    /// The find query to highlight; empty while the find bar is closed.
+    find: &'a str,
+    /// One-shot ask from the app: scroll back to the caret on the next layout.
+    reveal: &'a Cell<bool>,
     on_message: Box<dyn Fn(Message) -> AppMessage + 'a>,
 }
 
@@ -1956,11 +1964,15 @@ impl<'a, AppMessage> Editor<'a, AppMessage> {
     pub fn new(
         doc: &'a Document,
         projected: &'a Projected,
+        find: &'a str,
+        reveal: &'a Cell<bool>,
         on_message: impl Fn(Message) -> AppMessage + 'a,
     ) -> Self {
         Self {
             doc,
             projected,
+            find,
+            reveal,
             on_message: Box::new(on_message),
         }
     }
@@ -2185,6 +2197,8 @@ struct State {
     strikes: Vec<Rectangle>,
     /// Pre-resolved backgrounds behind inline code.
     code_chips: Vec<Rectangle>,
+    /// Pre-resolved find-match rectangles, `(rect, is_current)`.
+    find_hits: Vec<(Rectangle, bool)>,
 }
 
 /// A scrollbar drag in progress.
@@ -2216,6 +2230,7 @@ impl State {
             visuals: Vec::new(),
             strikes: Vec::new(),
             code_chips: Vec::new(),
+            find_hits: Vec::new(),
         }
     }
 }
@@ -2240,6 +2255,11 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
+        // A reveal request is one-shot: consume it before the caret span is
+        // computed so the viewport follows the match we are about to select.
+        if self.reveal.replace(false) {
+            state.follow_caret = true;
+        }
         let display = self.projected.text();
 
         // Rebuild the text engine only when the projection changed.
@@ -2399,6 +2419,41 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         Point::new(rect.x, rect.y + rect.height * 0.55 - 0.5),
                         Size::new(rect.width.max(1.0), 1.0),
                     ));
+                }
+            }
+        }
+
+        // Resolve find matches into drawable rectangles, capped so a huge
+        // query cannot stall the layout pass.
+        state.find_hits.clear();
+        if !self.find.is_empty() {
+            let matches = self.doc.find_all(self.find);
+            let current = crate::find::find_current(&matches, self.doc.selection());
+            for (index, range) in matches.iter().enumerate().take(FIND_MAX) {
+                let start = self
+                    .projected
+                    .position(self.projected.source_to_display(range.start));
+                let end = self
+                    .projected
+                    .position(self.projected.source_to_display(range.end));
+                if start.line == end.line && start.column == end.column {
+                    continue;
+                }
+                state.engine.move_to(Cursor {
+                    position: end,
+                    selection: Some(start),
+                });
+                if let editor::Selection::Range(rectangles) = state.engine.selection() {
+                    let is_current = current == Some(index);
+                    for rect in rectangles {
+                        state.find_hits.push((
+                            Rectangle::new(
+                                Point::new(rect.x, rect.y),
+                                Size::new(rect.width, rect.height),
+                            ),
+                            is_current,
+                        ));
+                    }
                 }
             }
         }
@@ -2605,6 +2660,24 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         ..renderer::Quad::default()
                     },
                     ui.editor.code_bg,
+                );
+            }
+
+            // Find matches sit under the text like code chips; the current one
+            // is drawn stronger so it stands out.
+            for (hit, is_current) in &state.find_hits {
+                let mut color = ui.editor.selection;
+                color.a *= if *is_current { 0.85 } else { 0.4 };
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: *hit + translation,
+                        border: Border {
+                            radius: Radius::from(2.0),
+                            ..Border::default()
+                        },
+                        ..renderer::Quad::default()
+                    },
+                    color,
                 );
             }
 
@@ -3078,9 +3151,11 @@ fn motion_of(named: key::Named) -> Option<editor::Motion> {
 pub fn editor<'a, AppMessage>(
     doc: &'a Document,
     projected: &'a Projected,
+    find: &'a str,
+    reveal: &'a Cell<bool>,
     on_message: impl Fn(Message) -> AppMessage + 'a,
 ) -> Editor<'a, AppMessage> {
-    Editor::new(doc, projected, on_message)
+    Editor::new(doc, projected, find, reveal, on_message)
 }
 
 #[cfg(test)]

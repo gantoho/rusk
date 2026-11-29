@@ -76,6 +76,9 @@ struct Studio {
     metric_errors: Vec<bool>,
     status: Option<String>,
     dirty: bool,
+    /// One-shot reveal flag for the preview editor; never set, because the
+    /// preview caret is already visible.
+    reveal: std::cell::Cell<bool>,
 }
 
 impl Studio {
@@ -86,12 +89,11 @@ impl Studio {
         let mut doc = Document::from_text(SAMPLE);
         doc.set_mode(ViewMode::Projection);
         let projected = {
-            let source = doc.text();
             let selection = doc.selection();
-            let parsed = doc.parsed();
+            let (source, parsed) = doc.text_and_parsed();
             let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples");
             let base_dir = base_dir.exists().then_some(base_dir);
-            Projected::new_with_base_dir(&source, parsed, selection, base_dir.as_deref())
+            Projected::new_with_base_dir(source, parsed, selection, base_dir.as_deref())
         };
         let mut studio = Self {
             base: theme.clone(),
@@ -115,6 +117,7 @@ impl Studio {
             metric_errors: Vec::new(),
             status: None,
             dirty: false,
+            reveal: std::cell::Cell::new(false),
         };
         studio.refresh_inputs();
         studio
@@ -375,6 +378,8 @@ impl Studio {
                 let preview: Element<'_, Message> = container(Element::new(editor::editor(
                     &self.doc,
                     &self.projected,
+                    "",
+                    &self.reveal,
                     |_| Message::Ignore,
                 )))
                 .width(Length::Fill)
@@ -2430,7 +2435,7 @@ fn swatch(color: Color) -> Element<'static, Message> {
         .into()
 }
 
-fn input_style(status: text_input::Status, error: bool) -> text_input::Style {
+pub(crate) fn input_style(status: text_input::Status, error: bool) -> text_input::Style {
     let palette = ui().input;
     let border = if error {
         ui().editor.code

@@ -13,6 +13,7 @@ use core::nodes::{line_of, line_starts, segment};
 use core::{Document, Edit, EditKind, Selection, Transaction, ViewMode};
 
 use crate::editor::{self, Projected};
+use crate::find;
 use crate::menu;
 use crate::settings;
 use crate::sidebar::{Sidebar, SidebarTab};
@@ -32,10 +33,12 @@ pub fn run(
         .and_then(|dir| theme::project_root(&dir));
     let dev = theme_dev.is_some();
     let request = theme_dev.as_deref().or(theme_request.as_deref());
+    let mut theme_notice = None;
     let loaded = match theme::load(request, project_root.as_deref()) {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("rusk: theme: {error}; falling back to builtin:dark");
+            theme_notice = Some(format!("主题加载失败，已回退内置主题：{error}"));
             theme::LoadedTheme::builtin()
         }
     };
@@ -45,14 +48,19 @@ pub fn run(
 
     iced::application(
         move || {
-            App::new(
+            let mut app = App::new(
                 initial.clone(),
                 theme_path.clone(),
                 project_root.clone(),
                 theme_spec.clone(),
                 dev,
                 theme_lab,
-            )
+            );
+            // A broken theme file is a real error: show it, do not only log it.
+            if app.theme_status.is_none() {
+                app.theme_status = theme_notice.clone();
+            }
+            app
         },
         App::update,
         App::view,
@@ -63,13 +71,38 @@ pub fn run(
     .window_size(iced::Size::new(1240.0, 860.0))
     .centered()
     .subscription(App::subscription)
+    // The app decides when the last window goes away, so unsaved edits can be
+    // intercepted before the close is honoured.
+    .exit_on_close_request(false)
     .run()
+}
+
+/// An action held back while unsaved changes wait for the user's decision.
+#[derive(Debug, Clone)]
+enum Pending {
+    /// Switch the document to another file.
+    OpenFile(PathBuf),
+    /// Quit the window; `None` resolves the latest window when it runs.
+    Quit(Option<iced::window::Id>),
 }
 
 struct App {
     doc: Document,
     projected: Projected,
     outline: Vec<OutlineItem>,
+    /// The document inputs the cached projection was built from.
+    projection_key: Option<(u64, Selection, ViewMode, Option<usize>)>,
+    /// The document inputs the cached outline was built from.
+    outline_key: Option<(u64, Option<usize>)>,
+    /// A file error shown in the status bar until an action succeeds.
+    notice: Option<String>,
+    /// The action waiting on the unsaved-changes decision, when one is open.
+    confirm: Option<Pending>,
+    /// The find & replace bar, when it is open.
+    find: Option<find::State>,
+    /// One-shot: ask the editor to scroll back to the caret on its next
+    /// layout. Consumed there, because wheel scrolling never sends a message.
+    reveal: std::cell::Cell<bool>,
     sidebar: Sidebar,
     /// The top-level menu currently open in the in-app menu bar.
     open_menu: Option<menu::Menu>,
@@ -103,14 +136,25 @@ impl App {
         theme_lab: bool,
     ) -> Self {
         let mut doc = Document::new();
+        let mut notice = None;
         if let Some(path) = initial {
             match Document::open(&path) {
                 Ok(opened) => doc = opened,
-                Err(err) => eprintln!("rusk: open failed: {err}"),
+                Err(err) => {
+                    eprintln!("rusk: open failed: {err}");
+                    notice = Some(format!("打开失败：{err}"));
+                }
             }
         }
         let outline = doc.outline();
         let projected = project(&mut doc);
+        let projection_key = Some((
+            doc.revision(),
+            doc.selection(),
+            doc.mode(),
+            doc.typing_line(),
+        ));
+        let outline_key = Some((doc.revision(), doc.typing_line()));
         let mut sidebar = Sidebar::default();
         if let Some(path) = doc.path() {
             sidebar.reveal(path);
@@ -120,6 +164,12 @@ impl App {
             doc,
             projected,
             outline,
+            projection_key,
+            outline_key,
+            notice,
+            confirm: None,
+            find: None,
+            reveal: std::cell::Cell::new(false),
             sidebar,
             open_menu: None,
             theme_path,
@@ -493,17 +543,16 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 
 /// Recompute the projection from the document's current text and selection.
 fn project(doc: &mut Document) -> Projected {
-    let source = doc.text();
     if doc.mode() == ViewMode::Source {
-        return Projected::from_source(&source);
+        return Projected::from_source(doc.text());
     }
     let selection = doc.selection();
     let base_dir = doc
         .path()
         .and_then(|path| path.parent())
         .map(Path::to_path_buf);
-    let parsed = doc.parsed();
-    Projected::new_with_base_dir(&source, parsed, selection, base_dir.as_deref())
+    let (source, parsed) = doc.text_and_parsed();
+    Projected::new_with_base_dir(source, parsed, selection, base_dir.as_deref())
 }
 
 #[derive(Debug, Clone)]
@@ -538,16 +587,49 @@ pub enum Message {
     /// A message from the settings / studio panel.
     Panel(settings::Message),
     Quit,
+    /// The window manager asked to close this window; held back while dirty.
+    CloseRequested(iced::window::Id),
+    /// The unsaved-changes dialog: save the document, then continue.
+    ConfirmSave,
+    /// The unsaved-changes dialog: discard the edits, then continue.
+    ConfirmDiscard,
+    /// The unsaved-changes dialog: do nothing.
+    ConfirmCancel,
+    /// An action from the find & replace bar.
+    Find(find::Message),
 }
 
 impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
-        // The settings dialog is modal: while it is open, editor and menu
-        // messages are ignored so the document behind it cannot change.
+        // Both dialogs are modal: while either is open, editor and menu
+        // messages are ignored so the document behind them cannot change.
+        // Only the dialogs' own controls (and the ticks that keep the UI
+        // alive) may pass through.
         if self.panel.is_some()
             && !matches!(
                 &message,
-                Message::Panel(_) | Message::ThemeTick | Message::Quit
+                Message::Panel(_)
+                    | Message::ThemeTick
+                    | Message::Quit
+                    | Message::CloseRequested(_)
+                    | Message::ConfirmSave
+                    | Message::ConfirmDiscard
+                    | Message::ConfirmCancel
+                    | Message::SaveFile(_)
+            )
+        {
+            return Task::none();
+        }
+        if self.confirm.is_some()
+            && !matches!(
+                &message,
+                Message::ThemeTick
+                    | Message::Quit
+                    | Message::CloseRequested(_)
+                    | Message::ConfirmSave
+                    | Message::ConfirmDiscard
+                    | Message::ConfirmCancel
+                    | Message::SaveFile(_)
             )
         {
             return Task::none();
@@ -563,6 +645,9 @@ impl App {
             }
             message => message,
         };
+        // Find actions that only touch the focus join the common rebuild
+        // below; the rest mutate the document and fall through to it.
+        let mut find_task = Task::none();
         match message {
             Message::Editor(editor::Message::Edit(transaction)) => {
                 let transaction = normalize_empty_code_insertion(&mut self.doc, transaction);
@@ -618,8 +703,12 @@ impl App {
             }
             Message::Editor(editor::Message::Save) => {
                 if self.doc.path().is_some() {
-                    if let Err(err) = self.doc.save() {
-                        eprintln!("rusk: save failed: {err}");
+                    match self.doc.save() {
+                        Ok(_) => self.notice = None,
+                        Err(err) => {
+                            eprintln!("rusk: save failed: {err}");
+                            self.notice = Some(format!("保存失败：{err}"));
+                        }
                     }
                 } else {
                     return save_dialog();
@@ -635,18 +724,36 @@ impl App {
                 // Clicking the file that is already open must not reload it and
                 // throw away unsaved edits.
                 if self.doc.path() != Some(path.as_path()) {
-                    match Document::open(&path) {
-                        Ok(doc) => self.doc = doc,
-                        Err(err) => eprintln!("rusk: open failed: {err}"),
+                    if self.doc.dirty() {
+                        // Hold the switch back until the user has decided
+                        // about the unsaved edits.
+                        self.confirm = Some(Pending::OpenFile(path));
+                        return Task::none();
                     }
+                    self.open_file(path);
+                    return Task::none();
                 }
                 self.sidebar.reveal(&path);
             }
-            Message::SaveFile(Some(path)) => {
-                if let Err(err) = self.doc.save_to(path) {
-                    eprintln!("rusk: save failed: {err}");
+            Message::SaveFile(Some(path)) => match self.doc.save_to(path) {
+                // The saved path feeds the projection's base directory for
+                // relative links, so drop the cached projection.
+                Ok(()) => {
+                    self.projection_key = None;
+                    self.notice = None;
+                    // A save chosen by the unsaved-changes dialog resumes the
+                    // action that was waiting for it.
+                    if self.confirm.is_some() {
+                        return self.run_pending();
+                    }
                 }
-            }
+                // Keep the dialog open on failure: the decision is still
+                // pending and the status bar now says why the save failed.
+                Err(err) => {
+                    eprintln!("rusk: save failed: {err}");
+                    self.notice = Some(format!("保存失败：{err}"));
+                }
+            },
             Message::OpenFile(None) | Message::SaveFile(None) => {}
             Message::JumpTo(byte) => {
                 self.doc.set_selection(Selection::caret(byte));
@@ -710,17 +817,207 @@ impl App {
                 return self.update_panel(message);
             }
             Message::Quit => {
-                return iced::window::latest().and_then(iced::window::close::<Message>);
+                if self.doc.dirty() {
+                    // Hold the quit back: unsaved edits need a decision first.
+                    self.confirm = Some(Pending::Quit(None));
+                } else {
+                    return iced::window::latest().and_then(iced::window::close::<Message>);
+                }
+            }
+            Message::CloseRequested(id) => {
+                if self.doc.dirty() {
+                    // The close must wait for the unsaved-changes decision;
+                    // the newest intent (this window id) replaces any older one.
+                    self.open_menu = None;
+                    self.confirm = Some(Pending::Quit(Some(id)));
+                } else {
+                    return iced::window::close(id);
+                }
+            }
+            Message::ConfirmSave => {
+                if self.doc.path().is_none() {
+                    // An untitled document needs a path first; `SaveFile`
+                    // resumes the pending action once the dialog reports it.
+                    return save_dialog();
+                }
+                match self.doc.save() {
+                    Ok(_) => {
+                        self.notice = None;
+                        return self.run_pending();
+                    }
+                    Err(err) => {
+                        eprintln!("rusk: save failed: {err}");
+                        self.notice = Some(format!("保存失败：{err}"));
+                    }
+                }
+            }
+            Message::ConfirmDiscard => {
+                self.notice = None;
+                return self.run_pending();
+            }
+            Message::ConfirmCancel => {
+                self.confirm = None;
             }
             // Menu clicks are translated before this match is reached.
+            Message::Find(message) => {
+                find_task = self.apply_find(message);
+            }
             Message::Menu(_) => {}
         }
 
         self.normalize_typing_line();
-        let projected = project(&mut self.doc);
-        self.projected = projected;
-        self.outline = self.doc.outline();
-        Task::none()
+        // Rebuild only when an input the projection or outline depends on
+        // actually changed; save/sidebar/theme messages must not pay for it.
+        let projection_key = (
+            self.doc.revision(),
+            self.doc.selection(),
+            self.doc.mode(),
+            self.doc.typing_line(),
+        );
+        if self.projection_key != Some(projection_key) {
+            self.projected = project(&mut self.doc);
+            self.projection_key = Some(projection_key);
+        }
+        let outline_key = (self.doc.revision(), self.doc.typing_line());
+        if self.outline_key != Some(outline_key) {
+            self.outline = self.doc.outline();
+            self.outline_key = Some(outline_key);
+        }
+        find_task
+    }
+
+    /// Run one find-bar action. The returned task joins the update's result;
+    /// actions that move the selection fall through to the rebuild above.
+    fn apply_find(&mut self, message: find::Message) -> Task<Message> {
+        // F3 and Esc also arrive while the bar is closed: ignore them there.
+        if self.find.is_none() && !matches!(message, find::Message::Open { .. }) {
+            return Task::none();
+        }
+        match message {
+            find::Message::Open { replace } => {
+                let state = self.find.get_or_insert_with(find::State::default);
+                if state.query.is_empty() {
+                    // A single-line selection seeds the query, as editors do.
+                    let selection = self.doc.selection();
+                    if !selection.is_caret() {
+                        let text = self.doc.selection_text();
+                        if !text.is_empty() && !text.contains('\n') {
+                            state.query = text;
+                        }
+                    }
+                }
+                if replace {
+                    state.show_replace = true;
+                }
+                self.select_current_match();
+                Task::batch([
+                    iced::widget::operation::focus(find::INPUT_ID),
+                    iced::widget::operation::select_all(find::INPUT_ID),
+                ])
+            }
+            find::Message::Close => {
+                self.find = None;
+                Task::none()
+            }
+            find::Message::Query(query) => {
+                if let Some(state) = &mut self.find {
+                    state.query = query;
+                }
+                self.select_current_match();
+                Task::none()
+            }
+            find::Message::Replacement(value) => {
+                if let Some(state) = &mut self.find {
+                    state.replacement = value;
+                }
+                Task::none()
+            }
+            find::Message::ToggleReplace => {
+                if let Some(state) = &mut self.find {
+                    state.show_replace = !state.show_replace;
+                }
+                focus_query()
+            }
+            find::Message::Next => {
+                self.step_match(true);
+                focus_query()
+            }
+            find::Message::Prev => {
+                self.step_match(false);
+                focus_query()
+            }
+            find::Message::ReplaceCurrent => {
+                let Some(state) = &self.find else {
+                    return Task::none();
+                };
+                let matches = self.doc.find_all(&state.query);
+                let Some(index) = find::find_current(&matches, self.doc.selection()) else {
+                    return Task::none();
+                };
+                let range = matches[index].clone();
+                let replacement = state.replacement.clone();
+                self.reveal.set(true);
+                // Reuse the edit arm so fence and typing-line rules apply.
+                let applied = self.update(Message::Editor(editor::Message::Edit(
+                    Transaction::replace(range, &replacement, EditKind::Replace),
+                )));
+                Task::batch([applied, focus_query()])
+            }
+            find::Message::ReplaceAll => {
+                let Some(state) = &self.find else {
+                    return Task::none();
+                };
+                let count = self.doc.replace_all(&state.query, &state.replacement);
+                if count > 0 {
+                    // replace_all skips the edit path: commit any provisional
+                    // fence line before the replaced text is re-parsed.
+                    self.doc.set_typing_line(None);
+                    self.notice = Some(format!("已替换 {count} 处"));
+                }
+                focus_query()
+            }
+        }
+    }
+
+    /// Select the match the caret points at, if the query has any.
+    fn select_current_match(&mut self) {
+        let Some(state) = &self.find else {
+            return;
+        };
+        if state.query.is_empty() {
+            return;
+        }
+        let matches = self.doc.find_all(&state.query);
+        if let Some(index) = find::find_current(&matches, self.doc.selection()) {
+            let range = matches[index].clone();
+            self.doc
+                .set_selection(Selection::new(range.start, range.end));
+            self.reveal.set(true);
+        }
+    }
+
+    /// Move the selection to the next (or previous) match, wrapping around.
+    fn step_match(&mut self, forward: bool) {
+        let Some(state) = &self.find else {
+            return;
+        };
+        if state.query.is_empty() {
+            return;
+        }
+        let matches = self.doc.find_all(&state.query);
+        if matches.is_empty() {
+            return;
+        }
+        let current = find::find_current(&matches, self.doc.selection());
+        let index = if forward {
+            find::step_forward(current, matches.len())
+        } else {
+            find::step_backward(current, matches.len())
+        };
+        let range = matches[index].clone();
+        self.doc
+            .set_selection(Selection::new(range.start, range.end));
+        self.reveal.set(true);
     }
 
     /// Drop the provisional fencing state once the caret leaves the line or the
@@ -729,8 +1026,48 @@ impl App {
         commit_typing_line(&mut self.doc);
     }
 
+    /// Open `path` as the document, reporting failures in the status bar.
+    fn open_file(&mut self, path: PathBuf) {
+        match Document::open(&path) {
+            Ok(doc) => {
+                self.doc = doc;
+                // A fresh document restarts revision numbering, so the cached
+                // projection and outline must not survive.
+                self.projection_key = None;
+                self.outline_key = None;
+                self.notice = None;
+            }
+            Err(err) => {
+                eprintln!("rusk: open failed: {err}");
+                self.notice = Some(format!("打开失败：{err}"));
+            }
+        }
+        self.sidebar.reveal(&path);
+    }
+
+    /// Carry out the action the unsaved-changes dialog was holding back.
+    fn run_pending(&mut self) -> Task<Message> {
+        let Some(pending) = self.confirm.take() else {
+            return Task::none();
+        };
+        match pending {
+            Pending::Quit(Some(id)) => iced::window::close(id),
+            Pending::Quit(None) => iced::window::latest().and_then(iced::window::close::<Message>),
+            Pending::OpenFile(path) => {
+                self.open_file(path);
+                Task::none()
+            }
+        }
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = Vec::new();
+        // Closing the window goes through the app so unsaved edits can be
+        // intercepted before the last window disappears.
+        subscriptions.push(iced::window::close_requests().map(Message::CloseRequested));
+        // The find bar listens globally: Ctrl+F / Ctrl+H open it, F3 steps
+        // through matches and Esc closes it, wherever the focus is.
+        subscriptions.push(iced::event::listen_with(find::key_event));
         // While the lab is open its unsaved preview owns the theme; reloading
         // the file underneath it would revert the preview on every tick.
         if self.auto_reload
@@ -780,12 +1117,30 @@ impl App {
                 ..Default::default()
             });
 
-        let canvas: Element<'_, Message> =
-            Element::new(editor::editor(&self.doc, &self.projected, Message::Editor));
-        let mut editor_area: Element<'_, Message> = column![header, canvas]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
+        let find_query = self.find.as_ref().map_or("", |state| state.query.as_str());
+        let canvas: Element<'_, Message> = Element::new(editor::editor(
+            &self.doc,
+            &self.projected,
+            find_query,
+            &self.reveal,
+            Message::Editor,
+        ));
+        let mut editor_column = column![header].width(Length::Fill).height(Length::Fill);
+        if let Some(state) = &self.find {
+            // "3/12" or "无结果": resolved against the document like every
+            // other find result, so the label can never drift from the matches.
+            let label = if state.query.is_empty() {
+                String::new()
+            } else {
+                let matches = self.doc.find_all(&state.query);
+                match find::find_current(&matches, self.doc.selection()) {
+                    Some(index) => format!("{}/{}", index + 1, matches.len()),
+                    None => "无结果".to_owned(),
+                }
+            };
+            editor_column = editor_column.push(find::bar(state, &label).map(Message::Find));
+        }
+        let mut editor_area: Element<'_, Message> = editor_column.push(canvas).into();
         if self.theme_dev {
             editor_area = row![
                 editor_area,
@@ -865,6 +1220,28 @@ impl App {
                 .into();
         }
 
+        if let Some(pending) = &self.confirm {
+            let card = confirm_card(pending, self.doc.path().is_none());
+            let overlay = mouse_area(
+                container(card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(32)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.62).into()),
+                        ..Default::default()
+                    }),
+            )
+            // Clicking the dimmed backdrop counts as "cancel": nothing is lost.
+            .on_press(Message::ConfirmCancel);
+            content = stack![content, overlay]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -922,6 +1299,9 @@ impl App {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
+        if let Some(message) = &self.notice {
+            meta = meta.push(text(message.clone()).size(10).color(palette.accent));
+        }
         if let Some(message) = &self.theme_status {
             meta = meta.push(text(message.clone()).size(10).color(palette.muted));
         }
@@ -957,6 +1337,116 @@ fn divider() -> Element<'static, Message> {
         .into()
 }
 
+/// The card of the unsaved-changes dialog: save, discard, or cancel.
+fn confirm_card(pending: &Pending, untitled: bool) -> Element<'static, Message> {
+    let shell = ui().shell;
+    let title = match pending {
+        Pending::OpenFile(_) => "打开其他文件",
+        Pending::Quit(_) => "退出 Rusk",
+    };
+    let save_label = if untitled { "另存为…" } else { "保存" };
+    container(
+        column![
+            text(title).size(15).color(shell.text),
+            text("当前文档有未保存的修改。").size(11).color(shell.muted),
+            row![
+                space::horizontal().width(Length::Fill),
+                confirm_primary(save_label, Message::ConfirmSave),
+                confirm_ghost("不保存", Message::ConfirmDiscard),
+                confirm_ghost("取消", Message::ConfirmCancel),
+            ]
+            .width(Length::Fill)
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12)
+        .padding(Padding {
+            top: 20.0,
+            right: 22.0,
+            bottom: 18.0,
+            left: 22.0,
+        }),
+    )
+    .width(Length::Fixed(360.0))
+    .style(|_| container::Style {
+        background: Some(ui().editor.card_bg.into()),
+        border: Border {
+            color: ui().editor.card_border,
+            width: 1.0,
+            radius: Radius::from(ui().metrics.card_radius),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+            offset: iced::Vector::new(0.0, 12.0),
+            blur_radius: 36.0,
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+/// The emphasized action of the unsaved-changes dialog.
+fn confirm_primary(label: &'static str, message: Message) -> Element<'static, Message> {
+    button(text(label).size(11))
+        .on_press(message)
+        .padding(Padding {
+            top: 5.0,
+            right: 14.0,
+            bottom: 5.0,
+            left: 14.0,
+        })
+        .style(|_theme, status| {
+            let palette = ui().button;
+            let background = match status {
+                button::Status::Hovered => palette.primary_hover_bg,
+                button::Status::Pressed => palette.primary_pressed_bg,
+                _ => palette.primary_bg,
+            };
+            button::Style {
+                background: Some(background.into()),
+                text_color: palette.primary_text,
+                border: Border {
+                    color: background,
+                    width: 1.0,
+                    radius: Radius::from(ui().metrics.radius),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+/// A quiet action of the unsaved-changes dialog.
+fn confirm_ghost(label: &'static str, message: Message) -> Element<'static, Message> {
+    button(text(label).size(10))
+        .on_press(message)
+        .padding(Padding {
+            top: 5.0,
+            right: 9.0,
+            bottom: 5.0,
+            left: 9.0,
+        })
+        .style(|_theme, status| {
+            let palette = ui().button;
+            let background = match status {
+                button::Status::Hovered => Some(palette.hover_bg.into()),
+                button::Status::Pressed => Some(palette.pressed_bg.into()),
+                _ => Some(palette.background.into()),
+            };
+            button::Style {
+                background,
+                text_color: palette.text,
+                border: Border {
+                    color: palette.border,
+                    width: 1.0,
+                    radius: Radius::from(ui().metrics.radius),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
 /// The clickable view-mode pill shown in the status bar.
 fn mode_pill(mode: &'static str) -> Element<'static, Message> {
     button(text(mode).size(10))
@@ -982,6 +1472,12 @@ fn mode_pill(mode: &'static str) -> Element<'static, Message> {
             }
         })
         .into()
+}
+
+/// Put the focus back into the find bar's query field after a button click:
+/// clicking anywhere outside the field already unfocused it.
+fn focus_query() -> Task<Message> {
+    iced::widget::operation::focus(find::INPUT_ID)
 }
 
 /// Translate a menu action into the message that performs it.
@@ -1012,25 +1508,36 @@ fn commit_typing_line(doc: &mut Document) {
     let Some(line) = doc.typing_line() else {
         return;
     };
-    let text = doc.text();
-    let head = doc.selection().head.min(text.len());
-    let caret_line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
-    let Some(rest) = text.get(line..) else {
-        doc.set_typing_line(None);
+    // Read the fence state first: the text borrow must end before the typing
+    // flag is cleared, so everything needed later is owned here.
+    let decision = {
+        let text = doc.text();
+        let head = doc.selection().head.min(text.len());
+        let caret_line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
+        let Some(rest) = text.get(line..) else {
+            doc.set_typing_line(None);
+            return;
+        };
+        let line_end = line + rest.find('\n').unwrap_or(rest.len());
+        let Some((fence, count)) = editor::fence_line(&text[line..line_end]) else {
+            doc.set_typing_line(None);
+            return;
+        };
+        if caret_line_start == line {
+            // Still editing the fence line itself; keep it literal.
+            None
+        } else {
+            Some((line_end, fence, count))
+        }
+    };
+    let Some((line_end, fence, count)) = decision else {
         return;
     };
-    let line_end = line + rest.find('\n').unwrap_or(rest.len());
-    let Some((fence, count)) = editor::fence_line(&text[line..line_end]) else {
-        doc.set_typing_line(None);
-        return;
-    };
-    if caret_line_start == line {
-        return; // still editing the fence line itself
-    }
     doc.set_typing_line(None);
 
-    let parsed = doc.parsed();
-    let starts = line_starts(&text);
+    let selection = doc.selection();
+    let (text, parsed) = doc.text_and_parsed();
+    let starts = line_starts(text);
     let opening_line = line_of(&starts, line);
     let Some(block) = parsed.blocks.iter().find(|block| {
         matches!(&block.kind, BlockKind::CodeBlock(_))
@@ -1054,7 +1561,6 @@ fn commit_typing_line(doc: &mut Document) {
 
     let closer = fence.to_string().repeat(count.max(3));
     let insertion = format!("\n{closer}");
-    let selection = doc.selection();
     let shift = insertion.len();
     let anchor = if selection.anchor >= line_end {
         selection.anchor + shift
@@ -1144,17 +1650,17 @@ fn toggle_task(doc: &mut Document, at: usize) {
 /// Table rows are removed line by line, with the header and delimiter rows
 /// protected. A list item removes its whole leaf block, marker included.
 fn remove_structural_line(doc: &mut Document) {
-    let text = doc.text();
-    let head = doc.selection().head.min(text.len());
+    let head = doc.selection().head;
+    let (text, parsed) = doc.text_and_parsed();
+    let head = head.min(text.len());
     let line_start = text[..head].rfind('\n').map_or(0, |index| index + 1);
     let line_end = text[line_start..]
         .find('\n')
         .map_or(text.len(), |offset| line_start + offset);
-    let starts = line_starts(&text);
+    let starts = line_starts(text);
 
     let range = {
-        let parsed = doc.parsed();
-        let Some(block) = block_at_caret(&text, parsed, head) else {
+        let Some(block) = block_at_caret(text, parsed, head) else {
             return;
         };
         if matches!(&block.kind, BlockKind::Table) {
@@ -1203,8 +1709,8 @@ fn remove_structural_line(doc: &mut Document) {
 /// switch to source mode.
 fn extend_block(doc: &mut Document) {
     let head = doc.selection().head;
-    let text = doc.text();
-    let starts = line_starts(&text);
+    let (text, parsed) = doc.text_and_parsed();
+    let starts = line_starts(text);
     let caret_line = line_of(&starts, head);
 
     enum Target {
@@ -1218,8 +1724,7 @@ fn extend_block(doc: &mut Document) {
     }
 
     let target = {
-        let parsed = doc.parsed();
-        block_at_caret(&text, parsed, head).and_then(|block| match &block.kind {
+        block_at_caret(text, parsed, head).and_then(|block| match &block.kind {
             BlockKind::Table => {
                 let columns = block
                     .table
@@ -1297,8 +1802,8 @@ fn extend_block(doc: &mut Document) {
 /// list or quote. An empty item or quote line exits it instead.
 fn insert_newline(doc: &mut Document) {
     let head = doc.selection().head;
-    let text = doc.text();
-    let starts = line_starts(&text);
+    let (text, parsed) = doc.text_and_parsed();
+    let starts = line_starts(text);
     let caret_line = line_of(&starts, head);
     let line_start = starts[caret_line];
     let line_end = line_start
@@ -1315,8 +1820,7 @@ fn insert_newline(doc: &mut Document) {
     }
 
     let next = {
-        let parsed = doc.parsed();
-        match block_at_caret(&text, parsed, head) {
+        match block_at_caret(text, parsed, head) {
             Some(block)
                 if block.list_marker.is_some()
                     && !matches!(
@@ -1662,5 +2166,229 @@ mod tests {
         remove_structural_line(&mut doc);
 
         assert_eq!(doc.text(), "- one\n- three\n");
+    }
+
+    fn test_app() -> App {
+        App::new(None, None, None, theme::Theme::builtin_dark(), false, false)
+    }
+
+    fn temp_file(name: &str, text: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("rusk_p0_{name}_{}.md", std::process::id()));
+        std::fs::write(&path, text).expect("write temp file");
+        path
+    }
+
+    fn make_dirty(app: &mut App) {
+        let transaction = Transaction::new(
+            vec![Edit::replace(0..0, "x")],
+            Selection::caret(1),
+            EditKind::Insert,
+        );
+        app.doc.apply_transaction(transaction);
+        assert!(app.doc.dirty());
+    }
+
+    #[test]
+    fn dirty_document_holds_back_a_file_switch() {
+        let mut app = test_app();
+        let target = temp_file("switch", "# target\n");
+        make_dirty(&mut app);
+
+        let _ = app.update(Message::OpenFile(Some(target.clone())));
+        // The switch waits for a decision; the document is untouched.
+        assert!(matches!(app.confirm.as_ref(), Some(Pending::OpenFile(_))));
+        assert!(app.doc.path().is_none());
+
+        let _ = app.update(Message::ConfirmDiscard);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.doc.path(), Some(target.as_path()));
+        assert!(!app.doc.dirty());
+
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn saving_from_the_dialog_resumes_the_held_action() {
+        let mut app = test_app();
+        let current = temp_file("current", "# current\n");
+        let target = temp_file("target", "# target\n");
+        app.doc.save_to(&current).expect("save");
+        make_dirty(&mut app);
+
+        let _ = app.update(Message::OpenFile(Some(target.clone())));
+        assert!(app.confirm.is_some());
+
+        let _ = app.update(Message::ConfirmSave);
+        // The edits landed on disk and the held switch ran.
+        assert!(app.confirm.is_none());
+        assert_eq!(app.doc.path(), Some(target.as_path()));
+        let saved = std::fs::read_to_string(&current).expect("read back");
+        assert!(saved.starts_with('x'), "{saved:?}");
+
+        let _ = std::fs::remove_file(&current);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn quit_and_close_wait_while_the_document_is_dirty() {
+        let mut app = test_app();
+        make_dirty(&mut app);
+
+        let _ = app.update(Message::Quit);
+        assert!(matches!(app.confirm.as_ref(), Some(Pending::Quit(None))));
+
+        let id = iced::window::Id::unique();
+        let _ = app.update(Message::CloseRequested(id));
+        assert!(matches!(
+            app.confirm.as_ref(),
+            Some(Pending::Quit(Some(close))) if *close == id
+        ));
+
+        let _ = app.update(Message::ConfirmCancel);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn a_clean_document_quits_and_closes_without_a_dialog() {
+        let mut app = test_app();
+
+        let _ = app.update(Message::Quit);
+        assert!(app.confirm.is_none());
+
+        let _ = app.update(Message::CloseRequested(iced::window::Id::unique()));
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn a_failed_open_is_reported_in_the_status_bar() {
+        let mut app = test_app();
+        let missing =
+            std::env::temp_dir().join(format!("rusk_p0_missing_{}.md", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+
+        let _ = app.update(Message::OpenFile(Some(missing)));
+
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("打开失败"))
+        );
+        assert!(app.doc.path().is_none());
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_in_the_status_bar() {
+        let mut app = test_app();
+
+        // Writing to a directory path always fails.
+        let _ = app.update(Message::SaveFile(Some(std::env::temp_dir())));
+
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("保存失败"))
+        );
+    }
+
+    /// Replace the whole document with `text` and put the caret at its start.
+    fn insert_text(app: &mut App, text: &str) {
+        let length = app.doc.text().len();
+        let transaction = Transaction::new(
+            vec![Edit::replace(0..length, text)],
+            Selection::caret(text.len()),
+            EditKind::Replace,
+        );
+        app.doc.apply_transaction(transaction);
+        app.doc.set_selection(Selection::caret(0));
+    }
+
+    fn open_find(app: &mut App, replace: bool) {
+        let _ = app.update(Message::Find(find::Message::Open { replace }));
+    }
+
+    #[test]
+    fn opening_find_seeds_the_query_from_a_single_line_selection() {
+        let mut app = test_app();
+        insert_text(&mut app, "alpha beta alpha");
+        app.doc.set_selection(Selection::new(6, 10));
+
+        open_find(&mut app, true);
+
+        let state = app.find.as_ref().expect("find bar open");
+        assert_eq!(state.query, "beta");
+        assert!(state.show_replace);
+        let selection = app.doc.selection();
+        assert_eq!((selection.anchor, selection.head), (6, 10));
+    }
+
+    #[test]
+    fn find_steps_wrap_in_both_directions() {
+        let mut app = test_app();
+        insert_text(&mut app, "one two one two one");
+        open_find(&mut app, false);
+        let _ = app.update(Message::Find(find::Message::Query("one".to_owned())));
+        let selection = app.doc.selection();
+        assert_eq!((selection.anchor, selection.head), (0, 3));
+
+        let _ = app.update(Message::Find(find::Message::Next));
+        let selection = app.doc.selection();
+        assert_eq!((selection.anchor, selection.head), (8, 11));
+
+        let _ = app.update(Message::Find(find::Message::Next));
+        let selection = app.doc.selection();
+        assert_eq!((selection.anchor, selection.head), (16, 19));
+
+        let _ = app.update(Message::Find(find::Message::Next));
+        let selection = app.doc.selection();
+        assert_eq!((selection.anchor, selection.head), (0, 3), "wraps forward");
+
+        let _ = app.update(Message::Find(find::Message::Prev));
+        let selection = app.doc.selection();
+        assert_eq!(
+            (selection.anchor, selection.head),
+            (16, 19),
+            "wraps backward"
+        );
+    }
+
+    #[test]
+    fn replace_all_rewrites_every_match_and_reports_the_count() {
+        let mut app = test_app();
+        insert_text(&mut app, "a a a");
+        open_find(&mut app, false);
+        let _ = app.update(Message::Find(find::Message::Query("a".to_owned())));
+        let _ = app.update(Message::Find(find::Message::Replacement("b".to_owned())));
+
+        let _ = app.update(Message::Find(find::Message::ReplaceAll));
+
+        assert_eq!(app.doc.text(), "b b b");
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains('3'))
+        );
+    }
+
+    #[test]
+    fn replace_current_edits_only_the_selected_match() {
+        let mut app = test_app();
+        insert_text(&mut app, "one two one");
+        open_find(&mut app, false);
+        let _ = app.update(Message::Find(find::Message::Query("one".to_owned())));
+        let _ = app.update(Message::Find(find::Message::Replacement("1".to_owned())));
+
+        let _ = app.update(Message::Find(find::Message::ReplaceCurrent));
+
+        assert_eq!(app.doc.text(), "1 two one");
+    }
+
+    #[test]
+    fn the_find_bar_stays_closed_while_a_dialog_is_open() {
+        let mut app = test_app();
+        app.open_panel();
+
+        let _ = app.update(Message::Find(find::Message::Open { replace: false }));
+
+        assert!(app.find.is_none());
     }
 }

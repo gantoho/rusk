@@ -157,9 +157,9 @@ impl Document {
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, &text)?;
+        std::fs::write(&path, text)?;
         self.path = Some(path);
-        self.saved_text = text;
+        self.saved_text = text.to_owned();
         self.dirty = false;
         Ok(())
     }
@@ -183,7 +183,7 @@ impl Document {
     }
 
     #[must_use]
-    pub fn text(&self) -> String {
+    pub fn text(&self) -> &str {
         self.buffer.as_str()
     }
 
@@ -209,7 +209,7 @@ impl Document {
 
     pub fn set_selection(&mut self, selection: Selection) {
         let text = self.buffer.as_str();
-        self.selection = selection.clamped(&text);
+        self.selection = selection.clamped(text);
     }
 
     #[must_use]
@@ -267,13 +267,20 @@ impl Document {
         if self.parsed_revision != self.revision || self.parsed_typing != typing {
             let text = self.buffer.as_str();
             self.parsed = match typing {
-                Some(line) => parse_provisional(&text, line),
-                None => parse(&text),
+                Some(line) => parse_provisional(text, line),
+                None => parse(text),
             };
             self.parsed_revision = self.revision;
             self.parsed_typing = typing;
         }
         &self.parsed
+    }
+
+    /// The current text together with its fresh parse, borrowable in one go.
+    #[must_use]
+    pub fn text_and_parsed(&mut self) -> (&str, &ParsedDocument) {
+        let _ = self.parsed();
+        (self.buffer.as_str(), &self.parsed)
     }
 
     #[must_use]
@@ -321,10 +328,10 @@ impl Document {
     pub fn apply_transaction(&mut self, transaction: Transaction) -> bool {
         if transaction.is_empty() {
             let text = self.buffer.as_str();
-            self.selection = transaction.selection_after.clamped(&text);
+            self.selection = transaction.selection_after.clamped(text);
             return false;
         }
-        let before = self.buffer.as_str();
+        let before = self.buffer.as_str().to_owned();
         let selection_before = self.selection;
         let applied = match apply(&mut self.buffer, &transaction) {
             Ok(applied) => applied,
@@ -334,9 +341,8 @@ impl Document {
             }
         };
         let _: AppliedTransaction = applied;
-        let after = self.buffer.as_str();
-        let text = after.clone();
-        self.selection = transaction.selection_after.clamped(&text);
+        let after = self.buffer.as_str().to_owned();
+        self.selection = transaction.selection_after.clamped(&after);
         self.revision += 1;
         self.dirty = after != self.saved_text;
 
@@ -454,7 +460,7 @@ impl Document {
         self.typing_line = None;
         self.buffer.reset(&entry.before);
         let text = self.buffer.as_str();
-        self.selection = entry.selection_before.clamped(&text);
+        self.selection = entry.selection_before.clamped(text);
         self.revision += 1;
         self.dirty = text != self.saved_text;
         self.redo.push(entry);
@@ -468,7 +474,7 @@ impl Document {
         self.typing_line = None;
         self.buffer.reset(&entry.after);
         let text = self.buffer.as_str();
-        self.selection = entry.selection_after.clamped(&text);
+        self.selection = entry.selection_after.clamped(text);
         self.revision += 1;
         self.dirty = text != self.saved_text;
         self.undo.push(entry);
@@ -478,7 +484,7 @@ impl Document {
     /// Replace the entire document, e.g. after a reload. This is one undo step.
     pub fn reset_text(&mut self, text: &str, selection: Selection) {
         self.typing_line = None;
-        let before = self.buffer.as_str();
+        let before = self.buffer.as_str().to_owned();
         let selection_before = self.selection;
         if before == text {
             self.selection = selection.clamped(text);

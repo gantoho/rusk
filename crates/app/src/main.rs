@@ -3,6 +3,7 @@
 mod app;
 mod cli;
 mod editor;
+mod find;
 mod highlight;
 mod inspector;
 mod menu;

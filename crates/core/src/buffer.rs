@@ -11,6 +11,9 @@ use ropey::Rope;
 #[derive(Clone, Debug, Default)]
 pub struct TextBuffer {
     rope: Rope,
+    /// A contiguous copy of the rope's text, kept in lockstep with every edit
+    /// so readers can borrow `&str` without rebuilding the document.
+    snapshot: String,
 }
 
 impl TextBuffer {
@@ -18,17 +21,19 @@ impl TextBuffer {
     pub fn new(text: &str) -> Self {
         Self {
             rope: Rope::from_str(text),
+            snapshot: text.to_owned(),
         }
     }
 
     #[must_use]
     pub fn from_rope(rope: Rope) -> Self {
-        Self { rope }
+        let snapshot = rope.to_string();
+        Self { rope, snapshot }
     }
 
     #[must_use]
-    pub fn as_str(&self) -> String {
-        self.rope.to_string()
+    pub fn as_str(&self) -> &str {
+        &self.snapshot
     }
 
     #[must_use]
@@ -148,6 +153,7 @@ impl TextBuffer {
         let byte = self.snap_byte(byte);
         let char_idx = self.rope.byte_to_char(byte);
         self.rope.insert(char_idx, text);
+        self.snapshot.insert_str(byte, text);
         text.len()
     }
 
@@ -162,6 +168,7 @@ impl TextBuffer {
         let end_char = self.rope.byte_to_char(end);
         let removed = self.rope.slice(start_char..end_char).to_string();
         self.rope.remove(start_char..end_char);
+        self.snapshot.replace_range(start..end, "");
         removed
     }
 
@@ -176,11 +183,13 @@ impl TextBuffer {
             let end_char = self.rope.byte_to_char(end);
             let removed = self.rope.slice(start_char..end_char).to_string();
             self.rope.remove(start_char..end_char);
+            self.snapshot.replace_range(start..end, "");
             removed
         };
         if !text.is_empty() {
             let char_idx = self.rope.byte_to_char(start);
             self.rope.insert(char_idx, text);
+            self.snapshot.insert_str(start, text);
         }
         removed
     }
@@ -188,6 +197,7 @@ impl TextBuffer {
     /// Rebuild the buffer from a string, preserving the rope abstraction.
     pub fn reset(&mut self, text: &str) {
         self.rope = Rope::from_str(text);
+        self.snapshot = text.to_owned();
     }
 
     /// The text of the line containing `byte`, including its trailing newline.
