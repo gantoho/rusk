@@ -47,7 +47,7 @@ tags: [markdown, theme, sample]
 
 - [ ] 未完成任务
 - [x] 已完成任务
-- [ ] 另一个未完成任务
+- [x] 另一个未完成任务
 
 ## 围栏代码块
 
@@ -142,7 +142,7 @@ existing block two
 
 在第二个代码块后方再输入一个：
 
-```text
+```
 existing block three
 ```
 

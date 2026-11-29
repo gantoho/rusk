@@ -598,6 +598,9 @@ impl App {
             Message::Editor(editor::Message::DeleteStructuralLine) => {
                 remove_structural_line(&mut self.doc);
             }
+            Message::Editor(editor::Message::ToggleTask(at)) => {
+                toggle_task(&mut self.doc, at);
+            }
             Message::Editor(editor::Message::Enter) => {
                 insert_newline(&mut self.doc);
             }
@@ -1105,6 +1108,35 @@ fn normalize_empty_code_insertion(doc: &mut Document, transaction: Transaction) 
         Selection::caret(at + edit.replacement.len()),
         transaction.kind,
     )
+}
+
+/// Flip a task list item's checkbox between `[ ]` and `[x]`.
+///
+/// The rendered box covers the source marker, so the click is resolved to the
+/// item's source start instead of a caret position.
+fn toggle_task(doc: &mut Document, at: usize) {
+    let text = doc.text();
+    let at = at.min(text.len());
+    let end = text[at..]
+        .find('\n')
+        .map_or(text.len(), |offset| at + offset);
+    let Some(open) = text[at..end].find('[').map(|offset| at + offset) else {
+        return;
+    };
+    let rest = &text[open..end];
+    let replacement = if rest.starts_with("[ ]") {
+        "[x]"
+    } else if rest.starts_with("[x]") || rest.starts_with("[X]") {
+        "[ ]"
+    } else {
+        return;
+    };
+    // Same width, so the caret and every other offset stay valid.
+    doc.apply_transaction(Transaction::new(
+        vec![Edit::replace(open..open + 3, replacement.to_owned())],
+        doc.selection(),
+        EditKind::Structural,
+    ));
 }
 
 /// Remove the table row or list item at the caret.

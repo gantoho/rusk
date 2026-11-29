@@ -412,12 +412,12 @@ impl Default for Theme {
                 },
                 editor: Editor {
                     background: hex("#1c1c1c"),
-                    text: hex("#d5d5d5"),
+                    text: hex("#e8e8e8"),
                     bold: hex("#f2f2f2"),
                     emphasis: hex("#c3b5f0"),
                     caret: hex("#4766f0"),
                     selection: hex("#4766f042"),
-                    syntax: hex("#6f6f6f"),
+                    syntax: hex("#7c7c7c"),
                     code: hex("#d8a57c"),
                     code_bg: hex("#ffffff10"),
                     code_comment: hex("#7d7d7d"),
@@ -486,7 +486,7 @@ impl Theme {
                 },
                 editor: Editor {
                     background: hex("#ffffff"),
-                    text: hex("#262626"),
+                    text: hex("#1f1f1f"),
                     bold: hex("#0d0d0d"),
                     emphasis: hex("#6746bd"),
                     caret: hex("#4766f0"),

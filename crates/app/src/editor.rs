@@ -222,6 +222,8 @@ pub enum Message {
     InsertStructuralLine,
     /// Remove the table row or list item at the caret (Ctrl+Shift+Enter).
     DeleteStructuralLine,
+    /// Toggle the checkbox of the task item starting at this source byte.
+    ToggleTask(usize),
 }
 
 /// A mapping from a display byte range to the source byte range it shows.
@@ -235,6 +237,9 @@ struct MapSeg {
     /// the content *after* the prefix, so a caret can never sit before or
     /// inside it.
     prefix: bool,
+    /// A task list box: clicking it toggles the item instead of moving the
+    /// caret.
+    task: bool,
 }
 
 /// The projected document: the display text plus the mapping back to source.
@@ -443,8 +448,7 @@ impl Projected {
         let mut blocks: Vec<(usize, usize, BlockVisual)> = Vec::new();
         for (index, block) in parsed.blocks.iter().enumerate() {
             let node = &node_map.nodes[index];
-            let echoes_source = active_node == Some(index) && node.strategy == EchoStrategy::Source;
-            if echoes_source {
+            if active_node == Some(index) && node.strategy == EchoStrategy::Source {
                 continue;
             }
             if let Some(visual) = visual_for(block) {
@@ -528,6 +532,7 @@ impl Projected {
                 source: 0..source.len(),
                 atomic: false,
                 prefix: false,
+                task: false,
             });
         }
         let mut line_starts = vec![0];
@@ -705,6 +710,14 @@ impl Projected {
         (start + position.column).min(self.text.len())
     }
 
+    /// The source start of the task item whose checkbox covers `display_byte`.
+    fn task_at(&self, display_byte: usize) -> Option<usize> {
+        self.map
+            .iter()
+            .find(|seg| seg.task && seg.display.contains(&display_byte))
+            .map(|seg| seg.source.start)
+    }
+
     fn position(&self, display_byte: usize) -> Position {
         let display_byte = display_byte.min(self.text.len());
         let line = self
@@ -841,6 +854,8 @@ enum Tone {
     CodeKeyword,
     CodeString,
     CodeNumber,
+    /// A task list checkbox (`☐` / `☑`); clicking it toggles the item.
+    Task,
 }
 
 /// An inline style plus an optional visual tone.
@@ -1189,7 +1204,11 @@ fn block_display_lines(
                     display: list_prefix(marker, block.list_depth),
                     source: item_start..marker.source.end,
                     style: InlineStyle::default(),
-                    tone: Tone::Bullet,
+                    tone: if marker.checked.is_some() {
+                        Tone::Task
+                    } else {
+                        Tone::Bullet
+                    },
                     atomic: true,
                 },
             );
@@ -1473,21 +1492,32 @@ fn code_lines(
         })
         .collect();
 
-    // Show the fence's language on the (otherwise blank) opening fence line.
+    // Show the language label on the opening fence row; without one, show a
+    // clickable "语言" hint so a plain block can be given a language in place.
+    let opening_fence = block
+        .prefix
+        .iter()
+        .find(|prefix| prefix.kind == PrefixKind::Fence && prefix.range.start == block.range.start);
+    let has_label = match &block.kind {
+        BlockKind::CodeBlock(info) => info
+            .language
+            .as_ref()
+            .is_some_and(|lang| !lang.trim().is_empty()),
+        _ => false,
+    };
     if let BlockKind::CodeBlock(info) = &block.kind
         && let Some(language) = info
             .language
             .as_ref()
             .filter(|lang| !lang.trim().is_empty())
-        && let Some(prefix) = block.prefix.iter().find(|prefix| {
-            prefix.kind == PrefixKind::Fence && prefix.range.start == block.range.start
-        })
+        && let Some(prefix) = opening_fence
         && let Some(first) = lines.first_mut()
     {
         // Map only the language bytes, not the whole opener (which
-        // ends in a newline). Otherwise the atomic run swallows the
-        // content position and the caret is drawn at the end of the
-        // label instead of on the first content line.
+        // ends in a newline). Otherwise the run swallows the content
+        // position and the caret is drawn at the end of the label
+        // instead of on the first content line. Not atomic: the caret
+        // steps through the name so it can be edited in place.
         let opener_end = prefix.range.end.saturating_sub(1).max(prefix.range.start);
         let opener = &source[prefix.range.start..opener_end];
         let offset = opener.find(language.as_str()).unwrap_or(0);
@@ -1495,6 +1525,22 @@ fn code_lines(
         first.pieces.push(Piece {
             display: language.clone(),
             source: language_start..language_start + language.len(),
+            style: InlineStyle::default(),
+            tone: Tone::CodeLang,
+            atomic: false,
+        });
+    } else if let Some(prefix) = opening_fence
+        && !has_label
+        && let Some(first) = lines.first_mut()
+    {
+        // An empty source range on purpose: clicking the hint puts the caret
+        // right after the opening backticks, where the language name is typed
+        // straight into the fence's info string. The card stays rendered; the
+        // backticks are never shown.
+        let at = (prefix.range.start + 3).min(prefix.range.end);
+        first.pieces.push(Piece {
+            display: "语言".to_owned(),
+            source: at..at,
             style: InlineStyle::default(),
             tone: Tone::CodeLang,
             atomic: true,
@@ -1683,7 +1729,8 @@ fn append_line(
             display: start..end,
             source: piece.source.clone(),
             atomic: piece.atomic,
-            prefix: matches!(piece.tone, Tone::QuoteBar | Tone::Bullet),
+            prefix: matches!(piece.tone, Tone::QuoteBar | Tone::Bullet | Tone::Task),
+            task: piece.tone == Tone::Task,
         });
     }
     let line_end = text.len();
@@ -1702,6 +1749,7 @@ fn append_line(
             source: newline..newline + 1,
             atomic: false,
             prefix: false,
+            task: false,
         });
     }
 }
@@ -1793,7 +1841,7 @@ fn format_style(run: &Run) -> Format<Font> {
                 font: Some(font),
             };
         }
-        Tone::Bullet => {
+        Tone::Bullet | Tone::Task => {
             return Format {
                 color: Some(ui.editor.bullet),
                 font: None,
@@ -2741,6 +2789,15 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     state.focused = true;
                     state.follow_caret = false;
                     let byte = self.hit_byte(state, point, bounds.width);
+                    // Clicking a task box toggles it instead of moving the caret.
+                    if let Some(at) = self
+                        .projected
+                        .task_at(self.projected.display_byte(state.engine.cursor().position))
+                    {
+                        self.publish(shell, Message::ToggleTask(at));
+                        shell.capture_event();
+                        return;
+                    }
                     state.dragging = true;
                     state.drag_anchor = byte;
                     self.publish(shell, Message::Select(Selection::caret(byte)));
@@ -3151,7 +3208,7 @@ mod tests {
 
     #[test]
     fn code_blocks_get_syntax_runs() {
-        let source = "```rust\nfn main() { let x = 1; } // hi\n```\n";
+        let source = "para\n\n```rust\nfn main() { let x = 1; } // hi\n```\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let tones: Vec<Tone> = projection.runs.iter().map(|(_, run)| run.tone).collect();
@@ -3161,7 +3218,7 @@ mod tests {
         assert!(tones.contains(&Tone::CodeLang), "language label lost");
 
         // A language without rules keeps the card but paints no tokens.
-        let source = "```unknown\nfn main() {}\n```\n";
+        let source = "para\n\n```unknown\nfn main() {}\n```\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         assert!(
@@ -3172,6 +3229,86 @@ mod tests {
             "unknown language painted tokens: {:?}",
             projection.runs
         );
+    }
+
+    #[test]
+    fn code_block_without_language_offers_a_hint() {
+        // The opener row is never blank: it carries a clickable language hint.
+        let source = "para\n\n```\nplain text\n```\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        let text = projection.text();
+        assert!(text.starts_with("para\n\n语言\n"), "{text:?}");
+        assert!(
+            !text.contains("\n\nplain text"),
+            "blank opener row: {text:?}"
+        );
+
+        // With a language the row carries the label instead.
+        let source = "para\n\n```rust\nfn main() {}\n```\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        assert!(
+            projection.text().starts_with("para\n\nrust\nfn main()"),
+            "{:?}",
+            projection.text()
+        );
+    }
+
+    #[test]
+    fn clicking_the_language_hint_edits_the_language_in_place() {
+        let source = "para\n\n```\nplain text\n```\n";
+        let parsed = parse(source);
+        let rendered = Projected::new(source, &parsed, Selection::caret(0));
+        let hint = rendered.text().find("语言").expect("hint");
+        // The hint maps to the spot right after the opening backticks.
+        let fence = source.find("```").expect("fence");
+        assert_eq!(rendered.display_to_source(hint), fence + 3);
+
+        // A caret there keeps the card: the language is typed straight into
+        // the info string, never behind a raw-source reveal.
+        let editing = Projected::new(source, &parsed, Selection::caret(fence + 3));
+        assert!(
+            editing.text().starts_with("para\n\n语言\nplain text"),
+            "{:?}",
+            editing.text()
+        );
+        assert!(!editing.text().contains("```"), "{:?}", editing.text());
+        assert!(
+            editing
+                .blocks
+                .iter()
+                .any(|(_, _, visual)| *visual == BlockVisual::Code),
+            "the card must stay"
+        );
+
+        // Typing the name replaces the hint with the label, caret after it.
+        let typed = "para\n\n```rust\nplain text\n```\n";
+        let parsed = parse(typed);
+        let label = Projected::new(typed, &parsed, Selection::caret(fence + 3 + 4));
+        assert!(
+            label.text().starts_with("para\n\nrust\nplain text"),
+            "{:?}",
+            label.text()
+        );
+        assert_eq!(label.source_to_display(fence + 3 + 4), 10);
+    }
+
+    #[test]
+    fn task_boxes_report_their_item() {
+        let source = "- [ ] buy milk\n- [x] done\n- plain\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        let text = projection.text();
+        let open = text.find('☐').expect("open box");
+        assert_eq!(projection.task_at(open), Some(0));
+        let checked = text.find('☑').expect("checked box");
+        assert_eq!(
+            projection.task_at(checked),
+            Some(source.find("- [x]").unwrap())
+        );
+        let bullet = text.find('•').expect("plain bullet");
+        assert_eq!(projection.task_at(bullet), None);
     }
 
     #[test]
@@ -3349,7 +3486,7 @@ mod tests {
     fn code_card_excludes_the_closing_fence_line() {
         // The closing fence is structure, not content: the card must stop at the
         // last content line so it does not paint a blank row the source lacks.
-        let source = "```rust\nfn main() {}\n```\n";
+        let source = "para\n\n```rust\nfn main() {}\n```\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let (start, end, visual) = projection
@@ -3358,13 +3495,34 @@ mod tests {
             .find(|(_, _, visual)| *visual == BlockVisual::Code)
             .copied()
             .expect("code card");
-        assert_eq!((start, end), (0, 1), "opener + one body line only");
+        assert_eq!((start, end), (2, 3), "opener + one body line only");
         assert_eq!(visual, BlockVisual::Code);
     }
 
     #[test]
+    fn fence_click_keeps_the_card() {
+        let source = "```rust\nfn main() {}\n```\n";
+        let parsed = parse(source);
+        // A caret on the opener row stays rendered: the language label is
+        // edited in place and the backticks are never shown.
+        let projection = Projected::new(source, &parsed, Selection::caret(3));
+        assert!(
+            projection.text().starts_with("rust\nfn main() {}"),
+            "{:?}",
+            projection.text()
+        );
+        assert!(
+            projection
+                .blocks
+                .iter()
+                .any(|(_, _, visual)| *visual == BlockVisual::Code),
+            "the card must stay while the caret sits on the opener"
+        );
+    }
+
+    #[test]
     fn empty_code_card_covers_only_the_opener() {
-        let source = "```java\n```\n";
+        let source = "para\n\n```java\n```\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let (start, end, _) = projection
@@ -3373,7 +3531,7 @@ mod tests {
             .find(|(_, _, visual)| *visual == BlockVisual::Code)
             .copied()
             .expect("code card");
-        assert_eq!((start, end), (0, 0));
+        assert_eq!((start, end), (2, 2));
     }
 
     #[test]
