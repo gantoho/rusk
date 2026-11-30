@@ -63,7 +63,7 @@ const LAYOUT_HEIGHT: f32 = 1_000_000.0;
 pub const MEASURE: f32 = 780.0;
 
 /// Cap on how many find matches are resolved into rectangles per layout.
-const FIND_MAX: usize = 500;
+pub const FIND_MAX: usize = 500;
 
 /// Horizontal inset for the text column; `content_padding_x` is the minimum.
 fn content_padding(width: f32) -> f32 {
@@ -1952,10 +1952,16 @@ fn format_style(run: &Run) -> Format<Font> {
 pub struct Editor<'a, AppMessage> {
     doc: &'a Document,
     projected: &'a Projected,
-    /// The find query to highlight; empty while the find bar is closed.
-    find: &'a str,
+    /// The find matches to highlight; empty while the find bar is closed.
+    /// Owned (not borrowed): the element outlives the frame that builds it.
+    /// Resolved by the app (and memoised there), so the editor never scans.
+    find: Vec<std::ops::Range<usize>>,
     /// One-shot ask from the app: scroll back to the caret on the next layout.
     reveal: &'a Cell<bool>,
+    /// While the find input holds the keyboard, the editor must not act on
+    /// key events: every widget sees every event, so this flag is the only
+    /// thing keeping typing out of the document.
+    find_keys: &'a Cell<bool>,
     on_message: Box<dyn Fn(Message) -> AppMessage + 'a>,
 }
 
@@ -1964,8 +1970,9 @@ impl<'a, AppMessage> Editor<'a, AppMessage> {
     pub fn new(
         doc: &'a Document,
         projected: &'a Projected,
-        find: &'a str,
+        find: Vec<std::ops::Range<usize>>,
         reveal: &'a Cell<bool>,
+        find_keys: &'a Cell<bool>,
         on_message: impl Fn(Message) -> AppMessage + 'a,
     ) -> Self {
         Self {
@@ -1973,6 +1980,7 @@ impl<'a, AppMessage> Editor<'a, AppMessage> {
             projected,
             find,
             reveal,
+            find_keys,
             on_message: Box::new(on_message),
         }
     }
@@ -2187,6 +2195,11 @@ struct State {
     scroll: f32,
     /// Set when the caret moved, so the next layout keeps it in view.
     follow_caret: bool,
+    /// Set alongside `follow_caret` by a find reveal: scroll the caret to the
+    /// middle of the viewport instead of only bringing it into view. Taken by
+    /// the layout that consumes it, so a later plain caret motion never
+    /// centres by accident.
+    center_caret: bool,
     /// The active scrollbar drag, if any.
     scrollbar: Option<ScrollbarDrag>,
     /// Total height of the wrapped text, in logical pixels.
@@ -2225,6 +2238,7 @@ impl State {
             drag_anchor: 0,
             scroll: 0.0,
             follow_caret: true,
+            center_caret: false,
             scrollbar: None,
             content_px: line_height_px(),
             visuals: Vec::new(),
@@ -2257,8 +2271,10 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         let state = tree.state.downcast_mut::<State>();
         // A reveal request is one-shot: consume it before the caret span is
         // computed so the viewport follows the match we are about to select.
+        // Reveals come from find navigation, which reads best centred.
         if self.reveal.replace(false) {
             state.follow_caret = true;
+            state.center_caret = true;
         }
         let display = self.projected.text();
 
@@ -2427,9 +2443,15 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         // query cannot stall the layout pass.
         state.find_hits.clear();
         if !self.find.is_empty() {
-            let matches = self.doc.find_all(self.find);
-            let current = crate::find::find_current(&matches, self.doc.selection());
-            for (index, range) in matches.iter().enumerate().take(FIND_MAX) {
+            let current = crate::find::find_current(&self.find, self.doc.selection());
+            // Cap the rectangles so a huge query cannot stall the layout
+            // pass, but never at the cost of the current match: stepping
+            // past the cap must still highlight where the selection is.
+            let cap = FIND_MAX.max(current.map_or(0, |index| index + 1));
+            for (index, range) in self.find.iter().enumerate().take(cap) {
+                if index >= FIND_MAX && Some(index) != current {
+                    continue;
+                }
                 let start = self
                     .projected
                     .position(self.projected.source_to_display(range.start));
@@ -2473,7 +2495,11 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 - ui.metrics.content_padding_top
                 - ui.metrics.content_padding_bottom)
                 .max(lh);
-            if top < state.scroll {
+            if std::mem::take(&mut state.center_caret) {
+                // A find reveal parks the match in the middle of the
+                // viewport; the clamp below bounds it at both ends.
+                state.scroll = ((top + bottom) * 0.5 - visible * 0.5).max(0.0);
+            } else if top < state.scroll {
                 state.scroll = top;
             } else if bottom > state.scroll + visible {
                 state.scroll = bottom - visible;
@@ -2794,8 +2820,8 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         let state = tree.state.downcast_mut::<State>();
 
         // Enable the input method once, so IME composition works before the
-        // first click.
-        if state.focused && !state.ime_requested {
+        // first click. Suppressed while the find input owns the keyboard.
+        if state.focused && !state.ime_requested && !self.find_keys.get() {
             shell.request_input_method(&InputMethod::<String>::Enabled {
                 cursor: Rectangle {
                     x: bounds.x,
@@ -2826,6 +2852,9 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(point) = cursor.position_in(bounds) {
+                    // Any press on the editor hands the keyboard back: the
+                    // find input blurs itself on a click outside its bounds.
+                    self.find_keys.set(false);
                     // The scrollbar takes precedence over text interaction.
                     if let Some(global) = cursor.position()
                         && let Some(bar) = scrollbar(bounds, state.scroll, state.content_px)
@@ -2919,6 +2948,14 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                // A drag (or scrollbar drag) that ends over the find bar:
+                // the bar's release handler re-arms the keyboard, so hand it
+                // back with a message, which the runtime processes after the
+                // bar's. Re-stating the selection is a no-op for the
+                // document; it exists to trip update's keyboard rule.
+                if (state.dragging || state.scrollbar.is_some()) && !cursor.is_over(bounds) {
+                    self.publish(shell, Message::Select(self.doc.selection()));
+                }
                 state.dragging = false;
                 state.scrollbar = None;
             }
@@ -2929,7 +2966,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 modifiers,
                 ..
             }) => {
-                if !state.focused {
+                if !state.focused || self.find_keys.get() {
                     return;
                 }
 
@@ -3072,7 +3109,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 state.focused = false;
             }
             Event::InputMethod(input_method::Event::Commit(text))
-                if state.focused && !text.is_empty() =>
+                if state.focused && !self.find_keys.get() && !text.is_empty() =>
             {
                 state.follow_caret = true;
                 self.edit_insert(shell, text);
@@ -3151,11 +3188,12 @@ fn motion_of(named: key::Named) -> Option<editor::Motion> {
 pub fn editor<'a, AppMessage>(
     doc: &'a Document,
     projected: &'a Projected,
-    find: &'a str,
+    find: Vec<std::ops::Range<usize>>,
     reveal: &'a Cell<bool>,
+    find_keys: &'a Cell<bool>,
     on_message: impl Fn(Message) -> AppMessage + 'a,
 ) -> Editor<'a, AppMessage> {
-    Editor::new(doc, projected, find, reveal, on_message)
+    Editor::new(doc, projected, find, reveal, find_keys, on_message)
 }
 
 #[cfg(test)]

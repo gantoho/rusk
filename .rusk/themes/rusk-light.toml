@@ -1,0 +1,88 @@
+schema = 1
+
+[meta]
+name = "Rusk Light"
+
+[fonts]
+size = 16.0
+line_height = 1.65
+
+[metrics]
+radius = 8.0
+card_radius = 12.0
+sidebar_width = 248.0
+content_padding_x = 48.0
+content_padding_top = 32.0
+content_padding_bottom = 48.0
+scrollbar_width = 5.0
+scrollbar_gutter = 14.0
+scrollbar_min_thumb = 36.0
+
+[colors.shell]
+window_bg = "#f6f6f6"
+sidebar_bg = "#f0f0f0"
+toolbar_bg = "#f6f6f6"
+border = "#e2e2e2"
+text = "#1d1d1d"
+muted = "#636363"
+subtle = "#949494"
+accent = "#4766f0"
+accent_soft = "#4766f01f"
+hover = "#eaeaea"
+pressed = "#e2e2e2"
+current = "#e6e9f5"
+ink = "#ffffff"
+
+[colors.editor]
+background = "#ffffff"
+text = "#1f1f1f"
+bold = "#0d0d0d"
+emphasis = "#6746bd"
+caret = "#4766f0"
+selection = "#4766f033"
+syntax = "#8b8b8b"
+code = "#a4561f"
+code_bg = "#a4561f14"
+code_comment = "#8a8a8a"
+code_keyword = "#7048b6"
+code_string = "#3f7a3a"
+code_number = "#9a5a1c"
+link = "#2a5cd6"
+card_bg = "#f6f6f6"
+card_border = "#e2e2e2"
+rule = "#d6d6d6"
+image = "#6f57c4"
+bullet = "#7c7c7c"
+quote_bar = "#c6c6c6"
+quote_bg = "#00000006"
+table_header_bg = "#f1f1f1"
+table_rule = "#dfdfdf"
+strike = "#707070"
+scroll_track = "#00000008"
+scroll_thumb = "#00000026"
+scroll_thumb_active = "#0000004d"
+
+[[colors.heading]]
+level = 1
+color = "#121212"
+
+[[colors.heading]]
+level = 2
+color = "#1d1d1d"
+
+[[colors.heading]]
+level = 3
+color = "#2c2c2c"
+
+[[colors.heading]]
+level = 4
+color = "#3b3b3b"
+
+[[colors.heading]]
+level = 5
+color = "#4b4b4b"
+
+[[colors.heading]]
+level = 6
+color = "#5f5f5f"
+

@@ -61,6 +61,7 @@ iced 自绘 Widget：排版、绘制、命中测试、光标、输入
   - `app.rs`：应用状态、消息、菜单栏组装、状态栏、文件对话框。
   - `editor.rs`：自绘编辑器 Widget：排版、绘制、命中测试、键盘/指针/IME、滚动条。
   - `sidebar.rs`：`Files` / `Outline` 两个 tab、文件树、打开面板。
+  - `find.rs`：查找 / 替换栏：状态、`key_event` 快捷键门控（F3 / Esc / Ctrl+F/H / Alt+C / Enter / Tab）与匹配定位。
   - `theme_ui.rs`：把主题 token（含区域覆盖）转成 iced 的颜色、字体与尺寸。
   - `settings.rs`：设置对话框（主题 token 渲染的居中模态层）与颜色 token 表。
   - `studio.rs`：独立主题工作台窗口：只读全语法示例 + token 编辑与保存。
@@ -223,6 +224,7 @@ MapSeg {
   - `Ctrl+Enter` / `Ctrl+Shift+Enter`：新增 / 删除结构化行（表格行或列表项）；
   - 方向键、`Home` / `End`、`Shift` 扩选；
   - `Ctrl+M` 切换模式；`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 撤销重做；`Ctrl+S` / `Ctrl+Shift+S` 保存 / 另存为；`Ctrl+O` 打开；`Ctrl+C/X/V/A` 剪贴板与全选。
+  - 查找栏（`Ctrl+F` / `Ctrl+H` 打开）：`F3` / `Shift+F3` 跳转、`Esc` 关闭、`Alt+C` 区分大小写；`Tab` / `Shift+Tab` 在查询框与替换框间移动；替换框 `Enter` 替换当前、`Shift+Enter` 下一处。栏持有键盘期间编辑器让出按键，点栏外即归还（`Deactivate`），点栏内重新持键（`Arm`）。
 - IME：组合输入由 `iced` 文本引擎处理，提交通过 `InputMethod::Commit` 进入事务。
 - 删除按**可见字素**执行；隐藏标记没有宽度，不会成为删除目标。
 

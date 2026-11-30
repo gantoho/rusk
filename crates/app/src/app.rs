@@ -86,6 +86,16 @@ enum Pending {
     Quit(Option<iced::window::Id>),
 }
 
+/// Memoised find results: one entry keyed by everything the match set
+/// depends on. Any edit bumps the document revision, so a stale entry can
+/// never be served.
+struct FindCache {
+    revision: u64,
+    case_sensitive: bool,
+    query: String,
+    matches: Vec<std::ops::Range<usize>>,
+}
+
 struct App {
     doc: Document,
     projected: Projected,
@@ -103,6 +113,12 @@ struct App {
     /// One-shot: ask the editor to scroll back to the caret on its next
     /// layout. Consumed there, because wheel scrolling never sends a message.
     reveal: std::cell::Cell<bool>,
+    /// Whether the find input holds the keyboard. Key events reach every
+    /// widget, so the editor gates on this flag while the bar is typing.
+    find_keys: std::cell::Cell<bool>,
+    /// The last resolved match set, so typing a query does not rescan the
+    /// document on every frame and every selection move.
+    find_cache: std::cell::RefCell<Option<FindCache>>,
     sidebar: Sidebar,
     /// The top-level menu currently open in the in-app menu bar.
     open_menu: Option<menu::Menu>,
@@ -170,6 +186,8 @@ impl App {
             confirm: None,
             find: None,
             reveal: std::cell::Cell::new(false),
+            find_keys: std::cell::Cell::new(false),
+            find_cache: std::cell::RefCell::new(None),
             sidebar,
             open_menu: None,
             theme_path,
@@ -601,6 +619,15 @@ pub enum Message {
 
 impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Anything but a find action (or a background tick) proves the user
+        // stepped outside the bar: hand the keyboard back to the editor.
+        // Clicks that produce no message at all are caught in find::key_event.
+        if !matches!(
+            message,
+            Message::Find(_) | Message::ThemeTick | Message::LabTick | Message::CloseRequested(_)
+        ) {
+            self.find_keys.set(false);
+        }
         // Both dialogs are modal: while either is open, editor and menu
         // messages are ignored so the document behind them cannot change.
         // Only the dialogs' own controls (and the ticks that keep the UI
@@ -895,7 +922,9 @@ impl App {
         }
         match message {
             find::Message::Open { replace } => {
+                self.find_keys.set(true);
                 let state = self.find.get_or_insert_with(find::State::default);
+                state.in_replacement = false;
                 if state.query.is_empty() {
                     // A single-line selection seeds the query, as editors do.
                     let selection = self.doc.selection();
@@ -916,19 +945,28 @@ impl App {
                 ])
             }
             find::Message::Close => {
+                // Closing hands the keyboard back to the editor: the flag is
+                // what keeps the editor's sticky focus from eating keystrokes.
                 self.find = None;
+                self.find_keys.set(false);
                 Task::none()
             }
             find::Message::Query(query) => {
+                // Text entered in the field proves the field holds the
+                // keyboard, healing any window where the flag lagged behind.
+                self.find_keys.set(true);
                 if let Some(state) = &mut self.find {
                     state.query = query;
+                    state.in_replacement = false;
                 }
                 self.select_current_match();
                 Task::none()
             }
             find::Message::Replacement(value) => {
+                self.find_keys.set(true);
                 if let Some(state) = &mut self.find {
                     state.replacement = value;
+                    state.in_replacement = true;
                 }
                 Task::none()
             }
@@ -936,47 +974,166 @@ impl App {
                 if let Some(state) = &mut self.find {
                     state.show_replace = !state.show_replace;
                 }
-                focus_query()
+                self.focus_query()
+            }
+            find::Message::ToggleCase => {
+                if let Some(state) = &mut self.find {
+                    state.case_sensitive = !state.case_sensitive;
+                }
+                // The match set just changed: re-resolve the current match
+                // so the selection and highlight never disagree with the flag.
+                self.select_current_match();
+                // The click took focus off the query field: give it back,
+                // as the other bar buttons do.
+                self.focus_query()
             }
             find::Message::Next => {
                 self.step_match(true);
-                focus_query()
+                self.focus_query()
             }
             find::Message::Prev => {
                 self.step_match(false);
-                focus_query()
+                self.focus_query()
             }
             find::Message::ReplaceCurrent => {
-                let Some(state) = &self.find else {
-                    return Task::none();
-                };
-                let matches = self.doc.find_all(&state.query);
-                let Some(index) = find::find_current(&matches, self.doc.selection()) else {
-                    return Task::none();
-                };
-                let range = matches[index].clone();
-                let replacement = state.replacement.clone();
-                self.reveal.set(true);
-                // Reuse the edit arm so fence and typing-line rules apply.
-                let applied = self.update(Message::Editor(editor::Message::Edit(
-                    Transaction::replace(range, &replacement, EditKind::Replace),
-                )));
-                Task::batch([applied, focus_query()])
+                let applied = self.replace_current();
+                Task::batch([applied, self.focus_query()])
             }
             find::Message::ReplaceAll => {
                 let Some(state) = &self.find else {
                     return Task::none();
                 };
-                let count = self.doc.replace_all(&state.query, &state.replacement);
+                let count =
+                    self.doc
+                        .replace_all(&state.query, &state.replacement, state.case_sensitive);
                 if count > 0 {
                     // replace_all skips the edit path: commit any provisional
                     // fence line before the replaced text is re-parsed.
                     self.doc.set_typing_line(None);
                     self.notice = Some(format!("已替换 {count} 处"));
                 }
-                focus_query()
+                self.focus_query()
+            }
+            find::Message::Activate => {
+                // A press inside the bar that no field claimed: the query
+                // field takes the keyboard back.
+                self.focus_query()
+            }
+            find::Message::Arm => {
+                // A release over the bar: whichever field the press just
+                // focused keeps its focus, but the bar holds the keyboard.
+                self.find_keys.set(true);
+                Task::none()
+            }
+            find::Message::Deactivate => {
+                // A press outside every widget: the bar lets the keyboard
+                // go so the editor can take it back.
+                self.find_keys.set(false);
+                Task::none()
+            }
+            find::Message::Enter { shift } => {
+                // The replacement field has no submit handler, so an Enter
+                // it did not claim lands here.
+                if !self.find_keys.get()
+                    || !self.find.as_ref().is_some_and(|state| state.show_replace)
+                {
+                    return Task::none();
+                }
+                if let Some(state) = &mut self.find {
+                    state.in_replacement = true;
+                }
+                if shift {
+                    // Step without moving focus: the user is still typing
+                    // replacements.
+                    self.step_match(true);
+                    Task::none()
+                } else {
+                    let applied = self.replace_current();
+                    // The edit inside re-runs this update's keyboard rule;
+                    // the replacement field still holds the keyboard.
+                    self.find_keys.set(true);
+                    applied
+                }
+            }
+            find::Message::Tab { shift } => {
+                // Tab is claimed by no widget: hop between the fields, but
+                // only while the bar holds the keyboard and shows the row.
+                let to_replacement = {
+                    let Some(state) = &mut self.find else {
+                        return Task::none();
+                    };
+                    if !state.show_replace || !self.find_keys.get() {
+                        return Task::none();
+                    }
+                    let to_replacement = if shift {
+                        state.in_replacement
+                    } else {
+                        !state.in_replacement
+                    };
+                    state.in_replacement = to_replacement;
+                    to_replacement
+                };
+                if to_replacement {
+                    iced::widget::operation::focus(find::REPLACEMENT_ID)
+                } else {
+                    self.focus_query()
+                }
             }
         }
+    }
+
+    /// Replace the match the selection points at, if any. Moves no focus:
+    /// the caller decides where the keyboard lands afterwards.
+    fn replace_current(&mut self) -> Task<Message> {
+        let Some(state) = &self.find else {
+            return Task::none();
+        };
+        let matches = self.find_matches(&state.query, state.case_sensitive);
+        let Some(index) = find::find_current(&matches, self.doc.selection()) else {
+            return Task::none();
+        };
+        let range = matches[index].clone();
+        let replacement = state.replacement.clone();
+        self.reveal.set(true);
+        // Reuse the edit arm so fence and typing-line rules apply.
+        self.update(Message::Editor(editor::Message::Edit(
+            Transaction::replace(range, &replacement, EditKind::Replace),
+        )))
+    }
+
+    /// The matches for `query`, memoised on (revision, case, query). The
+    /// document is the source of truth: any edit bumps the revision and
+    /// invalidates the entry. An empty query never scans and never caches.
+    fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<std::ops::Range<usize>> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let revision = self.doc.revision();
+        if let Some(hit) = self.find_cache.borrow().as_ref()
+            && hit.revision == revision
+            && hit.case_sensitive == case_sensitive
+            && hit.query == query
+        {
+            return hit.matches.clone();
+        }
+        let matches = self.doc.find_all(query, case_sensitive);
+        *self.find_cache.borrow_mut() = Some(FindCache {
+            revision,
+            case_sensitive,
+            query: query.to_owned(),
+            matches: matches.clone(),
+        });
+        matches
+    }
+
+    /// Return the keyboard to the find bar's query field: refocus it and mark
+    /// it as the holder, so the editor stands down until the bar lets go.
+    fn focus_query(&mut self) -> Task<Message> {
+        self.find_keys.set(true);
+        if let Some(state) = &mut self.find {
+            state.in_replacement = false;
+        }
+        iced::widget::operation::focus(find::INPUT_ID)
     }
 
     /// Select the match the caret points at, if the query has any.
@@ -987,7 +1144,7 @@ impl App {
         if state.query.is_empty() {
             return;
         }
-        let matches = self.doc.find_all(&state.query);
+        let matches = self.find_matches(&state.query, state.case_sensitive);
         if let Some(index) = find::find_current(&matches, self.doc.selection()) {
             let range = matches[index].clone();
             self.doc
@@ -1004,7 +1161,7 @@ impl App {
         if state.query.is_empty() {
             return;
         }
-        let matches = self.doc.find_all(&state.query);
+        let matches = self.find_matches(&state.query, state.case_sensitive);
         if matches.is_empty() {
             return;
         }
@@ -1118,27 +1275,48 @@ impl App {
             });
 
         let find_query = self.find.as_ref().map_or("", |state| state.query.as_str());
+        let find_case = self.find.as_ref().is_some_and(|state| state.case_sensitive);
+        // Resolved once per frame from the cache: the highlight, the count
+        // label and the match stepping all read this same set.
+        let matches = self.find_matches(find_query, find_case);
+        // "3/12" or "无结果": resolved against the document like every
+        // other find result, so the label can never drift from the matches.
+        // The total is capped exactly where the highlight is, so the
+        // numbers can never promise more rectangles than are drawn.
+        let label = if find_query.is_empty() {
+            String::new()
+        } else {
+            let total = if matches.len() > editor::FIND_MAX {
+                format!("{}+", editor::FIND_MAX)
+            } else {
+                matches.len().to_string()
+            };
+            match find::find_current(&matches, self.doc.selection()) {
+                Some(index) => format!("{}/{}", index + 1, total),
+                None => "无结果".to_owned(),
+            }
+        };
+        // The editor takes the matches by value: the element outlives the
+        // frame that builds it, so it cannot borrow this local.
         let canvas: Element<'_, Message> = Element::new(editor::editor(
             &self.doc,
             &self.projected,
-            find_query,
+            matches,
             &self.reveal,
+            &self.find_keys,
             Message::Editor,
         ));
         let mut editor_column = column![header].width(Length::Fill).height(Length::Fill);
         if let Some(state) = &self.find {
-            // "3/12" or "无结果": resolved against the document like every
-            // other find result, so the label can never drift from the matches.
-            let label = if state.query.is_empty() {
-                String::new()
-            } else {
-                let matches = self.doc.find_all(&state.query);
-                match find::find_current(&matches, self.doc.selection()) {
-                    Some(index) => format!("{}/{}", index + 1, matches.len()),
-                    None => "无结果".to_owned(),
-                }
-            };
-            editor_column = editor_column.push(find::bar(state, &label).map(Message::Find));
+            // The bar owns the keyboard: a press no field claimed lands on
+            // the background and refocuses the query field; a release
+            // re-arms the bar without stealing focus from the field the
+            // press just focused.
+            editor_column = editor_column.push(
+                mouse_area(find::bar(state, &label).map(Message::Find))
+                    .on_press(Message::Find(find::Message::Activate))
+                    .on_release(Message::Find(find::Message::Arm)),
+            );
         }
         let mut editor_area: Element<'_, Message> = editor_column.push(canvas).into();
         if self.theme_dev {
@@ -1472,12 +1650,6 @@ fn mode_pill(mode: &'static str) -> Element<'static, Message> {
             }
         })
         .into()
-}
-
-/// Put the focus back into the find bar's query field after a button click:
-/// clicking anywhere outside the field already unfocused it.
-fn focus_query() -> Task<Message> {
-    iced::widget::operation::focus(find::INPUT_ID)
 }
 
 /// Translate a menu action into the message that performs it.
@@ -2390,5 +2562,48 @@ mod tests {
         let _ = app.update(Message::Find(find::Message::Open { replace: false }));
 
         assert!(app.find.is_none());
+    }
+
+    #[test]
+    fn opening_find_takes_the_keyboard_from_the_editor() {
+        let mut app = test_app();
+        assert!(!app.find_keys.get(), "editor starts with the keyboard");
+
+        open_find(&mut app, false);
+
+        assert!(app.find_keys.get(), "the open bar claims the keyboard");
+    }
+
+    #[test]
+    fn closing_find_returns_the_keyboard_to_the_editor() {
+        let mut app = test_app();
+        open_find(&mut app, false);
+        assert!(app.find_keys.get());
+
+        let _ = app.update(Message::Find(find::Message::Close));
+
+        assert!(app.find.is_none());
+        assert!(
+            !app.find_keys.get(),
+            "closing hands the keyboard back to the editor"
+        );
+    }
+
+    #[test]
+    fn activate_reclaims_the_keyboard_only_while_the_bar_is_open() {
+        let mut app = test_app();
+        open_find(&mut app, false);
+        // A canvas click already handed the keyboard to the editor.
+        app.find_keys.set(false);
+
+        let _ = app.update(Message::Find(find::Message::Activate));
+        assert!(app.find_keys.get(), "a click in the bar claims it back");
+
+        let _ = app.update(Message::Find(find::Message::Close));
+        let _ = app.update(Message::Find(find::Message::Activate));
+        assert!(
+            !app.find_keys.get(),
+            "Activate is ignored once the bar is gone"
+        );
     }
 }

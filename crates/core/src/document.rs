@@ -520,22 +520,43 @@ impl Document {
         text.find(needle).map(|at| at..at + needle.len())
     }
 
-    /// All non-overlapping occurrences of `needle`, in document order.
+    /// All non-overlapping occurrences of `needle`, in document order. With
+    /// `case_sensitive` off the search folds case and maps matches back onto
+    /// the source: folding can change byte lengths (`'İ'` folds to two
+    /// characters), so a folded offset is not a source offset.
     #[must_use]
-    pub fn find_all(&self, needle: &str) -> Vec<std::ops::Range<usize>> {
+    pub fn find_all(&self, needle: &str, case_sensitive: bool) -> Vec<std::ops::Range<usize>> {
         if needle.is_empty() {
             return Vec::new();
         }
         let text = self.buffer.as_str();
+        if case_sensitive {
+            let mut matches = Vec::new();
+            let mut cursor = 0usize;
+            while cursor <= text.len() {
+                let Some(offset) = text[cursor..].find(needle) else {
+                    break;
+                };
+                let start = cursor + offset;
+                let end = start + needle.len();
+                matches.push(start..end);
+                cursor = end.max(start + 1);
+            }
+            return matches;
+        }
+        let (haystack, spans) = fold(text);
+        let (folded, _) = fold(needle);
         let mut matches = Vec::new();
         let mut cursor = 0usize;
-        while cursor <= text.len() {
-            let Some(offset) = text[cursor..].find(needle) else {
+        while cursor <= haystack.len() {
+            let Some(offset) = haystack[cursor..].find(&folded) else {
                 break;
             };
             let start = cursor + offset;
-            let end = start + needle.len();
-            matches.push(start..end);
+            let end = start + folded.len();
+            // Map the folded range back to the source span that produced it,
+            // so every match still starts and ends on a source character.
+            matches.push(spans[start].0..spans[end].1);
             cursor = end.max(start + 1);
         }
         matches
@@ -543,14 +564,18 @@ impl Document {
 
     /// Replace every occurrence of `needle` in one undoable transaction.
     /// Returns the number of replacements.
-    pub fn replace_all(&mut self, needle: &str, replacement: &str) -> usize {
-        let matches = self.find_all(needle);
+    pub fn replace_all(&mut self, needle: &str, replacement: &str, case_sensitive: bool) -> usize {
+        let matches = self.find_all(needle, case_sensitive);
         let Some(last) = matches.last() else {
             return 0;
         };
-        let delta = replacement.len() as isize - needle.len() as isize;
-        let final_start =
-            (last.start as isize + delta * (matches.len() - 1) as isize).max(0) as usize;
+        // Folded matches can span a different number of source bytes than the
+        // needle, so the caret shift is summed from the actual match lengths.
+        let mut shift = 0isize;
+        for range in &matches[..matches.len() - 1] {
+            shift += replacement.len() as isize - (range.end - range.start) as isize;
+        }
+        let final_start = (last.start as isize + shift).max(0) as usize;
         let selection_after = Selection::caret(final_start + replacement.len());
         let edits: Vec<Edit> = matches
             .into_iter()
@@ -571,6 +596,34 @@ impl Document {
             .block_at(head)
             .or_else(|| self.parsed().blocks.len().checked_sub(1))
     }
+}
+
+/// Case-fold `text`, returning the folded string plus a span table: for every
+/// byte offset in the folded output, the source range that produced it. The
+/// opening boundary of a character's fold holds its position (a match may
+/// start there); offsets inside the fold hold the whole character, so a match
+/// ending mid-fold still lands on the character's end. Folding can grow text
+/// (`'İ'` folds to two characters), which is why folded offsets must never be
+/// used as source offsets directly.
+fn fold(text: &str) -> (String, Vec<(usize, usize)>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(text.len() + 1);
+    for (offset, ch) in text.char_indices() {
+        let len = ch.len_utf8();
+        let start = folded.len();
+        for lower in ch.to_lowercase() {
+            folded.push(lower);
+        }
+        while spans.len() < start + 1 {
+            spans.push((offset, offset));
+        }
+        spans[start] = (offset, offset);
+        while spans.len() <= folded.len() {
+            spans.push((offset, offset + len));
+        }
+    }
+    spans.resize_with(folded.len() + 1, || (text.len(), text.len()));
+    (folded, spans)
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -699,18 +752,53 @@ mod tests {
     #[test]
     fn find_all_is_non_overlapping() {
         let doc = Document::from_text("aaaa aa");
-        let matches = doc.find_all("aa");
+        let matches = doc.find_all("aa", true);
         assert_eq!(matches.len(), 3);
         assert_eq!(&"aaaa aa"[matches[0].clone()], "aa");
     }
 
     #[test]
+    fn find_all_can_ignore_case() {
+        let doc = Document::from_text("Fish fish FISH");
+        // Case-sensitive finds exactly what it is given.
+        let exact = doc.find_all("fish", true);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(&"Fish fish FISH"[exact[0].clone()], "fish");
+        // Case-insensitive finds all three, each on its own source span.
+        let any = doc.find_all("FISH", false);
+        assert_eq!(any.len(), 3);
+        assert_eq!(&"Fish fish FISH"[any[0].clone()], "Fish");
+        assert_eq!(&"Fish fish FISH"[any[1].clone()], "fish");
+        assert_eq!(&"Fish fish FISH"[any[2].clone()], "FISH");
+    }
+
+    #[test]
+    fn case_insensitive_offsets_survive_a_fold_that_grows() {
+        // 'İ' lowercases to two characters, so folded offsets are not source
+        // offsets. A match through it must cover the whole source character,
+        // and matches after it must still land on their own boundaries.
+        let doc = Document::from_text("İa i");
+        assert_eq!(doc.find_all("i", false), vec![0..2, 4..5]);
+        // Case-sensitive finds only the plain 'i', byte for byte.
+        assert_eq!(doc.find_all("i", true), vec![4..5]);
+    }
+
+    #[test]
     fn replace_all_is_one_undoable_transaction() {
         let mut doc = Document::from_text("one fish two fish");
-        assert_eq!(doc.replace_all("fish", "cat"), 2);
+        assert_eq!(doc.replace_all("fish", "cat", true), 2);
         assert_eq!(doc.text(), "one cat two cat");
         assert_eq!(doc.selection().head, 15);
         assert!(doc.undo());
         assert_eq!(doc.text(), "one fish two fish");
+    }
+
+    #[test]
+    fn replace_all_can_ignore_case() {
+        let mut doc = Document::from_text("Fish fish FISH");
+        assert_eq!(doc.replace_all("FISH", "bird", false), 3);
+        assert_eq!(doc.text(), "bird bird bird");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "Fish fish FISH");
     }
 }

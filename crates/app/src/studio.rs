@@ -79,6 +79,8 @@ struct Studio {
     /// One-shot reveal flag for the preview editor; never set, because the
     /// preview caret is already visible.
     reveal: std::cell::Cell<bool>,
+    /// The preview has no find bar, so the editor always holds the keyboard.
+    find_keys: std::cell::Cell<bool>,
 }
 
 impl Studio {
@@ -118,6 +120,7 @@ impl Studio {
             status: None,
             dirty: false,
             reveal: std::cell::Cell::new(false),
+            find_keys: std::cell::Cell::new(false),
         };
         studio.refresh_inputs();
         studio
@@ -378,8 +381,9 @@ impl Studio {
                 let preview: Element<'_, Message> = container(Element::new(editor::editor(
                     &self.doc,
                     &self.projected,
-                    "",
+                    Vec::new(),
                     &self.reveal,
+                    &self.find_keys,
                     |_| Message::Ignore,
                 )))
                 .width(Length::Fill)
