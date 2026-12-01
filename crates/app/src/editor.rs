@@ -873,7 +873,7 @@ enum Tone {
 }
 
 /// An inline style plus an optional visual tone.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Run {
     style: InlineStyle,
     tone: Tone,
@@ -2258,6 +2258,15 @@ impl<'a, AppMessage> Editor<'a, AppMessage> {
 struct State {
     engine: TextEngine,
     text: String,
+    /// The runs the engine was last highlighted with. Comparing them lets a
+    /// frame skip the full restyle when the projection is unchanged.
+    styled_runs: Vec<(std::ops::Range<usize>, Run)>,
+    /// The font and box the engine was last shaped for, so resizing or a theme
+    /// change triggers a reshape and nothing else does.
+    layout_font: Font,
+    layout_size: f32,
+    layout_width: f32,
+    layout_height: f32,
     focused: bool,
     ime_requested: bool,
     dragging: bool,
@@ -2323,6 +2332,11 @@ impl State {
             scrollbar: None,
             last_press: None,
             ctrl: false,
+            styled_runs: Vec::new(),
+            layout_font: Font::default(),
+            layout_size: 0.0,
+            layout_width: 0.0,
+            layout_height: 0.0,
             content_px: line_height_px(),
             visuals: Vec::new(),
             strikes: Vec::new(),
@@ -2362,13 +2376,6 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             state.center_caret = true;
         }
         let display = self.projected.text();
-
-        // Rebuild the text engine only when the projection changed.
-        if state.text != display {
-            state.engine = TextEngine::with_text(display);
-            state.text = display.to_owned();
-        }
-
         let bounds = limits.max();
         let ui = ui();
 
@@ -2381,24 +2388,49 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             LAYOUT_HEIGHT,
         );
 
-        state.engine.update(
-            engine_size,
-            ui.font,
-            Pixels(ui.font_size),
-            line_height(),
-            Wrapping::WordOrGlyph,
-            &mut PlainText,
-        );
+        // Shaping a whole document is the single most expensive thing the
+        // editor does, so it must not run on frames that changed nothing
+        // visible. The engine still holds the last layout: a blink, a hover or
+        // a caret move must not pay for it again, or the event queue backs up
+        // and clicks feel seconds late.
+        let restyle = state.styled_runs.as_slice() != self.projected.runs.as_slice();
+        let reshape = state.text != display
+            || state.layout_font != ui.font
+            || state.layout_size != ui.font_size
+            || state.layout_width != engine_size.width
+            || state.layout_height != engine_size.height;
 
-        // Paint the projection's inline styles (bold/italic/code/link/syntax).
-        let mut highlighter = StyleHighlighter {
-            runs: self.projected.runs.clone(),
-            line_starts: self.projected.line_starts.clone(),
-            current: 0,
-        };
-        state
-            .engine
-            .highlight(ui.font, &mut highlighter, format_style);
+        if state.text != display {
+            state.engine = TextEngine::with_text(display);
+            state.text = display.to_owned();
+        }
+
+        if reshape || restyle {
+            state.engine.update(
+                engine_size,
+                ui.font,
+                Pixels(ui.font_size),
+                line_height(),
+                Wrapping::WordOrGlyph,
+                &mut PlainText,
+            );
+
+            // Paint the projection's inline styles (bold/italic/code/link/syntax).
+            let mut highlighter = StyleHighlighter {
+                runs: self.projected.runs.clone(),
+                line_starts: self.projected.line_starts.clone(),
+                current: 0,
+            };
+            state
+                .engine
+                .highlight(ui.font, &mut highlighter, format_style);
+
+            state.styled_runs.clone_from(&self.projected.runs);
+            state.layout_font = ui.font;
+            state.layout_size = ui.font_size;
+            state.layout_width = engine_size.width;
+            state.layout_height = engine_size.height;
+        }
 
         let selection = self.doc.selection();
         self.sync_engine(&mut state.engine, selection);

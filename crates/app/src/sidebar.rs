@@ -429,14 +429,23 @@ impl Explorer {
         if inside {
             let root = self.root.clone().expect("checked above");
             let mut dir = file.parent();
+            let mut changed = false;
             while let Some(current) = dir {
                 if current == root || !current.starts_with(&root) {
                     break;
                 }
-                self.expanded.insert(current.to_path_buf());
+                if self.expanded.insert(current.to_path_buf()) {
+                    changed = true;
+                }
                 dir = current.parent();
             }
-            self.rebuild();
+            // Switching between files in a folder that is already expanded
+            // changes nothing visible, and a rebuild would rescan every open
+            // folder on disk. Only pay for it when the tree can differ.
+            let known = self.entries.iter().any(|entry| entry.path == file);
+            if changed || !known {
+                self.rebuild();
+            }
         } else {
             self.root = Some(file.to_path_buf());
             self.expanded.clear();
