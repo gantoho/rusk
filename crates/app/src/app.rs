@@ -186,13 +186,18 @@ impl App {
         theme_lab: bool,
     ) -> Self {
         let mut doc = Document::new();
+        let mut folder = None;
         let mut notice = None;
         if let Some(path) = initial {
-            match Document::open(&path) {
-                Ok(opened) => doc = opened,
-                Err(err) => {
-                    eprintln!("rusk: open failed: {err}");
-                    notice = Some(format!("打开失败：{err}"));
+            if path.is_dir() {
+                folder = Some(path);
+            } else {
+                match Document::open(&path) {
+                    Ok(opened) => doc = opened,
+                    Err(err) => {
+                        eprintln!("rusk: open failed: {err}");
+                        notice = Some(format!("打开失败：{err}"));
+                    }
                 }
             }
         }
@@ -206,7 +211,9 @@ impl App {
         ));
         let outline_key = Some((doc.revision(), doc.typing_line()));
         let mut sidebar = Sidebar::default();
-        if let Some(path) = doc.path() {
+        if let Some(root) = folder {
+            sidebar.open_dir(root);
+        } else if let Some(path) = doc.path() {
             sidebar.reveal(path);
         }
         let theme_mtime = theme_path.as_deref().and_then(file_mtime);
@@ -829,9 +836,9 @@ impl App {
                         return Task::none();
                     }
                     self.open_file(path);
-                    return Task::none();
+                } else {
+                    self.sidebar.reveal(&path);
                 }
-                self.sidebar.reveal(&path);
             }
             Message::SaveFile(Some(path)) => match self.doc.save_to(path) {
                 // The saved path feeds the projection's base directory for
