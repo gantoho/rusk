@@ -1236,6 +1236,9 @@ impl App {
         // The find bar listens globally: Ctrl+F / Ctrl+H open it, F3 steps
         // through matches and Esc closes it, wherever the focus is.
         subscriptions.push(iced::event::listen_with(find::key_event));
+        // Dropping a file on the window opens it, through the same
+        // unsaved-changes gate as the sidebar list.
+        subscriptions.push(iced::event::listen_with(dropped_file));
         // While the lab is open its unsaved preview owns the theme; reloading
         // the file underneath it would revert the preview on every tick.
         if self.auto_reload
@@ -1515,6 +1518,21 @@ impl App {
                 ..Default::default()
             })
             .into()
+    }
+}
+
+/// Open a file dropped anywhere on the window. Directories and other
+/// non-files are ignored rather than reported as open failures.
+fn dropped_file(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::FileDropped(path)) if path.is_file() => {
+            Some(Message::OpenFile(Some(path)))
+        }
+        _ => None,
     }
 }
 

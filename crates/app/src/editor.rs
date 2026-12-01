@@ -2066,6 +2066,23 @@ impl<'a, AppMessage> Editor<'a, AppMessage> {
         self.publish(shell, Message::Edit(transaction));
     }
 
+    /// Indent (or outdent) every line the selection touches.
+    fn indent_lines(&self, shell: &mut Shell<'_, AppMessage>, outdent: bool) {
+        if let Some(transaction) =
+            indent_transaction(self.doc.text(), self.doc.selection(), outdent)
+        {
+            self.publish(shell, Message::Edit(transaction));
+        }
+    }
+
+    /// Wrap the selection in an inline marker, or unwrap it when it is already
+    /// wrapped.
+    fn wrap_inline(&self, shell: &mut Shell<'_, AppMessage>, kind: Inline) {
+        if let Some(transaction) = inline_transaction(self.doc.text(), self.doc.selection(), kind) {
+            self.publish(shell, Message::Edit(transaction));
+        }
+    }
+
     /// Complete a fence line that is still being typed into an empty, closed
     /// code block, leaving the caret on the blank content line inside it.
     ///
@@ -3179,6 +3196,14 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         shell.capture_event();
                         return;
                     }
+                    // Tab indents the selected lines (Shift+Tab outdents them)
+                    // instead of moving focus: the source is the document, so
+                    // nesting is plain leading whitespace.
+                    Key::Named(key::Named::Tab) => {
+                        self.indent_lines(shell, modifiers.shift());
+                        shell.capture_event();
+                        return;
+                    }
                     Key::Named(key::Named::Backspace) => {
                         self.edit_backspace(shell);
                         shell.capture_event();
@@ -3193,7 +3218,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 }
 
                 if let Key::Named(named) = key.as_ref()
-                    && let Some(motion) = motion_of(named)
+                    && let Some(motion) = motion_of(named, modifiers.command())
                 {
                     self.move_cursor(state, shell, motion, modifiers.shift());
                     shell.capture_event();
@@ -3271,6 +3296,21 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         Key::Character(c) if c.eq_ignore_ascii_case("a") => {
                             let end = self.doc.len_bytes();
                             self.publish(shell, Message::Select(Selection::new(0, end)));
+                            shell.capture_event();
+                            return;
+                        }
+                        Key::Character(c) if c.eq_ignore_ascii_case("b") => {
+                            self.wrap_inline(shell, Inline::Bold);
+                            shell.capture_event();
+                            return;
+                        }
+                        Key::Character(c) if c.eq_ignore_ascii_case("i") => {
+                            self.wrap_inline(shell, Inline::Italic);
+                            shell.capture_event();
+                            return;
+                        }
+                        Key::Character(c) if c.eq_ignore_ascii_case("k") => {
+                            self.wrap_inline(shell, Inline::Link);
                             shell.capture_event();
                             return;
                         }
@@ -3353,17 +3393,187 @@ impl<AppMessage> Editor<'_, AppMessage> {
     }
 }
 
-/// Map a named key to an editor motion.
-fn motion_of(named: key::Named) -> Option<editor::Motion> {
-    match named {
-        key::Named::ArrowLeft => Some(editor::Motion::Left),
-        key::Named::ArrowRight => Some(editor::Motion::Right),
-        key::Named::ArrowUp => Some(editor::Motion::Up),
-        key::Named::ArrowDown => Some(editor::Motion::Down),
-        key::Named::Home => Some(editor::Motion::Home),
-        key::Named::End => Some(editor::Motion::End),
-        _ => None,
+/// The two-space unit a Tab inserts. Nesting under a list marker needs no
+/// more than this in CommonMark, and the source stays free of tab characters.
+const INDENT: &str = "  ";
+
+/// An inline wrapper a shortcut can toggle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inline {
+    Bold,
+    Italic,
+    Link,
+}
+
+/// The edit that indents or outdents every line the selection touches.
+///
+/// A caret indents the line it sits on. When a range ends exactly at the start
+/// of the following line, that line is left alone: it is not part of what the
+/// user selected.
+fn indent_transaction(text: &str, selection: Selection, outdent: bool) -> Option<Transaction> {
+    if text.is_empty() {
+        return None;
     }
+
+    let range = selection.range();
+    let first = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
+    let last =
+        if !selection.is_caret() && range.end > first && text.as_bytes()[range.end - 1] == b'\n' {
+            range.end - 1
+        } else {
+            range.end
+        };
+
+    let mut edits = Vec::new();
+    let mut line = first;
+    loop {
+        if outdent {
+            let rest = &text[line..];
+            let spaces = rest
+                .bytes()
+                .take_while(|byte| *byte == b' ')
+                .count()
+                .min(INDENT.len());
+            let removed = if spaces > 0 {
+                spaces
+            } else if rest.starts_with('\t') {
+                1
+            } else {
+                0
+            };
+            if removed > 0 {
+                edits.push(Edit::delete(line..line + removed));
+            }
+        } else {
+            edits.push(Edit::insert(line, INDENT));
+        }
+
+        match text[line..].find('\n') {
+            Some(offset) => {
+                let next = line + offset + 1;
+                if next > last || next >= text.len() {
+                    break;
+                }
+                line = next;
+            }
+            None => break,
+        }
+    }
+
+    if edits.is_empty() {
+        return None;
+    }
+
+    let selection_after = Selection::new(
+        shifted_position(&edits, selection.anchor),
+        shifted_position(&edits, selection.head),
+    );
+    Some(Transaction::new(edits, selection_after, EditKind::Format))
+}
+
+/// The edit that wraps the selection in an inline marker, or unwraps it when
+/// the markers are already there.
+fn inline_transaction(text: &str, selection: Selection, kind: Inline) -> Option<Transaction> {
+    let range = selection.range();
+
+    if matches!(kind, Inline::Link) {
+        if selection.is_caret() {
+            let at = selection.head;
+            return Some(Transaction::new(
+                vec![Edit::insert(at, "[]()")],
+                Selection::caret(at + 1),
+                EditKind::Format,
+            ));
+        }
+        let edits = vec![
+            Edit::insert(range.start, "["),
+            Edit::insert(range.end, "]()"),
+        ];
+        let selection_after = if selection.anchor <= selection.head {
+            Selection::new(range.start + 1, range.end + 1)
+        } else {
+            Selection::new(range.end + 1, range.start + 1)
+        };
+        return Some(Transaction::new(edits, selection_after, EditKind::Format));
+    }
+
+    let marker = if matches!(kind, Inline::Bold) {
+        "**"
+    } else {
+        "*"
+    };
+    // `**bold**` ends and starts with a single `*` too, so italic must not
+    // read a bold span as already wrapped.
+    let doubled = text[..range.start].ends_with("**") || text[range.end..].starts_with("**");
+    let wrapped = !selection.is_caret()
+        && text[..range.start].ends_with(marker)
+        && text[range.end..].starts_with(marker)
+        && !(matches!(kind, Inline::Italic) && doubled);
+
+    if wrapped {
+        let selection_after = Selection::new(range.start - marker.len(), range.end - marker.len());
+        return Some(Transaction::new(
+            vec![
+                Edit::delete(range.start - marker.len()..range.start),
+                Edit::delete(range.end..range.end + marker.len()),
+            ],
+            selection_after,
+            EditKind::Format,
+        ));
+    }
+
+    if selection.is_caret() {
+        let at = selection.head;
+        return Some(Transaction::new(
+            vec![Edit::insert(at, format!("{marker}{marker}"))],
+            Selection::caret(at + marker.len()),
+            EditKind::Format,
+        ));
+    }
+
+    let edits = vec![
+        Edit::insert(range.start, marker),
+        Edit::insert(range.end, marker),
+    ];
+    let selection_after = if selection.anchor <= selection.head {
+        Selection::new(range.start + marker.len(), range.end + marker.len())
+    } else {
+        Selection::new(range.end + marker.len(), range.start + marker.len())
+    };
+    Some(Transaction::new(edits, selection_after, EditKind::Format))
+}
+
+/// Map a position given in *before* coordinates through a set of inserts and
+/// deletes, so the selection follows the text it covered.
+fn shifted_position(edits: &[Edit], position: usize) -> usize {
+    let mut offset = 0isize;
+    for edit in edits {
+        if position > edit.range.start && position < edit.range.end {
+            return edit.range.start + edit.inserted_len();
+        }
+        if position >= edit.range.end {
+            offset += edit.inserted_len() as isize - edit.removed_len() as isize;
+        }
+    }
+    (position as isize + offset).max(0) as usize
+}
+
+/// Map a named key to an editor motion. A held Ctrl widens the horizontal and
+/// line motions, giving Ctrl+Left/Right word jumps and Ctrl+Home/End document
+/// jumps without a second table.
+fn motion_of(named: key::Named, command: bool) -> Option<editor::Motion> {
+    let motion = match named {
+        key::Named::ArrowLeft => editor::Motion::Left,
+        key::Named::ArrowRight => editor::Motion::Right,
+        key::Named::ArrowUp => editor::Motion::Up,
+        key::Named::ArrowDown => editor::Motion::Down,
+        key::Named::Home => editor::Motion::Home,
+        key::Named::End => editor::Motion::End,
+        key::Named::PageUp => editor::Motion::PageUp,
+        key::Named::PageDown => editor::Motion::PageDown,
+        _ => return None,
+    };
+    Some(if command { motion.widen() } else { motion })
 }
 
 /// Build the editor element.
@@ -3388,6 +3598,95 @@ mod tests {
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let text = projection.text().to_owned();
         (projection, text)
+    }
+
+    /// Apply a transaction's edits in *before* coordinates to the source.
+    fn applied(text: &str, transaction: &Transaction) -> String {
+        let mut out = String::new();
+        let mut cursor = 0;
+        for edit in &transaction.edits {
+            out.push_str(&text[cursor..edit.range.start]);
+            out.push_str(&edit.replacement);
+            cursor = edit.range.end;
+        }
+        out.push_str(&text[cursor..]);
+        out
+    }
+
+    #[test]
+    fn tab_indents_every_selected_line() {
+        let text = "one\ntwo\nthree\n";
+        // The range ends inside the second line: the third one is untouched.
+        let transaction = indent_transaction(text, Selection::new(0, 8), false).expect("indent");
+
+        assert_eq!(applied(text, &transaction), "  one\n  two\nthree\n");
+        assert_eq!(
+            (
+                transaction.selection_after.anchor,
+                transaction.selection_after.head
+            ),
+            (2, 12)
+        );
+    }
+
+    #[test]
+    fn shift_tab_outdents_by_two_spaces() {
+        let text = "    one\n  two\n";
+        let transaction = indent_transaction(text, Selection::new(0, 5), true).expect("outdent");
+
+        assert_eq!(applied(text, &transaction), "  one\n  two\n");
+        assert_eq!(
+            (
+                transaction.selection_after.anchor,
+                transaction.selection_after.head
+            ),
+            (0, 3)
+        );
+    }
+
+    #[test]
+    fn tab_on_an_empty_document_does_nothing() {
+        assert!(indent_transaction("", Selection::caret(0), false).is_none());
+    }
+
+    #[test]
+    fn ctrl_b_wraps_and_unwraps_the_selection() {
+        let text = "hello world";
+        let transaction =
+            inline_transaction(text, Selection::new(6, 11), Inline::Bold).expect("bold");
+
+        assert_eq!(applied(text, &transaction), "hello **world**");
+        assert_eq!(
+            (
+                transaction.selection_after.anchor,
+                transaction.selection_after.head
+            ),
+            (8, 13),
+            "the words stay selected inside the markers"
+        );
+
+        let wrapped = "hello **world**";
+        let unwrap =
+            inline_transaction(wrapped, Selection::new(8, 13), Inline::Bold).expect("unwrap");
+        assert_eq!(applied(wrapped, &unwrap), "hello world");
+    }
+
+    #[test]
+    fn italic_does_not_eat_a_bold_marker() {
+        let text = "**word**";
+        let transaction =
+            inline_transaction(text, Selection::new(2, 6), Inline::Italic).expect("italic");
+
+        assert_eq!(applied(text, &transaction), "***word***");
+    }
+
+    #[test]
+    fn ctrl_k_links_the_selection_and_the_caret_waits_inside_empty_brackets() {
+        let transaction =
+            inline_transaction("docs", Selection::caret(4), Inline::Link).expect("link");
+
+        assert_eq!(applied("docs", &transaction), "docs[]()");
+        assert_eq!(transaction.selection_after.head, 5);
     }
 
     #[test]
