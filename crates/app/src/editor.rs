@@ -286,6 +286,8 @@ enum BlockVisual {
     TableRule,
     Rule,
     Quote,
+    /// A heading level marker: a left accent bar whose colour steps with H1-H6.
+    Heading(u8),
     /// A rendered bitmap; the payload indexes [`Projected::images`].
     Image(usize),
 }
@@ -838,6 +840,7 @@ fn visual_for(block: &Block) -> Option<BlockVisual> {
         BlockKind::Table => Some(BlockVisual::Table),
         BlockKind::Rule => Some(BlockVisual::Rule),
         _ if block.quote_depth > 0 => Some(BlockVisual::Quote),
+        BlockKind::Heading(level) => Some(BlockVisual::Heading(*level)),
         _ => None,
     }
 }
@@ -1192,6 +1195,23 @@ fn block_display_lines(
         _ if block.quote_depth > 0 => quote_lines(block, source, count, text_reveal, starts, start),
         _ => paragraph_lines(block, source, count, text_reveal),
     };
+
+    // A checked task item reads as completed: GitHub-style strike-through on
+    // the content. The marker prefixes are inserted after this pass, so the
+    // checkbox itself never gets struck.
+    if block
+        .list_marker
+        .as_ref()
+        .is_some_and(|m| m.checked == Some(true))
+    {
+        for line in &mut lines {
+            for piece in &mut line.pieces {
+                if !matches!(piece.tone, Tone::QuoteBar | Tone::Bullet | Tone::Task) {
+                    piece.style.strikethrough = true;
+                }
+            }
+        }
+    }
 
     if let Some(marker) = &block.list_marker {
         if let Some(first) = lines.first_mut() {
@@ -1830,6 +1850,23 @@ impl Highlighter for StyleHighlighter {
     }
 }
 
+/// The font used to draw task checkboxes. In the editor's font stack `☐` and
+/// `☑` fall back to faces with different advance widths (Consolas links them
+/// at 23px vs 31px), which would shift the text after the box when a task is
+/// toggled; `Segoe UI Symbol` draws both with one width.
+fn task_box_font() -> Option<Font> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(Font::with_name("Segoe UI Symbol"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // No known equal-width pair off Windows; inherit the editor font so
+        // the behaviour matches the previous rendering.
+        None
+    }
+}
+
 /// Map a styled run to a renderer format.
 fn format_style(run: &Run) -> Format<Font> {
     let style = &run.style;
@@ -1845,10 +1882,20 @@ fn format_style(run: &Run) -> Format<Font> {
                 font: Some(font),
             };
         }
-        Tone::Bullet | Tone::Task => {
+        Tone::Bullet => {
             return Format {
                 color: Some(ui.editor.bullet),
                 font: None,
+            };
+        }
+        Tone::Task => {
+            // The checkbox glyphs fall back per character in the editor's font
+            // stack (Consolas advances ☐ by 23px but ☑ by 31px), so toggling a
+            // task would shift the text after the box. Pin the whole prefix to
+            // a face where both boxes share one advance width.
+            return Format {
+                color: Some(ui.editor.bullet),
+                font: task_box_font(),
             };
         }
         Tone::QuoteBar => {
@@ -2210,6 +2257,10 @@ struct State {
     strikes: Vec<Rectangle>,
     /// Pre-resolved backgrounds behind inline code.
     code_chips: Vec<Rectangle>,
+    /// Pre-resolved underlines below link text.
+    underlines: Vec<Rectangle>,
+    /// Pre-resolved backgrounds behind a code block's language tag.
+    lang_chips: Vec<Rectangle>,
     /// Pre-resolved find-match rectangles, `(rect, is_current)`.
     find_hits: Vec<(Rectangle, bool)>,
 }
@@ -2244,6 +2295,8 @@ impl State {
             visuals: Vec::new(),
             strikes: Vec::new(),
             code_chips: Vec::new(),
+            underlines: Vec::new(),
+            lang_chips: Vec::new(),
             find_hits: Vec::new(),
         }
     }
@@ -2378,11 +2431,14 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             },
         ) + lh;
 
-        // Resolve inline-code chips and struck-through runs into drawable
-        // rectangles. The text engine supports neither, so both are painted by
-        // this widget: chips under the text, strike lines over it.
+        // Resolve inline-code chips, link underlines, language tags and
+        // struck-through runs into drawable rectangles. The text engine
+        // supports none of them, so all are painted by this widget: chips and
+        // underlines under the text, strike lines over it.
         state.strikes.clear();
         state.code_chips.clear();
+        state.underlines.clear();
+        state.lang_chips.clear();
         let code_visuals: Vec<(usize, usize)> = self
             .projected
             .blocks
@@ -2394,12 +2450,13 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             if range.start >= range.end {
                 continue;
             }
-            if run.style.code
-                && !code_visuals.iter().any(|(start, end)| {
+            let in_code_card = || {
+                code_visuals.iter().any(|(start, end)| {
                     let line = line_of(&self.projected.line_starts, range.start);
                     *start <= line && line <= *end
                 })
-            {
+            };
+            if (run.style.code && !in_code_card()) || run.tone == Tone::CodeLang {
                 let start = self.projected.position(range.start);
                 let end = self.projected.position(range.end);
                 if start.line != end.line || start.column != end.column {
@@ -2409,9 +2466,32 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     });
                     if let editor::Selection::Range(rectangles) = state.engine.selection() {
                         for rect in rectangles {
-                            state.code_chips.push(Rectangle::new(
+                            let chip = Rectangle::new(
                                 Point::new(rect.x - 2.0, rect.y + 1.0),
                                 Size::new(rect.width + 4.0, (rect.height - 2.0).max(1.0)),
+                            );
+                            if run.tone == Tone::CodeLang {
+                                state.lang_chips.push(chip);
+                            } else {
+                                state.code_chips.push(chip);
+                            }
+                        }
+                    }
+                }
+            }
+            if run.style.link && !run.style.code && !run.style.image {
+                let start = self.projected.position(range.start);
+                let end = self.projected.position(range.end);
+                if start.line != end.line || start.column != end.column {
+                    state.engine.move_to(Cursor {
+                        position: end,
+                        selection: Some(start),
+                    });
+                    if let editor::Selection::Range(rectangles) = state.engine.selection() {
+                        for rect in rectangles {
+                            state.underlines.push(Rectangle::new(
+                                Point::new(rect.x, rect.y + rect.height - 2.0),
+                                Size::new(rect.width.max(1.0), 1.0),
                             ));
                         }
                     }
@@ -2520,7 +2600,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         _theme: &iced::Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<State>();
@@ -2619,6 +2699,27 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         // The quote rule is the `│` glyph in the text itself;
                         // drawing a second bar here would double it up.
                     }
+                    BlockVisual::Heading(level) => {
+                        // The text engine cannot vary font size per run, so the
+                        // level is carried by a left accent bar instead. Its
+                        // colour steps through the same H1-H6 palette the
+                        // heading text uses.
+                        let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(card_x, y + 3.0),
+                                    Size::new(3.0, (height - 6.0).max(1.0)),
+                                ),
+                                border: Border {
+                                    radius: Radius::from(1.5),
+                                    ..Border::default()
+                                },
+                                ..renderer::Quad::default()
+                            },
+                            ui.heading[index],
+                        );
+                    }
                     BlockVisual::Image(index) => {
                         let Some(spec) = self.projected.images.get(index) else {
                             continue;
@@ -2674,6 +2775,23 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 }
             }
 
+            // Current-line band: a full-width tint behind the caret's own
+            // line, drawn over the block cards but under the text.
+            if let editor::Selection::Caret(position) = state.engine.selection() {
+                let mut band_color = ui.editor.selection;
+                band_color.a *= 0.3;
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(
+                            Point::new(bounds.x, position.y + translation.y),
+                            Size::new(bounds.width, line_height),
+                        ),
+                        ..renderer::Quad::default()
+                    },
+                    band_color,
+                );
+            }
+
             // Inline-code chips sit under the text.
             for chip in &state.code_chips {
                 renderer.fill_quad(
@@ -2689,8 +2807,25 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 );
             }
 
+            // A code block's language tag gets a small chip so it reads as a
+            // label rather than as part of the code.
+            for chip in &state.lang_chips {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: *chip + translation,
+                        border: Border {
+                            color: ui.editor.syntax,
+                            width: 1.0,
+                            radius: Radius::from(3.0),
+                        },
+                        ..renderer::Quad::default()
+                    },
+                    ui.editor.code_bg,
+                );
+            }
+
             // Find matches sit under the text like code chips; the current one
-            // is drawn stronger so it stands out.
+            // gets a caret-coloured outline so it stands out beyond opacity.
             for (hit, is_current) in &state.find_hits {
                 let mut color = ui.editor.selection;
                 color.a *= if *is_current { 0.85 } else { 0.4 };
@@ -2701,6 +2836,39 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             radius: Radius::from(2.0),
                             ..Border::default()
                         },
+                        ..renderer::Quad::default()
+                    },
+                    color,
+                );
+                if *is_current {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: *hit + translation,
+                            border: Border {
+                                color: ui.editor.caret,
+                                width: 1.0,
+                                radius: Radius::from(2.0),
+                            },
+                            ..renderer::Quad::default()
+                        },
+                        Color::TRANSPARENT,
+                    );
+                }
+            }
+
+            // Link underlines sit under the text; hovering the link strengthens
+            // them to a full-height line.
+            for underline in &state.underlines {
+                let rect = *underline + translation;
+                let hovered = cursor.is_over(rect);
+                let mut color = ui.editor.link;
+                if !hovered {
+                    color.a *= 0.7;
+                }
+                let height = if hovered { 2.0 } else { rect.height };
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(rect.position(), Size::new(rect.width, height)),
                         ..renderer::Quad::default()
                     },
                     color,
@@ -2723,37 +2891,51 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
 
             match state.engine.selection() {
                 editor::Selection::Caret(position) => {
-                    // A soft glow behind the caret makes it easier to find.
-                    let glow = Rectangle::new(
-                        Point::new(position.x + translation.x - 1.0, position.y + translation.y),
-                        Size::new(3.0, line_height),
-                    );
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: glow,
-                            border: Border {
-                                radius: Radius::from(1.5),
-                                ..Border::default()
+                    // The caret blinks on a 1.06 s cycle, half on half off,
+                    // matching the cadence of desktop text fields. The
+                    // subscription only needs to repaint, so the phase lives
+                    // entirely here.
+                    let blink_on = (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.subsec_millis())
+                        % 1_060)
+                        < 530;
+                    if blink_on {
+                        // A soft glow behind the caret makes it easier to find.
+                        let glow = Rectangle::new(
+                            Point::new(
+                                position.x + translation.x - 1.0,
+                                position.y + translation.y,
+                            ),
+                            Size::new(3.0, line_height),
+                        );
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: glow,
+                                border: Border {
+                                    radius: Radius::from(1.5),
+                                    ..Border::default()
+                                },
+                                ..renderer::Quad::default()
                             },
-                            ..renderer::Quad::default()
-                        },
-                        ui.editor.caret_alpha(0.25),
-                    );
-                    let caret = Rectangle::new(
-                        Point::new(position.x + translation.x, position.y + translation.y),
-                        Size::new(2.0, line_height),
-                    );
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: caret,
-                            border: Border {
-                                radius: Radius::from(1.0),
-                                ..Border::default()
+                            ui.editor.caret_alpha(0.25),
+                        );
+                        let caret = Rectangle::new(
+                            Point::new(position.x + translation.x, position.y + translation.y),
+                            Size::new(2.0, line_height),
+                        );
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: caret,
+                                border: Border {
+                                    radius: Radius::from(1.0),
+                                    ..Border::default()
+                                },
+                                ..renderer::Quad::default()
                             },
-                            ..renderer::Quad::default()
-                        },
-                        ui.editor.caret,
-                    );
+                            ui.editor.caret,
+                        );
+                    }
                 }
                 editor::Selection::Range(rectangles) => {
                     for rectangle in rectangles {
@@ -2785,7 +2967,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     },
                     ui.editor.scroll_track,
                 );
-                let thumb_color = if state.scrollbar.is_some() {
+                let thumb_color = if state.scrollbar.is_some() || cursor.is_over(bar.thumb) {
                     ui.editor.scroll_thumb_active
                 } else {
                     ui.editor.scroll_thumb

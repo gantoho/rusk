@@ -592,6 +592,8 @@ pub enum Message {
     Menu(menu::Action),
     /// Poll the watched theme file for changes.
     ThemeTick,
+    /// Repaint so the editor caret can blink.
+    Blink,
     /// Copy a token name from the inspector.
     CopyToken(String),
     /// Open the native settings panel.
@@ -624,7 +626,11 @@ impl App {
         // Clicks that produce no message at all are caught in find::key_event.
         if !matches!(
             message,
-            Message::Find(_) | Message::ThemeTick | Message::LabTick | Message::CloseRequested(_)
+            Message::Find(_)
+                | Message::ThemeTick
+                | Message::LabTick
+                | Message::Blink
+                | Message::CloseRequested(_)
         ) {
             self.find_keys.set(false);
         }
@@ -824,6 +830,11 @@ impl App {
                 // Reloading only touches the theme; projection and outline stay
                 // as they are, so the caret and scroll position survive.
                 self.reload_theme();
+                return Task::none();
+            }
+            Message::Blink => {
+                // Nothing to recompute: the editor reads the clock in draw, so
+                // this tick only exists to schedule a repaint.
                 return Task::none();
             }
             Message::OpenSettings => {
@@ -1243,6 +1254,9 @@ impl App {
             subscriptions
                 .push(iced::time::every(theme_lab::POLL_INTERVAL).map(|_| Message::LabTick));
         }
+        // The caret blink and the find bar share one cadence: repainting at
+        // half the period flips the caret phase in the editor's draw.
+        subscriptions.push(iced::time::every(Duration::from_millis(530)).map(|_| Message::Blink));
         Subscription::batch(subscriptions)
     }
 
@@ -1661,6 +1675,8 @@ fn menu_message(action: menu::Action) -> Option<Message> {
         menu::Action::SaveAs => Message::Editor(editor::Message::SaveAs),
         menu::Action::Undo => Message::Editor(editor::Message::Undo),
         menu::Action::Redo => Message::Editor(editor::Message::Redo),
+        menu::Action::Find => Message::Find(find::Message::Open { replace: false }),
+        menu::Action::Replace => Message::Find(find::Message::Open { replace: true }),
         menu::Action::ToggleMode => Message::Editor(editor::Message::ToggleMode),
         menu::Action::OpenStudio => Message::OpenStudio,
         menu::Action::OpenThemeLab => Message::OpenThemeLab,

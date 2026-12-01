@@ -27,6 +27,8 @@ pub enum Action {
     SaveAs,
     Undo,
     Redo,
+    Find,
+    Replace,
     ToggleMode,
     OpenStudio,
     OpenThemeLab,
@@ -121,6 +123,21 @@ fn items(menu: Menu) -> &'static [Item] {
                 label: "重做",
                 shortcut: "Ctrl+Shift+Z",
                 action: Some(Action::Redo),
+            },
+            Item {
+                label: "",
+                shortcut: "",
+                action: None,
+            },
+            Item {
+                label: "查找",
+                shortcut: "Ctrl+F",
+                action: Some(Action::Find),
+            },
+            Item {
+                label: "替换",
+                shortcut: "Ctrl+H",
+                action: Some(Action::Replace),
             },
         ],
         Menu::View => &[Item {

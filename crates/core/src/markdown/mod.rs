@@ -27,7 +27,8 @@ pub fn to_html(source: &str) -> String {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_MATH
-        | Options::ENABLE_GFM;
+        | Options::ENABLE_GFM
+        | Options::ENABLE_HEADING_ATTRIBUTES;
     let parser = Parser::new_ext(source, options);
     let mut output = String::with_capacity(source.len() * 2);
     html::push_html(&mut output, parser);
