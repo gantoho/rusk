@@ -52,13 +52,23 @@ impl Sidebar {
         self.explorer.toggle(dir);
     }
 
+    /// Re-read the tree from disk, keeping the folders that are expanded.
+    pub fn refresh(&mut self) {
+        self.explorer.refresh();
+    }
+
     pub fn view(&self, doc: &Document, outline: &[OutlineItem]) -> Element<'static, Message> {
         let mut body = column![brand_row(), tab_strip(self.tab)]
             .spacing(10)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        body = body.push(section_label("工作区"));
+        body = body.push(match self.tab {
+            SidebarTab::Files => row![section_label("工作区"), refresh_button()]
+                .align_y(Alignment::Center)
+                .into(),
+            SidebarTab::Outline => section_label("工作区"),
+        });
 
         let content = match self.tab {
             SidebarTab::Files => self.files_panel(doc),
@@ -329,6 +339,36 @@ fn tab_button(label: &'static str, tab: SidebarTab, selected: bool) -> Element<'
         .into()
 }
 
+/// Re-read the tree from disk; F5 and the header button share this action.
+fn refresh_button() -> Element<'static, Message> {
+    button(text("↻").size(11))
+        .on_press(Message::RefreshFiles)
+        .padding(Padding {
+            top: 1.0,
+            right: 5.0,
+            bottom: 1.0,
+            left: 5.0,
+        })
+        .style(|_theme, status| {
+            let tree = ui().tree;
+            button::Style {
+                background: match status {
+                    button::Status::Hovered => Some(tree.hover_bg.into()),
+                    button::Status::Pressed => Some(tree.selected_bg.into()),
+                    _ => None,
+                },
+                text_color: tree.muted,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: Radius::from(ui().metrics.radius),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
 /// Rounded row background shared by tree and outline entries.
 fn row_style(status: button::Status, selected: bool) -> button::Style {
     let tree = ui().tree;
@@ -408,6 +448,12 @@ impl Explorer {
         if !self.expanded.remove(dir) {
             self.expanded.insert(dir.to_path_buf());
         }
+        self.rebuild();
+    }
+
+    /// Re-read the folders currently expanded, picking up files added or
+    /// removed outside the editor.
+    fn refresh(&mut self) {
         self.rebuild();
     }
 
@@ -495,7 +541,25 @@ fn is_markdown(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_markdown;
+    use super::{Explorer, is_markdown};
+
+    #[test]
+    fn refresh_picks_up_files_created_on_disk() {
+        let dir = std::env::temp_dir().join(format!("rusk_sidebar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("a.md"), "# a").expect("write a");
+
+        let mut explorer = Explorer::default();
+        explorer.open_dir(dir.clone());
+        assert_eq!(explorer.entries.len(), 1);
+
+        std::fs::write(dir.join("b.md"), "# b").expect("write b");
+        explorer.refresh();
+
+        assert_eq!(explorer.entries.len(), 2, "the new file shows up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn markdown_file_filter() {

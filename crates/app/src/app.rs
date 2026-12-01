@@ -618,6 +618,8 @@ pub enum Message {
     OpenFolder(Option<PathBuf>),
     ToggleDir(PathBuf),
     SelectTab(SidebarTab),
+    /// Re-read the sidebar tree from disk.
+    RefreshFiles,
     /// Open or close a top-level menu in the in-app menu bar.
     ToggleMenu(menu::Menu),
     /// Move the open menu to another top-level entry.
@@ -868,6 +870,7 @@ impl App {
             Message::SelectTab(tab) => {
                 self.sidebar.set_tab(tab);
             }
+            Message::RefreshFiles => self.sidebar.refresh(),
             Message::ToggleMenu(menu) => {
                 self.open_menu = if self.open_menu == Some(menu) {
                     None
@@ -1304,16 +1307,19 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let mut subscriptions = Vec::new();
-        // Closing the window goes through the app so unsaved edits can be
-        // intercepted before the last window disappears.
-        subscriptions.push(iced::window::close_requests().map(Message::CloseRequested));
-        // The find bar listens globally: Ctrl+F / Ctrl+H open it, F3 steps
-        // through matches and Esc closes it, wherever the focus is.
-        subscriptions.push(iced::event::listen_with(find::key_event));
-        // Dropping a file on the window opens it, through the same
-        // unsaved-changes gate as the sidebar list.
-        subscriptions.push(iced::event::listen_with(dropped_file));
+        let mut subscriptions = vec![
+            // Closing the window goes through the app so unsaved edits can be
+            // intercepted before the last window disappears.
+            iced::window::close_requests().map(Message::CloseRequested),
+            // The find bar listens globally: Ctrl+F / Ctrl+H open it, F3 steps
+            // through matches and Esc closes it, wherever the focus is.
+            iced::event::listen_with(find::key_event),
+            // Dropping a file on the window opens it, through the same
+            // unsaved-changes gate as the sidebar list.
+            iced::event::listen_with(dropped_file),
+            // F5 re-reads the sidebar tree, for files changed outside the editor.
+            iced::event::listen_with(refresh_key),
+        ];
         // While the lab is open its unsaved preview owns the theme; reloading
         // the file underneath it would revert the preview on every tick.
         if self.auto_reload
@@ -1616,6 +1622,21 @@ fn dropped_file(
         iced::Event::Window(iced::window::Event::FileDropped(path)) if path.is_file() => {
             Some(Message::OpenFile(Some(path)))
         }
+        _ => None,
+    }
+}
+
+/// F5 re-reads the sidebar tree.
+fn refresh_key(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F5),
+            ..
+        }) => Some(Message::RefreshFiles),
         _ => None,
     }
 }
