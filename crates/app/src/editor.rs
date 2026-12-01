@@ -59,6 +59,23 @@ fn line_height_px() -> f32 {
 /// layout is resolved by this widget, including decorations and hit-testing.
 const LAYOUT_HEIGHT: f32 = 1_000_000.0;
 
+/// How many recently viewed documents keep their shaped layout in memory.
+/// Switching back to one of them costs nothing instead of re-shaping every
+/// line.
+const CACHED_DOCS: usize = 4;
+
+/// The expensive part of the editor for a document that was open before: the
+/// shaped text engine plus the inputs its layout was built from.
+struct DocCache {
+    engine: TextEngine,
+    text: String,
+    styled_runs: Vec<(std::ops::Range<usize>, Run)>,
+    layout_font: Font,
+    layout_size: f32,
+    layout_width: f32,
+    layout_height: f32,
+}
+
 /// The widest comfortable text column, in logical pixels. Wider windows grow
 /// their gutters instead of stretching the measure, which keeps paragraphs at a
 /// readable line length on large displays.
@@ -162,6 +179,28 @@ fn probe_line(engine: &mut TextEngine, position: Position) -> f32 {
         editor::Selection::Caret(point) => point.y,
         editor::Selection::Range(rectangles) => rectangles.first().map_or(0.0, |rect| rect.y),
     }
+}
+
+/// How much of `old` a new text replaced, measured by the shared prefix and
+/// suffix. A whole-document swap scores near 1.0; typing a character scores
+/// near 0. Only used to decide whether a style pass can wait one frame.
+fn changed_ratio(old: &str, new: &str) -> f32 {
+    let (old, new) = (old.as_bytes(), new.as_bytes());
+    let longest = old.len().max(new.len());
+    if longest == 0 {
+        return 0.0;
+    }
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let old_rest = old.get(prefix..).unwrap_or_default();
+    let new_rest = new.get(prefix..).unwrap_or_default();
+    let suffix = old_rest
+        .iter()
+        .rev()
+        .zip(new_rest.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let unchanged = (prefix + suffix).min(old.len().min(new.len()));
+    (longest - unchanged) as f32 / longest as f32
 }
 
 /// Step one display character forward or backward.
@@ -870,6 +909,47 @@ enum Tone {
     CodeNumber,
     /// A task list checkbox (`☐` / `☑`); clicking it toggles the item.
     Task,
+}
+
+/// Keep recently viewed documents' shaped layouts around for instant returns.
+impl State {
+    /// Stash the live layout so returning to this document costs nothing.
+    fn remember(&mut self, path: PathBuf) {
+        let cache = DocCache {
+            engine: std::mem::replace(&mut self.engine, TextEngine::with_text("")),
+            text: std::mem::take(&mut self.text),
+            styled_runs: std::mem::take(&mut self.styled_runs),
+            layout_font: self.layout_font,
+            layout_size: self.layout_size,
+            layout_width: self.layout_width,
+            layout_height: self.layout_height,
+        };
+        self.cached_docs.push((path, cache));
+        if self.cached_docs.len() > CACHED_DOCS {
+            self.cached_docs.remove(0);
+        }
+    }
+
+    /// Put a cached layout back, or clear the engine so a first visit shapes
+    /// from scratch.
+    fn restore(&mut self, path: &std::path::Path) {
+        if let Some(index) = self.cached_docs.iter().position(|(p, _)| p == path) {
+            let (_, cache) = self.cached_docs.remove(index);
+            self.engine = cache.engine;
+            self.text = cache.text;
+            self.styled_runs = cache.styled_runs;
+            self.layout_font = cache.layout_font;
+            self.layout_size = cache.layout_size;
+            self.layout_width = cache.layout_width;
+            self.layout_height = cache.layout_height;
+            self.restyle_pending = false;
+        } else {
+            self.text.clear();
+            self.styled_runs.clear();
+            self.layout_width = 0.0;
+            self.restyle_pending = false;
+        }
+    }
 }
 
 /// An inline style plus an optional visual tone.
@@ -2261,6 +2341,14 @@ struct State {
     /// The runs the engine was last highlighted with. Comparing them lets a
     /// frame skip the full restyle when the projection is unchanged.
     styled_runs: Vec<(std::ops::Range<usize>, Run)>,
+    /// Set when a whole-document swap deferred its style pass to the next
+    /// frame, so that frame knows to finish it.
+    restyle_pending: bool,
+    /// Which document the live engine belongs to, so switching away can stash
+    /// it and switching back can restore it.
+    current_doc: Option<PathBuf>,
+    /// Layouts of documents that were open recently, most recent last.
+    cached_docs: Vec<(PathBuf, DocCache)>,
     /// The font and box the engine was last shaped for, so resizing or a theme
     /// change triggers a reshape and nothing else does.
     layout_font: Font,
@@ -2333,6 +2421,9 @@ impl State {
             last_press: None,
             ctrl: false,
             styled_runs: Vec::new(),
+            restyle_pending: false,
+            current_doc: None,
+            cached_docs: Vec::new(),
             layout_font: Font::default(),
             layout_size: 0.0,
             layout_width: 0.0,
@@ -2375,6 +2466,20 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             state.follow_caret = true;
             state.center_caret = true;
         }
+        // Switching documents must not re-shape every line again. Stash the
+        // layout of the document being left, then restore the one being
+        // opened (or clear the engine for a first visit).
+        let identity = self.doc.path().map(std::path::Path::to_path_buf);
+        if state.current_doc != identity {
+            if let Some(previous) = state.current_doc.take() {
+                state.remember(previous);
+            }
+            state.current_doc = identity;
+            if let Some(path) = state.current_doc.clone() {
+                state.restore(&path);
+            }
+        }
+
         let display = self.projected.text();
         let bounds = limits.max();
         let ui = ui();
@@ -2393,14 +2498,23 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         // visible. The engine still holds the last layout: a blink, a hover or
         // a caret move must not pay for it again, or the event queue backs up
         // and clicks feel seconds late.
+        let text_changed = state.text != display;
         let restyle = state.styled_runs.as_slice() != self.projected.runs.as_slice();
-        let reshape = state.text != display
+        let reshape = text_changed
             || state.layout_font != ui.font
             || state.layout_size != ui.font_size
             || state.layout_width != engine_size.width
             || state.layout_height != engine_size.height;
 
-        if state.text != display {
+        // Opening a file replaces the whole document. Restyling the visible
+        // lines costs as much as shaping them, so a whole-document swap paints
+        // the plain text first and restyles on the next frame (the blink timer
+        // guarantees one within 530ms). Small edits keep both passes in one
+        // frame, so typing never flashes unstyled text.
+        let defer_style =
+            text_changed && !state.restyle_pending && changed_ratio(&state.text, display) > 0.5;
+
+        if text_changed {
             state.engine = TextEngine::with_text(display);
             state.text = display.to_owned();
         }
@@ -2415,7 +2529,28 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 &mut PlainText,
             );
 
-            // Paint the projection's inline styles (bold/italic/code/link/syntax).
+            if defer_style {
+                state.restyle_pending = true;
+            } else {
+                // Paint the projection's inline styles (bold/italic/code/link/syntax).
+                let mut highlighter = StyleHighlighter {
+                    runs: self.projected.runs.clone(),
+                    line_starts: self.projected.line_starts.clone(),
+                    current: 0,
+                };
+                state
+                    .engine
+                    .highlight(ui.font, &mut highlighter, format_style);
+
+                state.styled_runs.clone_from(&self.projected.runs);
+                state.restyle_pending = false;
+            }
+
+            state.layout_font = ui.font;
+            state.layout_size = ui.font_size;
+            state.layout_width = engine_size.width;
+            state.layout_height = engine_size.height;
+        } else if state.restyle_pending {
             let mut highlighter = StyleHighlighter {
                 runs: self.projected.runs.clone(),
                 line_starts: self.projected.line_starts.clone(),
@@ -2426,10 +2561,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 .highlight(ui.font, &mut highlighter, format_style);
 
             state.styled_runs.clone_from(&self.projected.runs);
-            state.layout_font = ui.font;
-            state.layout_size = ui.font_size;
-            state.layout_width = engine_size.width;
-            state.layout_height = engine_size.height;
+            state.restyle_pending = false;
         }
 
         let selection = self.doc.selection();
