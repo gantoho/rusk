@@ -80,6 +80,15 @@ pub fn run(
 /// How long "已保存" stays in the status bar after a successful save.
 const SAVED_NOTICE: Duration = Duration::from_secs(2);
 
+/// The editable range for the editor font size, matching the settings panel.
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 48.0;
+
+/// One Ctrl+wheel notch, clamped to what the settings panel allows.
+fn zoom_size(current: f32, step: f32) -> f32 {
+    (current + step).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
 /// A one-line message in the status bar.
 #[derive(Debug, Clone)]
 enum Notice {
@@ -759,6 +768,15 @@ impl App {
                     editor::inline_transaction(self.doc.text(), self.doc.selection(), kind)
                 {
                     self.doc.apply_transaction(transaction);
+                }
+            }
+            Message::Editor(editor::Message::AdjustFontSize(step)) => {
+                let next = zoom_size(self.theme_spec.fonts.size, step);
+                if (next - self.theme_spec.fonts.size).abs() > f32::EPSILON {
+                    self.theme_spec.fonts.size = next;
+                    // Reinstalling the theme relayouts every widget, including
+                    // the editor's line metrics.
+                    theme_ui::install(&self.theme_spec);
                 }
             }
             Message::Editor(editor::Message::Enter) => {
@@ -2565,6 +2583,13 @@ mod tests {
                 .as_ref()
                 .is_some_and(|notice| notice.text().starts_with("保存失败"))
         );
+    }
+
+    #[test]
+    fn ctrl_wheel_zoom_clamps_to_the_editable_range() {
+        assert_eq!(zoom_size(12.0, 1.0), 13.0);
+        assert_eq!(zoom_size(8.0, -1.0), 8.0);
+        assert_eq!(zoom_size(48.0, 1.0), 48.0);
     }
 
     #[test]

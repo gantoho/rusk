@@ -233,6 +233,8 @@ pub enum Message {
     /// Wrap the selection in an inline marker; the menu reaches the same edit
     /// the Ctrl+B / Ctrl+I / Ctrl+K shortcuts perform.
     WrapInline(Inline),
+    /// Change the editor font size by `step` points (Ctrl+wheel).
+    AdjustFontSize(f32),
 }
 
 /// A mapping from a display byte range to the source byte range it shows.
@@ -2274,6 +2276,9 @@ struct State {
     /// The previous press: its instant, the source byte it hit and how many
     /// presses landed there in a row. Two select a word, three a line.
     last_press: Option<(Instant, usize, u8)>,
+    /// Whether Ctrl is held. The wheel event does not carry modifiers, so the
+    /// keyboard event keeps this up to date for the zoom shortcut.
+    ctrl: bool,
     /// Total height of the wrapped text, in logical pixels.
     content_px: f32,
     /// Block decorations, resolved against the wrapped layout.
@@ -2317,6 +2322,7 @@ impl State {
             center_caret: false,
             scrollbar: None,
             last_press: None,
+            ctrl: false,
             content_px: line_height_px(),
             visuals: Vec::new(),
             strikes: Vec::new(),
@@ -3043,9 +3049,26 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             state.ime_requested = true;
         }
 
+        // Ctrl+wheel zooms the type, so the wheel needs the modifier state,
+        // which arrives in its own event.
+        if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = &event {
+            state.ctrl = modifiers.command();
+        }
+
         match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 if cursor.is_over(bounds) {
+                    if state.ctrl {
+                        let amount = match delta {
+                            mouse::ScrollDelta::Lines { y, .. } => y,
+                            mouse::ScrollDelta::Pixels { y, .. } => y,
+                        };
+                        if *amount != 0.0 {
+                            self.publish(shell, Message::AdjustFontSize(amount.signum()));
+                            shell.capture_event();
+                        }
+                        return;
+                    }
                     let lh = line_height_px();
                     let step = match delta {
                         mouse::ScrollDelta::Lines { y, .. } => -y * lh * 3.0,
