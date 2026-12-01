@@ -29,6 +29,9 @@ pub enum Action {
     Redo,
     Find,
     Replace,
+    Bold,
+    Italic,
+    Link,
     ToggleMode,
     OpenStudio,
     OpenThemeLab,
@@ -138,6 +141,26 @@ fn items(menu: Menu) -> &'static [Item] {
                 label: "替换",
                 shortcut: "Ctrl+H",
                 action: Some(Action::Replace),
+            },
+            Item {
+                label: "",
+                shortcut: "",
+                action: None,
+            },
+            Item {
+                label: "粗体",
+                shortcut: "Ctrl+B",
+                action: Some(Action::Bold),
+            },
+            Item {
+                label: "斜体",
+                shortcut: "Ctrl+I",
+                action: Some(Action::Italic),
+            },
+            Item {
+                label: "链接",
+                shortcut: "Ctrl+K",
+                action: Some(Action::Link),
             },
         ],
         Menu::View => &[Item {

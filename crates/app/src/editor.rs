@@ -228,6 +228,9 @@ pub enum Message {
     DeleteStructuralLine,
     /// Toggle the checkbox of the task item starting at this source byte.
     ToggleTask(usize),
+    /// Wrap the selection in an inline marker; the menu reaches the same edit
+    /// the Ctrl+B / Ctrl+I / Ctrl+K shortcuts perform.
+    WrapInline(Inline),
 }
 
 /// A mapping from a display byte range to the source byte range it shows.
@@ -3398,8 +3401,8 @@ impl<AppMessage> Editor<'_, AppMessage> {
 const INDENT: &str = "  ";
 
 /// An inline wrapper a shortcut can toggle.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Inline {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inline {
     Bold,
     Italic,
     Link,
@@ -3473,7 +3476,11 @@ fn indent_transaction(text: &str, selection: Selection, outdent: bool) -> Option
 
 /// The edit that wraps the selection in an inline marker, or unwraps it when
 /// the markers are already there.
-fn inline_transaction(text: &str, selection: Selection, kind: Inline) -> Option<Transaction> {
+pub(crate) fn inline_transaction(
+    text: &str,
+    selection: Selection,
+    kind: Inline,
+) -> Option<Transaction> {
     let range = selection.range();
 
     if matches!(kind, Inline::Link) {

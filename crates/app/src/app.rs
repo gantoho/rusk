@@ -634,6 +634,14 @@ impl App {
         ) {
             self.find_keys.set(false);
         }
+        // Esc closes an open menu even when no find bar owns the key.
+        if matches!(&message, Message::Find(find::Message::Close))
+            && self.find.is_none()
+            && self.open_menu.is_some()
+        {
+            self.open_menu = None;
+            return Task::none();
+        }
         // Both dialogs are modal: while either is open, editor and menu
         // messages are ignored so the document behind them cannot change.
         // Only the dialogs' own controls (and the ticks that keep the UI
@@ -718,6 +726,13 @@ impl App {
             }
             Message::Editor(editor::Message::ToggleTask(at)) => {
                 toggle_task(&mut self.doc, at);
+            }
+            Message::Editor(editor::Message::WrapInline(kind)) => {
+                if let Some(transaction) =
+                    editor::inline_transaction(self.doc.text(), self.doc.selection(), kind)
+                {
+                    self.doc.apply_transaction(transaction);
+                }
             }
             Message::Editor(editor::Message::Enter) => {
                 insert_newline(&mut self.doc);
@@ -1695,6 +1710,11 @@ fn menu_message(action: menu::Action) -> Option<Message> {
         menu::Action::Redo => Message::Editor(editor::Message::Redo),
         menu::Action::Find => Message::Find(find::Message::Open { replace: false }),
         menu::Action::Replace => Message::Find(find::Message::Open { replace: true }),
+        menu::Action::Bold => Message::Editor(editor::Message::WrapInline(editor::Inline::Bold)),
+        menu::Action::Italic => {
+            Message::Editor(editor::Message::WrapInline(editor::Inline::Italic))
+        }
+        menu::Action::Link => Message::Editor(editor::Message::WrapInline(editor::Inline::Link)),
         menu::Action::ToggleMode => Message::Editor(editor::Message::ToggleMode),
         menu::Action::OpenStudio => Message::OpenStudio,
         menu::Action::OpenThemeLab => Message::OpenThemeLab,
@@ -2586,6 +2606,28 @@ mod tests {
         let _ = app.update(Message::Find(find::Message::ReplaceCurrent));
 
         assert_eq!(app.doc.text(), "1 two one");
+    }
+
+    #[test]
+    fn the_edit_menu_wraps_the_selection_like_the_shortcut() {
+        let mut app = test_app();
+        insert_text(&mut app, "hello world");
+        app.doc.set_selection(Selection::new(6, 11));
+
+        let _ = app.update(Message::Menu(menu::Action::Bold));
+
+        assert_eq!(app.doc.text(), "hello **world**");
+    }
+
+    #[test]
+    fn escape_closes_an_open_menu() {
+        let mut app = test_app();
+        let _ = app.update(Message::ToggleMenu(menu::Menu::Edit));
+        assert!(app.open_menu.is_some(), "the menu opens");
+
+        let _ = app.update(Message::Find(find::Message::Close));
+
+        assert!(app.open_menu.is_none(), "Esc dismisses the menu");
     }
 
     #[test]
