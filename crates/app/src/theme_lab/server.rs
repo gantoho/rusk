@@ -352,8 +352,13 @@ fn respond_with(request: Request, status: u16, content_type: &str, body: &str) {
     let header =
         Header::from_bytes("Content-Type", content_type).expect("static content type is valid");
     let _ = request.respond(
+        // Every body is a known length, so `Content-Length` is exact. Raising the
+        // chunked threshold above any body keeps tiny_http from switching the page
+        // to chunked encoding, where a chunk header can land inside a multi-byte
+        // UTF-8 character and leave the stream invalid.
         Response::from_string(body.to_owned())
             .with_status_code(status)
+            .with_chunked_threshold(usize::MAX)
             .with_header(header),
     );
 }
@@ -364,6 +369,7 @@ fn respond_json(request: Request, status: u16, body: Value) {
     let _ = request.respond(
         Response::from_string(body.to_string())
             .with_status_code(status)
+            .with_chunked_threshold(usize::MAX)
             .with_header(header),
     );
 }
