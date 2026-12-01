@@ -11,8 +11,10 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use core::markdown::{
     Alignment, Block, BlockKind, ImageInfo, InlineStyle, ListKind, ListMarker, ParsedDocument,
@@ -2269,6 +2271,9 @@ struct State {
     center_caret: bool,
     /// The active scrollbar drag, if any.
     scrollbar: Option<ScrollbarDrag>,
+    /// The previous press: its instant, the source byte it hit and how many
+    /// presses landed there in a row. Two select a word, three a line.
+    last_press: Option<(Instant, usize, u8)>,
     /// Total height of the wrapped text, in logical pixels.
     content_px: f32,
     /// Block decorations, resolved against the wrapped layout.
@@ -2311,6 +2316,7 @@ impl State {
             follow_caret: true,
             center_caret: false,
             scrollbar: None,
+            last_press: None,
             content_px: line_height_px(),
             visuals: Vec::new(),
             strikes: Vec::new(),
@@ -3102,6 +3108,38 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         shell.capture_event();
                         return;
                     }
+
+                    // Repeated presses on the same spot select a word, then a
+                    // line. The source text is the selection's only source, so
+                    // word boundaries come from the characters themselves.
+                    let now = Instant::now();
+                    let streak = match state.last_press {
+                        Some((at, previous, count))
+                            if previous == byte
+                                && now.duration_since(at) < MULTI_CLICK_INTERVAL =>
+                        {
+                            count.saturating_add(1).min(3)
+                        }
+                        _ => 1,
+                    };
+                    state.last_press = Some((now, byte, streak));
+                    if streak > 1 {
+                        let text = self.doc.text();
+                        let range = if streak == 2 {
+                            word_range(text, byte)
+                        } else {
+                            line_range(text, byte)
+                        };
+                        state.dragging = true;
+                        state.drag_anchor = range.start;
+                        self.publish(
+                            shell,
+                            Message::Select(Selection::new(range.start, range.end)),
+                        );
+                        shell.capture_event();
+                        return;
+                    }
+
                     state.dragging = true;
                     state.drag_anchor = byte;
                     self.publish(shell, Message::Select(Selection::caret(byte)));
@@ -3396,6 +3434,60 @@ impl<AppMessage> Editor<'_, AppMessage> {
     }
 }
 
+/// How long a second press on the same spot still counts as a double click.
+const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+
+/// The word around `at`, for a double click. Letters, digits, underscores and
+/// non-ASCII word characters form a word; a press on a separator run selects
+/// that run instead of leaving a collapsed caret.
+fn word_range(text: &str, at: usize) -> Range<usize> {
+    let at = at.min(text.len());
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+
+    let mut start = at;
+    for (index, ch) in text[..at].char_indices().rev() {
+        if !is_word(ch) {
+            break;
+        }
+        start = index;
+    }
+    let mut end = at;
+    for (offset, ch) in text[at..].char_indices() {
+        if !is_word(ch) {
+            break;
+        }
+        end = at + offset + ch.len_utf8();
+    }
+
+    if start == end {
+        for (offset, ch) in text[at..].char_indices() {
+            if is_word(ch) || ch == '\n' {
+                break;
+            }
+            end = at + offset + ch.len_utf8();
+        }
+        for (index, ch) in text[..at].char_indices().rev() {
+            if is_word(ch) || ch == '\n' {
+                break;
+            }
+            start = index;
+        }
+    }
+
+    start..end
+}
+
+/// The whole line around `at`, for a triple click. The newline stays out, so
+/// typing over the selection cannot merge two lines.
+fn line_range(text: &str, at: usize) -> Range<usize> {
+    let at = at.min(text.len());
+    let start = text[..at].rfind('\n').map_or(0, |index| index + 1);
+    let end = text[at..]
+        .find('\n')
+        .map_or(text.len(), |offset| at + offset);
+    start..end
+}
+
 /// The two-space unit a Tab inserts. Nesting under a list marker needs no
 /// more than this in CommonMark, and the source stays free of tab characters.
 const INDENT: &str = "  ";
@@ -3618,6 +3710,15 @@ mod tests {
         }
         out.push_str(&text[cursor..]);
         out
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word_and_a_triple_click_the_line() {
+        let text = "hello world_2 中文";
+        assert_eq!(word_range(text, 1), 0..5);
+        assert_eq!(word_range(text, 8), 6..13);
+        assert_eq!(word_range(text, 14), 14..20);
+        assert_eq!(line_range("one\ntwo\n", 5), 4..7);
     }
 
     #[test]
