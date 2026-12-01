@@ -1,7 +1,7 @@
 //! Iced application: a source-first Markdown editor.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use iced::border::Radius;
 use iced::widget::space;
@@ -77,8 +77,30 @@ pub fn run(
     .run()
 }
 
-/// An action held back while unsaved changes wait for the user's decision.
+/// How long "已保存" stays in the status bar after a successful save.
+const SAVED_NOTICE: Duration = Duration::from_secs(2);
+
+/// A one-line message in the status bar.
 #[derive(Debug, Clone)]
+enum Notice {
+    /// A failure report. It is cleared as soon as the document changes,
+    /// because the failure no longer describes the current state.
+    Error(String),
+    /// The result of the action that just ran (a match count, for example).
+    /// It stays until the next action replaces or clears it, since it is the
+    /// answer to what the user did.
+    Info(String),
+}
+
+impl Notice {
+    fn text(&self) -> &str {
+        match self {
+            Self::Error(text) | Self::Info(text) => text,
+        }
+    }
+}
+
+/// An action held back while unsaved changes wait for the user's decision.#[derive(Debug, Clone)]
 enum Pending {
     /// Switch the document to another file.
     OpenFile(PathBuf),
@@ -104,8 +126,11 @@ struct App {
     projection_key: Option<(u64, Selection, ViewMode, Option<usize>)>,
     /// The document inputs the cached outline was built from.
     outline_key: Option<(u64, Option<usize>)>,
-    /// A file error shown in the status bar until an action succeeds.
-    notice: Option<String>,
+    /// A file error or action result shown in the status bar.
+    notice: Option<Notice>,
+    /// When the document was last saved, so the status bar can confirm it for
+    /// a moment and then fall silent again.
+    saved_at: Option<Instant>,
     /// The action waiting on the unsaved-changes decision, when one is open.
     confirm: Option<Pending>,
     /// The find & replace bar, when it is open.
@@ -182,7 +207,8 @@ impl App {
             outline,
             projection_key,
             outline_key,
-            notice,
+            notice: notice.map(Notice::Error),
+            saved_at: None,
             confirm: None,
             find: None,
             reveal: std::cell::Cell::new(false),
@@ -688,6 +714,7 @@ impl App {
         };
         // Find actions that only touch the focus join the common rebuild
         // below; the rest mutate the document and fall through to it.
+        let revision_before = self.doc.revision();
         let mut find_task = Task::none();
         match message {
             Message::Editor(editor::Message::Edit(transaction)) => {
@@ -752,10 +779,13 @@ impl App {
             Message::Editor(editor::Message::Save) => {
                 if self.doc.path().is_some() {
                     match self.doc.save() {
-                        Ok(_) => self.notice = None,
+                        Ok(_) => {
+                            self.notice = None;
+                            self.saved_at = Some(Instant::now());
+                        }
                         Err(err) => {
                             eprintln!("rusk: save failed: {err}");
-                            self.notice = Some(format!("保存失败：{err}"));
+                            self.notice = Some(Notice::Error(format!("保存失败：{err}")));
                         }
                     }
                 } else {
@@ -789,6 +819,7 @@ impl App {
                 Ok(()) => {
                     self.projection_key = None;
                     self.notice = None;
+                    self.saved_at = Some(Instant::now());
                     // A save chosen by the unsaved-changes dialog resumes the
                     // action that was waiting for it.
                     if self.confirm.is_some() {
@@ -799,7 +830,7 @@ impl App {
                 // pending and the status bar now says why the save failed.
                 Err(err) => {
                     eprintln!("rusk: save failed: {err}");
-                    self.notice = Some(format!("保存失败：{err}"));
+                    self.notice = Some(Notice::Error(format!("保存失败：{err}")));
                 }
             },
             Message::OpenFile(None) | Message::SaveFile(None) => {}
@@ -896,11 +927,12 @@ impl App {
                 match self.doc.save() {
                     Ok(_) => {
                         self.notice = None;
+                        self.saved_at = Some(Instant::now());
                         return self.run_pending();
                     }
                     Err(err) => {
                         eprintln!("rusk: save failed: {err}");
-                        self.notice = Some(format!("保存失败：{err}"));
+                        self.notice = Some(Notice::Error(format!("保存失败：{err}")));
                     }
                 }
             }
@@ -919,6 +951,15 @@ impl App {
         }
 
         self.normalize_typing_line();
+        // A content change makes a stale error irrelevant: it no longer
+        // describes the document. An action result stays, since it reports
+        // the edit that just happened. Saving does not change the revision.
+        if self.doc.revision() != revision_before {
+            if matches!(self.notice, Some(Notice::Error(_))) {
+                self.notice = None;
+            }
+            self.saved_at = None;
+        }
         // Rebuild only when an input the projection or outline depends on
         // actually changed; save/sidebar/theme messages must not pay for it.
         let projection_key = (
@@ -1036,7 +1077,7 @@ impl App {
                     // replace_all skips the edit path: commit any provisional
                     // fence line before the replaced text is re-parsed.
                     self.doc.set_typing_line(None);
-                    self.notice = Some(format!("已替换 {count} 处"));
+                    self.notice = Some(Notice::Info(format!("已替换 {count} 处")));
                 }
                 self.focus_query()
             }
@@ -1219,10 +1260,11 @@ impl App {
                 self.projection_key = None;
                 self.outline_key = None;
                 self.notice = None;
+                self.saved_at = None;
             }
             Err(err) => {
                 eprintln!("rusk: open failed: {err}");
-                self.notice = Some(format!("打开失败：{err}"));
+                self.notice = Some(Notice::Error(format!("打开失败：{err}")));
             }
         }
         self.sidebar.reveal(&path);
@@ -1509,8 +1551,17 @@ impl App {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
-        if let Some(message) = &self.notice {
-            meta = meta.push(text(message.clone()).size(10).color(palette.accent));
+        if let Some(notice) = &self.notice {
+            let color = match notice {
+                Notice::Error(_) => palette.accent,
+                Notice::Info(_) => palette.muted,
+            };
+            meta = meta.push(text(notice.text().to_owned()).size(10).color(color));
+        }
+        // The save confirmation lives for a moment, then the bar drops it; the
+        // blink tick already repaints often enough for it to disappear.
+        if self.saved_at.is_some_and(|at| at.elapsed() < SAVED_NOTICE) {
+            meta = meta.push(text("已保存").size(10).color(palette.muted));
         }
         if let Some(message) = &self.theme_status {
             meta = meta.push(text(message.clone()).size(10).color(palette.muted));
@@ -2496,8 +2547,8 @@ mod tests {
 
         assert!(
             app.notice
-                .as_deref()
-                .is_some_and(|notice| notice.starts_with("打开失败"))
+                .as_ref()
+                .is_some_and(|notice| notice.text().starts_with("打开失败"))
         );
         assert!(app.doc.path().is_none());
     }
@@ -2511,9 +2562,38 @@ mod tests {
 
         assert!(
             app.notice
-                .as_deref()
-                .is_some_and(|notice| notice.starts_with("保存失败"))
+                .as_ref()
+                .is_some_and(|notice| notice.text().starts_with("保存失败"))
         );
+    }
+
+    #[test]
+    fn a_successful_save_confirms_in_the_status_bar() {
+        let mut app = test_app();
+        insert_text(&mut app, "hello");
+        let path = std::env::temp_dir().join(format!("rusk_saved_{}.md", std::process::id()));
+
+        let _ = app.update(Message::SaveFile(Some(path.clone())));
+
+        assert!(app.notice.is_none(), "a save shows no error");
+        assert!(app.saved_at.is_some(), "the save is confirmed");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn editing_clears_a_stale_status_message() {
+        let mut app = test_app();
+        let _ = app.update(Message::SaveFile(Some(std::env::temp_dir())));
+        assert!(app.notice.is_some(), "the failure is reported");
+
+        let transaction = Transaction::new(
+            vec![Edit::insert(0, "x")],
+            Selection::caret(1),
+            EditKind::Insert,
+        );
+        let _ = app.update(Message::Editor(editor::Message::Edit(transaction)));
+
+        assert!(app.notice.is_none(), "editing clears the stale error");
     }
 
     /// Replace the whole document with `text` and put the caret at its start.
@@ -2590,8 +2670,8 @@ mod tests {
         assert_eq!(app.doc.text(), "b b b");
         assert!(
             app.notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains('3'))
+                .as_ref()
+                .is_some_and(|notice| notice.text().contains('3'))
         );
     }
 
