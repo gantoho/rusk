@@ -46,13 +46,17 @@ type Renderer = iced::Renderer;
 type TextEngine = <Renderer as text::Renderer>::Editor;
 
 /// The line height used for the editor text.
+///
+/// Rounded to a whole logical pixel: a fractional line height (for example
+/// `15 × 1.65 = 24.75`) puts every other baseline on a half pixel, which
+/// renders each line's glyphs slightly blurred.
 fn line_height() -> LineHeight {
-    LineHeight::Relative(ui().line_height)
+    LineHeight::Absolute(Pixels(line_height_px()))
 }
 
 /// The line height in logical pixels for the current font size.
 fn line_height_px() -> f32 {
-    line_height().to_absolute(Pixels(ui().font_size)).0
+    (ui().font_size * ui().line_height).round()
 }
 
 /// A box tall enough that the text engine never scrolls on its own. Wrapped
@@ -85,15 +89,20 @@ pub const MEASURE: f32 = 780.0;
 pub const FIND_MAX: usize = 500;
 
 /// Horizontal inset for the text column; `content_padding_x` is the minimum.
+///
+/// Snapped to a whole pixel: the centering term `(available - MEASURE) * 0.5`
+/// lands on a half pixel for odd widths, and a half-pixel text origin blurs
+/// every glyph horizontally.
 fn content_padding(width: f32) -> f32 {
     let metrics = ui().metrics;
     let base = metrics.content_padding_x;
     let available = (width - base * 2.0 - metrics.scrollbar_gutter).max(1.0);
-    if available <= MEASURE {
+    let padding = if available <= MEASURE {
         base
     } else {
         base + (available - MEASURE) * 0.5
-    }
+    };
+    padding.round()
 }
 
 /// The maximum vertical scroll for a viewport of the given height.
@@ -3099,7 +3108,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 .unwrap_or(0);
             let inset = (quote_depth as f32 * 6.0).min(8.0);
             let text = label.text.clone();
-            let font_size = ui.font_size * 0.78;
+            let font_size = (ui.font_size * 0.78).round();
             let chip_h = (lh - 8.0).max(15.0);
             let chip_w = label_width(&text, font_size) + 12.0;
             // Text-origin coordinates: the card starts 12px left of the text.
@@ -3690,7 +3699,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     text::Text {
                         content: hit.text.clone(),
                         bounds: Size::new(rect.width, rect.height),
-                        size: Pixels(ui.font_size * 0.78),
+                        size: Pixels((ui.font_size * 0.78).round()),
                         line_height: LineHeight::Relative(1.0),
                         font: ui.font,
                         align_x: text::Alignment::Center,
