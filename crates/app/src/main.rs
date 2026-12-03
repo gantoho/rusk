@@ -2,12 +2,15 @@
 
 mod app;
 mod cli;
+mod command;
 mod editor;
 mod find;
 mod highlight;
 mod inspector;
 mod menu;
 mod native_dialog;
+mod palette;
+mod session;
 mod settings;
 mod sidebar;
 mod studio;

@@ -5,18 +5,23 @@ use std::time::{Duration, Instant, SystemTime};
 
 use iced::border::Radius;
 use iced::widget::space;
-use iced::widget::{button, column, container, mouse_area, row, stack, text};
-use iced::{Alignment, Border, Color, Element, Length, Padding, Subscription, Task, Theme};
+use iced::widget::{button, column, container, mouse_area, responsive, row, stack, text};
+use iced::{
+    Alignment, Border, Color, Element, Length, Padding, Shadow, Subscription, Task, Theme, Vector,
+};
 
 use core::markdown::{Block, BlockKind, OutlineItem, ParsedDocument, PrefixKind};
 use core::nodes::{line_of, line_starts, segment};
 use core::{Document, Edit, EditKind, Selection, Transaction, ViewMode};
 
+use crate::command;
 use crate::editor::{self, Projected};
 use crate::find;
 use crate::menu;
+use crate::palette;
+use crate::session::Session;
 use crate::settings;
-use crate::sidebar::{Sidebar, SidebarTab};
+use crate::sidebar::{self, Sidebar, SidebarTab};
 use crate::theme_lab;
 use crate::theme_ui::{self, ui};
 
@@ -55,6 +60,7 @@ pub fn run(
                 theme_spec.clone(),
                 dev,
                 theme_lab,
+                true,
             );
             // A broken theme file is a real error: show it, do not only log it.
             if app.theme_status.is_none() {
@@ -109,10 +115,13 @@ impl Notice {
     }
 }
 
-/// An action held back while unsaved changes wait for the user's decision.#[derive(Debug, Clone)]
+/// An action held back while unsaved changes wait for the user's decision.
+#[derive(Debug, Clone)]
 enum Pending {
     /// Switch the document to another file.
     OpenFile(PathBuf),
+    /// Start an empty document.
+    NewDocument,
     /// Quit the window; `None` resolves the latest window when it runs.
     Quit(Option<iced::window::Id>),
 }
@@ -125,6 +134,14 @@ struct FindCache {
     case_sensitive: bool,
     query: String,
     matches: Vec<std::ops::Range<usize>>,
+}
+
+/// An open right-click menu in the file tree.
+struct ContextMenu {
+    /// The file the menu acts on.
+    path: PathBuf,
+    /// Window coordinates where the menu is anchored.
+    anchor: iced::Point,
 }
 
 struct App {
@@ -154,8 +171,18 @@ struct App {
     /// document on every frame and every selection move.
     find_cache: std::cell::RefCell<Option<FindCache>>,
     sidebar: Sidebar,
+    /// Whether the sidebar is shown beside the editor.
+    sidebar_visible: bool,
     /// The top-level menu currently open in the in-app menu bar.
     open_menu: Option<menu::Menu>,
+    /// The command palette, when it is open.
+    palette: Option<palette::State>,
+    /// The right-click menu in the file tree, when it is open.
+    context_menu: Option<ContextMenu>,
+    /// The last pointer position over the sidebar, in window coordinates.
+    sidebar_cursor: iced::Point,
+    /// The editor font size captured at startup, the target of "重置字号".
+    base_font_size: f32,
     /// The theme file being watched, if the active theme came from disk.
     theme_path: Option<PathBuf>,
     theme_mtime: Option<SystemTime>,
@@ -174,6 +201,10 @@ struct App {
     lab: Option<theme_lab::Lab>,
     /// The last lab status line, shown beside the theme status.
     lab_status: Option<String>,
+    /// What to reopen on the next launch.
+    session: Session,
+    /// Where the session is stored; `None` disables persistence (tests).
+    session_path: Option<PathBuf>,
 }
 
 impl App {
@@ -184,11 +215,34 @@ impl App {
         theme_spec: theme::Theme,
         theme_dev: bool,
         theme_lab: bool,
+        restore_session: bool,
     ) -> Self {
+        let session_path = if restore_session {
+            Session::path()
+        } else {
+            None
+        };
+        let mut session = match &session_path {
+            Some(path) => Session::load(path),
+            None => Session::default(),
+        };
+        // Never reopen a file or folder that was deleted or moved.
+        if restore_session {
+            session.prune();
+        }
+
         let mut doc = Document::new();
         let mut folder = None;
         let mut notice = None;
-        if let Some(path) = initial {
+        let target = match initial {
+            Some(path) => Some(path),
+            None => {
+                // No command-line target: pick up where the last run left off.
+                folder = session.folder.clone();
+                session.file.clone()
+            }
+        };
+        if let Some(path) = target {
             if path.is_dir() {
                 folder = Some(path);
             } else {
@@ -211,12 +265,19 @@ impl App {
         ));
         let outline_key = Some((doc.revision(), doc.typing_line()));
         let mut sidebar = Sidebar::default();
+        let root = folder.clone();
         if let Some(root) = folder {
             sidebar.open_dir(root);
-        } else if let Some(path) = doc.path() {
+        }
+        // A restored file is shown inside the restored folder when it is part
+        // of it; a file from elsewhere stays open without hiding that folder.
+        if let Some(path) = doc.path()
+            && root.as_ref().is_none_or(|root| path.starts_with(root))
+        {
             sidebar.reveal(path);
         }
         let theme_mtime = theme_path.as_deref().and_then(file_mtime);
+        let base_font_size = theme_spec.fonts.size;
         let mut app = Self {
             doc,
             projected,
@@ -231,7 +292,12 @@ impl App {
             find_keys: std::cell::Cell::new(false),
             find_cache: std::cell::RefCell::new(None),
             sidebar,
+            sidebar_visible: true,
             open_menu: None,
+            palette: None,
+            context_menu: None,
+            sidebar_cursor: iced::Point::ORIGIN,
+            base_font_size,
             theme_path,
             theme_mtime,
             theme_status: None,
@@ -242,6 +308,8 @@ impl App {
             panel: None,
             lab: None,
             lab_status: None,
+            session,
+            session_path,
         };
         if theme_lab {
             app.start_theme_lab();
@@ -249,8 +317,20 @@ impl App {
         app
     }
 
+    /// Remember the open file and folder for the next launch. Persistence is
+    /// disabled in tests, where `session_path` is `None`.
+    fn remember_session(&mut self) {
+        let Some(path) = self.session_path.as_deref() else {
+            return;
+        };
+        self.session.file = self.doc.path().map(Path::to_path_buf);
+        self.session.folder = self.sidebar.root().map(Path::to_path_buf);
+        self.session.save(path);
+    }
+
     /// Open the settings dialog.
     fn open_panel(&mut self) {
+        self.open_menu = None;
         let choices = self.theme_choices();
         let project_dir = self.project_root.as_deref().map(theme::project_dir);
         let global_dir = theme::global_dir();
@@ -620,6 +700,12 @@ pub enum Message {
     Editor(editor::Message),
     OpenFile(Option<PathBuf>),
     SaveFile(Option<PathBuf>),
+    /// The path chosen for a new document, or `None` if the dialog closed.
+    CreateDocument(Option<PathBuf>),
+    /// The new name typed in the sidebar's inline rename field.
+    RenameChanged(String),
+    /// Apply the inline rename.
+    RenameSubmit,
     JumpTo(usize),
     OpenFolderDialog,
     OpenFolder(Option<PathBuf>),
@@ -627,12 +713,40 @@ pub enum Message {
     SelectTab(SidebarTab),
     /// Re-read the sidebar tree from disk.
     RefreshFiles,
+    /// Show or hide the sidebar.
+    ToggleSidebar,
+    /// Create a document in the workspace and start editing its name.
+    NewDocument,
+    /// Edit the name of the open file in the sidebar.
+    RenameDocument,
+    /// Start editing the name of the file at this path in the tree.
+    StartRename(PathBuf),
+    /// Show the file tree's context menu for this file.
+    ContextMenuRequest(PathBuf),
+    /// Dismiss the file tree's context menu.
+    CloseContextMenu,
+    /// The pointer moved over the sidebar, in tree-local coordinates.
+    SidebarCursor(iced::Point),
+    /// A press landed while a name was being edited: ask whether the field
+    /// still holds the focus.
+    RenameBlurCheck,
+    /// The focus state of the rename field, asked after a press elsewhere.
+    RenameFocus(bool),
+    /// Restore the editor font size captured at startup.
+    ResetFontSize,
+    /// Explain the keyboard shortcuts in the status bar.
+    ShowShortcuts,
+    /// Describe the app in the status bar.
+    About,
+    /// The command palette is open and sent an action.
+    Palette(palette::Message),
     /// Open or close a top-level menu in the in-app menu bar.
     ToggleMenu(menu::Menu),
     /// Move the open menu to another top-level entry.
     HoverMenu(menu::Menu),
     /// Dismiss the open menu.
     CloseMenu,
+    /// Run an item chosen from an open menu.
     Menu(menu::Action),
     /// Poll the watched theme file for changes.
     ThemeTick,
@@ -665,28 +779,80 @@ pub enum Message {
 
 impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
+        // The palette listener stays wired while the card is closed, so the
+        // arrows and Esc it forwards are meaningless here. Drop them before
+        // the keyboard-reset rule below: otherwise an arrow key typed in the
+        // find bar would hand the keyboard back to the editor.
+        if self.palette.is_none()
+            && matches!(&message, Message::Palette(action) if !matches!(action, palette::Message::Open))
+        {
+            return Task::none();
+        }
+        // The palette is modal, and it owns the keyboard. Gate before the
+        // keyboard-reset rule below: a keystroke meant for the palette (say,
+        // Ctrl+F arriving while it is open) must not hand the keyboard back
+        // to the editor. Only the palette itself and the background ticks pass.
+        if self.palette.is_some()
+            && !matches!(
+                &message,
+                Message::Palette(_)
+                    | Message::ThemeTick
+                    | Message::LabTick
+                    | Message::Blink
+                    | Message::Quit
+                    | Message::CloseRequested(_)
+            )
+        {
+            return Task::none();
+        }
+        // Esc dismisses the file tree's context menu first, then leaves an
+        // inline rename, then closes an open menu even when no find bar owns
+        // the key.
+        if matches!(&message, Message::Find(find::Message::Close)) {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                self.find_keys.set(false);
+                return Task::none();
+            }
+            if self.sidebar.is_renaming() {
+                self.sidebar.cancel_rename();
+                self.find_keys.set(false);
+                return Task::none();
+            }
+            if self.find.is_none() && self.open_menu.is_some() {
+                self.open_menu = None;
+                return Task::none();
+            }
+        }
         // Anything but a find action (or a background tick) proves the user
         // stepped outside the bar: hand the keyboard back to the editor.
         // Clicks that produce no message at all are caught in find::key_event.
         if !matches!(
             message,
             Message::Find(_)
+                | Message::RenameChanged(_)
+                | Message::RenameSubmit
+                | Message::Palette(_)
+                | Message::SidebarCursor(_)
+                | Message::ContextMenuRequest(_)
+                | Message::CloseContextMenu
+                | Message::RenameBlurCheck
+                | Message::RenameFocus(_)
                 | Message::ThemeTick
                 | Message::LabTick
                 | Message::Blink
                 | Message::CloseRequested(_)
         ) {
+            // Any other action also ends an inline rename and closes the
+            // tree's context menu: neither can own the keyboard once the
+            // user moves on.
+            if self.sidebar.is_renaming() {
+                self.sidebar.cancel_rename();
+            }
+            self.context_menu = None;
             self.find_keys.set(false);
         }
-        // Esc closes an open menu even when no find bar owns the key.
-        if matches!(&message, Message::Find(find::Message::Close))
-            && self.find.is_none()
-            && self.open_menu.is_some()
-        {
-            self.open_menu = None;
-            return Task::none();
-        }
-        // Both dialogs are modal: while either is open, editor and menu
+        // Both dialogs are modal: while either is open, editor and palette
         // messages are ignored so the document behind them cannot change.
         // Only the dialogs' own controls (and the ticks that keep the UI
         // alive) may pass through.
@@ -719,19 +885,6 @@ impl App {
         {
             return Task::none();
         }
-        // A menu click is just another way to trigger an editor command.
-        let message = match message {
-            Message::Menu(action) => {
-                self.open_menu = None;
-                match menu_message(action) {
-                    Some(message) => message,
-                    None => return Task::none(),
-                }
-            }
-            message => message,
-        };
-        // Find actions that only touch the focus join the common rebuild
-        // below; the rest mutate the document and fall through to it.
         let revision_before = self.doc.revision();
         let mut find_task = Task::none();
         match message {
@@ -825,6 +978,9 @@ impl App {
             Message::Editor(editor::Message::Open) => {
                 return open_dialog();
             }
+            Message::Editor(editor::Message::NewDocument) => {
+                return self.request_new_document();
+            }
             Message::OpenFile(Some(path)) => {
                 // Clicking the file that is already open must not reload it and
                 // throw away unsaved edits.
@@ -847,6 +1003,7 @@ impl App {
                     self.projection_key = None;
                     self.notice = None;
                     self.saved_at = Some(Instant::now());
+                    self.remember_session();
                     // A save chosen by the unsaved-changes dialog resumes the
                     // action that was waiting for it.
                     if self.confirm.is_some() {
@@ -861,6 +1018,10 @@ impl App {
                 }
             },
             Message::OpenFile(None) | Message::SaveFile(None) => {}
+            Message::CreateDocument(Some(path)) => self.create_document(path),
+            Message::CreateDocument(None) => {}
+            Message::RenameChanged(value) => self.sidebar.set_rename_value(value),
+            Message::RenameSubmit => return self.commit_rename(),
             Message::JumpTo(byte) => {
                 self.doc.set_selection(Selection::caret(byte));
             }
@@ -869,6 +1030,7 @@ impl App {
             }
             Message::OpenFolder(Some(path)) => {
                 self.sidebar.open_dir(path);
+                self.remember_session();
             }
             Message::OpenFolder(None) => {}
             Message::ToggleDir(path) => {
@@ -878,13 +1040,70 @@ impl App {
                 self.sidebar.set_tab(tab);
             }
             Message::RefreshFiles => self.sidebar.refresh(),
+            Message::ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+            }
+            Message::NewDocument => {
+                return self.request_new_document();
+            }
+            Message::RenameDocument => return self.rename_document(),
+            Message::StartRename(path) => return self.start_rename_path(path),
+            Message::RenameBlurCheck => {
+                // The press that opened the rename is long gone; any press
+                // that reaches here happened while the field was on screen.
+                if self.sidebar.is_renaming() {
+                    return iced::widget::operation::is_focused(sidebar::RENAME_INPUT_ID)
+                        .map(Message::RenameFocus);
+                }
+            }
+            Message::RenameFocus(focused) => {
+                // Losing focus ends the rename, like a blurred text field.
+                if !focused && self.sidebar.is_renaming() {
+                    self.sidebar.cancel_rename();
+                    self.find_keys.set(false);
+                }
+            }
+            Message::ContextMenuRequest(path) => {
+                self.context_menu = Some(ContextMenu {
+                    path,
+                    anchor: self.sidebar_cursor,
+                });
+                self.find_keys.set(true);
+            }
+            Message::CloseContextMenu => {
+                self.context_menu = None;
+                self.find_keys.set(false);
+            }
+            Message::SidebarCursor(position) => {
+                // The tree reports the pointer relative to its own bounds; the
+                // overlay anchors its card in window coordinates. The sidebar
+                // starts right below the menu bar at the left edge.
+                self.sidebar_cursor = position + Vector::new(0.0, menu::BAR_HEIGHT);
+            }
+            Message::ResetFontSize => {
+                if (self.theme_spec.fonts.size - self.base_font_size).abs() > f32::EPSILON {
+                    self.theme_spec.fonts.size = self.base_font_size;
+                    theme_ui::install(&self.theme_spec);
+                }
+            }
+            Message::ShowShortcuts => {
+                self.notice = Some(Notice::Info(
+                    "Ctrl+Shift+P 命令面板 · Ctrl+F 查找 · Ctrl+S 保存 · Ctrl+O 打开 · Ctrl+M 预览 · F5 刷新"
+                        .to_owned(),
+                ));
+            }
+            Message::About => {
+                self.notice = Some(Notice::Info("Rusk — 源码优先的 Markdown 编辑器".to_owned()));
+            }
+            Message::Palette(message) => {
+                return self.apply_palette(message);
+            }
             Message::ToggleMenu(menu) => {
                 self.open_menu = if self.open_menu == Some(menu) {
                     None
                 } else {
                     Some(menu)
                 };
-                // Menu visibility does not touch the document.
                 return Task::none();
             }
             Message::HoverMenu(menu) => {
@@ -896,6 +1115,13 @@ impl App {
             Message::CloseMenu => {
                 self.open_menu = None;
                 return Task::none();
+            }
+            Message::Menu(action) => {
+                self.open_menu = None;
+                return match action {
+                    menu::Action::Command(command) => self.update(command::message(command)),
+                    menu::Action::Palette => self.update(Message::Palette(palette::Message::Open)),
+                };
             }
             Message::CopyToken(token) => {
                 return iced::clipboard::write(token);
@@ -933,6 +1159,7 @@ impl App {
                     // Hold the quit back: unsaved edits need a decision first.
                     self.confirm = Some(Pending::Quit(None));
                 } else {
+                    self.remember_session();
                     return iced::window::latest().and_then(iced::window::close::<Message>);
                 }
             }
@@ -940,9 +1167,11 @@ impl App {
                 if self.doc.dirty() {
                     // The close must wait for the unsaved-changes decision;
                     // the newest intent (this window id) replaces any older one.
+                    self.palette = None;
                     self.open_menu = None;
                     self.confirm = Some(Pending::Quit(Some(id)));
                 } else {
+                    self.remember_session();
                     return iced::window::close(id);
                 }
             }
@@ -971,11 +1200,10 @@ impl App {
             Message::ConfirmCancel => {
                 self.confirm = None;
             }
-            // Menu clicks are translated before this match is reached.
+            // Menu clicks were translated before this match was reached.
             Message::Find(message) => {
                 find_task = self.apply_find(message);
             }
-            Message::Menu(_) => {}
         }
 
         self.normalize_typing_line();
@@ -1018,6 +1246,8 @@ impl App {
         match message {
             find::Message::Open { replace } => {
                 self.find_keys.set(true);
+                self.sidebar.cancel_rename();
+                self.context_menu = None;
                 let state = self.find.get_or_insert_with(find::State::default);
                 state.in_replacement = false;
                 if state.query.is_empty() {
@@ -1122,7 +1352,11 @@ impl App {
             }
             find::Message::Deactivate => {
                 // A press outside every widget: the bar lets the keyboard
-                // go so the editor can take it back.
+                // go so the editor can take it back. An inline rename ends
+                // for the same reason.
+                if self.sidebar.is_renaming() {
+                    self.sidebar.cancel_rename();
+                }
                 self.find_keys.set(false);
                 Task::none()
             }
@@ -1280,7 +1514,7 @@ impl App {
 
     /// Open `path` as the document, reporting failures in the status bar.
     fn open_file(&mut self, path: PathBuf) {
-        match Document::open(&path) {
+        let opened = match Document::open(&path) {
             Ok(doc) => {
                 self.doc = doc;
                 // A fresh document restarts revision numbering, so the cached
@@ -1289,13 +1523,18 @@ impl App {
                 self.outline_key = None;
                 self.notice = None;
                 self.saved_at = None;
+                true
             }
             Err(err) => {
                 eprintln!("rusk: open failed: {err}");
                 self.notice = Some(Notice::Error(format!("打开失败：{err}")));
+                false
             }
-        }
+        };
         self.sidebar.reveal(&path);
+        if opened {
+            self.remember_session();
+        }
     }
 
     /// Carry out the action the unsaved-changes dialog was holding back.
@@ -1304,11 +1543,223 @@ impl App {
             return Task::none();
         };
         match pending {
-            Pending::Quit(Some(id)) => iced::window::close(id),
-            Pending::Quit(None) => iced::window::latest().and_then(iced::window::close::<Message>),
+            Pending::Quit(Some(id)) => {
+                self.remember_session();
+                iced::window::close(id)
+            }
+            Pending::Quit(None) => {
+                self.remember_session();
+                iced::window::latest().and_then(iced::window::close::<Message>)
+            }
             Pending::OpenFile(path) => {
                 self.open_file(path);
                 Task::none()
+            }
+            Pending::NewDocument => self.create_document_in_place(),
+        }
+    }
+
+    /// Ask to start a new document, holding it back while edits are unsaved.
+    fn request_new_document(&mut self) -> Task<Message> {
+        if self.doc.dirty() {
+            // Creating a document would discard the edits behind it.
+            self.confirm = Some(Pending::NewDocument);
+            Task::none()
+        } else {
+            self.create_document_in_place()
+        }
+    }
+
+    /// Create a new document without asking for a path when the workspace
+    /// already says where it belongs: next to the open file, or in the open
+    /// folder. With no location to work from, fall back to the save dialog.
+    fn create_document_in_place(&mut self) -> Task<Message> {
+        let folder = self.sidebar.root().map(Path::to_path_buf);
+        let directory = folder.clone().or_else(|| {
+            self.doc
+                .path()
+                .and_then(|path| path.parent())
+                .map(Path::to_path_buf)
+        });
+        let Some(directory) = directory else {
+            return self.new_document_dialog();
+        };
+        let path = unique_document_path(&directory);
+        if let Err(error) = std::fs::write(&path, "") {
+            eprintln!("rusk: create failed: {error}");
+            self.notice = Some(Notice::Error(format!("新建失败：{error}")));
+            return Task::none();
+        }
+        self.open_file(path.clone());
+        if folder.is_some() {
+            // With a visible tree the name can be edited immediately.
+            self.sidebar_visible = true;
+            self.sidebar.set_tab(SidebarTab::Files);
+            self.sidebar.start_rename(&path);
+            self.find_keys.set(true);
+            return iced::widget::operation::focus(sidebar::RENAME_INPUT_ID);
+        }
+        Task::none()
+    }
+
+    /// Edit the name of the open file in the tree.
+    fn rename_document(&mut self) -> Task<Message> {
+        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
+            self.notice = Some(Notice::Info("当前文档尚未保存，无法重命名".to_owned()));
+            return Task::none();
+        };
+        self.sidebar.reveal(&path);
+        self.start_rename_path(path)
+    }
+
+    /// Begin an inline rename of `path` in the tree.
+    fn start_rename_path(&mut self, path: PathBuf) -> Task<Message> {
+        if self.sidebar.is_renaming() {
+            return Task::none();
+        }
+        self.context_menu = None;
+        // Make sure the row is on screen before the field takes the keyboard.
+        self.sidebar_visible = true;
+        self.sidebar.set_tab(SidebarTab::Files);
+        self.sidebar.start_rename(&path);
+        self.find_keys.set(true);
+        iced::widget::operation::focus(sidebar::RENAME_INPUT_ID)
+    }
+
+    /// Apply the inline rename of the freshly created file.
+    fn commit_rename(&mut self) -> Task<Message> {
+        let Some((old_path, name)) = self.sidebar.take_rename() else {
+            return Task::none();
+        };
+        self.find_keys.set(false);
+        let name = name.trim();
+        if name.is_empty() {
+            return Task::none();
+        }
+        let new_path = old_path.with_file_name(name);
+        if new_path == old_path {
+            return Task::none();
+        }
+        if new_path.exists() {
+            self.notice = Some(Notice::Error("同名文件已存在".to_owned()));
+            return Task::none();
+        }
+        match std::fs::rename(&old_path, &new_path) {
+            Ok(()) => {
+                if self.doc.path() == Some(old_path.as_path()) {
+                    self.doc.relocate(new_path.clone());
+                    self.projection_key = None;
+                }
+                self.sidebar.reveal(&new_path);
+                self.remember_session();
+            }
+            Err(error) => {
+                eprintln!("rusk: rename failed: {error}");
+                self.notice = Some(Notice::Error(format!("重命名失败：{error}")));
+            }
+        }
+        Task::none()
+    }
+
+    /// Ask where a new Markdown file should live. The file itself is written
+    /// when the dialog returns a path.
+    fn new_document_dialog(&self) -> Task<Message> {
+        let directory = self
+            .doc
+            .path()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.sidebar.root().map(Path::to_path_buf));
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .add_filter("Markdown", &["md", "markdown"])
+                    .set_file_name("untitled.md");
+                if let Some(directory) = directory {
+                    dialog = dialog.set_directory(directory);
+                }
+                dialog
+                    .save_file()
+                    .await
+                    .map(|handle| handle.path().to_path_buf())
+            },
+            Message::CreateDocument,
+        )
+    }
+
+    /// Create an empty file at `path` and open it as the document. The file
+    /// exists from the start, so the editor never shows a buffer without a
+    /// real name on disk.
+    fn create_document(&mut self, path: PathBuf) {
+        if let Err(error) = std::fs::write(&path, "") {
+            eprintln!("rusk: create failed: {error}");
+            self.notice = Some(Notice::Error(format!("新建失败：{error}")));
+            return;
+        }
+        self.open_file(path);
+    }
+
+    /// Run one command-palette action.
+    fn apply_palette(&mut self, message: palette::Message) -> Task<Message> {
+        match message {
+            palette::Message::Open => {
+                if self.palette.is_some() {
+                    // The shortcut toggles the card, as it does in editors.
+                    self.palette = None;
+                    self.find_keys.set(false);
+                    return Task::none();
+                }
+                // The two overlays never share the keyboard.
+                self.find = None;
+                self.open_menu = None;
+                self.sidebar.cancel_rename();
+                self.context_menu = None;
+                self.palette = Some(palette::State::default());
+                self.find_keys.set(true);
+                iced::widget::operation::focus(palette::INPUT_ID)
+            }
+            palette::Message::Close => {
+                self.palette = None;
+                self.find_keys.set(false);
+                Task::none()
+            }
+            palette::Message::Query(query) => {
+                if let Some(state) = &mut self.palette {
+                    state.query = query;
+                    state.selected = 0;
+                    return palette::scroll_task(state);
+                }
+                Task::none()
+            }
+            palette::Message::Next => {
+                if let Some(state) = &mut self.palette {
+                    state.step(1);
+                    return palette::scroll_task(state);
+                }
+                Task::none()
+            }
+            palette::Message::Prev => {
+                if let Some(state) = &mut self.palette {
+                    state.step(-1);
+                    return palette::scroll_task(state);
+                }
+                Task::none()
+            }
+            palette::Message::Activate => {
+                let Some(state) = &self.palette else {
+                    return Task::none();
+                };
+                let Some(command) = palette::selected_command(state) else {
+                    return Task::none();
+                };
+                self.palette = None;
+                self.find_keys.set(false);
+                self.update(command::message(command))
+            }
+            palette::Message::Run(command) => {
+                self.palette = None;
+                self.find_keys.set(false);
+                self.update(command::message(command))
             }
         }
     }
@@ -1321,12 +1772,22 @@ impl App {
             // The find bar listens globally: Ctrl+F / Ctrl+H open it, F3 steps
             // through matches and Esc closes it, wherever the focus is.
             iced::event::listen_with(find::key_event),
+            // The palette listens for Ctrl+Shift+P and, while it is open, the
+            // arrow keys and Esc.
+            iced::event::listen_with(palette::key_event),
             // Dropping a file on the window opens it, through the same
             // unsaved-changes gate as the sidebar list.
             iced::event::listen_with(dropped_file),
             // F5 re-reads the sidebar tree, for files changed outside the editor.
             iced::event::listen_with(refresh_key),
+            // F2 renames the open file in the sidebar tree.
+            iced::event::listen_with(rename_key),
         ];
+        // While a name is being edited, any press may take the focus away
+        // from the field, which ends the rename.
+        if self.sidebar.is_renaming() {
+            subscriptions.push(iced::event::listen_with(rename_blur));
+        }
         // While the lab is open its unsaved preview owns the theme; reloading
         // the file underneath it would revert the preview on every tick.
         if self.auto_reload
@@ -1352,33 +1813,6 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let metrics = ui().metrics;
-        let padding = metrics.content_padding_x;
-        // The header follows the editor's centred measure: a max-width strip
-        // centred in the pane, so the two line up on wide windows.
-        let crumbs = container(text(self.breadcrumb()).size(10).color(ui().editor.syntax))
-            .width(Length::Fill)
-            .padding(Padding {
-                top: 0.0,
-                right: padding,
-                bottom: 0.0,
-                left: padding,
-            })
-            .max_width(editor::MEASURE + padding * 2.0 + metrics.scrollbar_gutter);
-        let header = container(crumbs)
-            .width(Length::Fill)
-            .center_x(Length::Fill)
-            .padding(Padding {
-                top: 10.0,
-                right: 0.0,
-                bottom: 8.0,
-                left: 0.0,
-            })
-            .style(|_| container::Style {
-                background: Some(ui().editor.background.into()),
-                ..Default::default()
-            });
-
         let find_query = self.find.as_ref().map_or("", |state| state.query.as_str());
         let find_case = self.find.as_ref().is_some_and(|state| state.case_sensitive);
         // Resolved once per frame from the cache: the highlight, the count
@@ -1411,7 +1845,7 @@ impl App {
             &self.find_keys,
             Message::Editor,
         ));
-        let mut editor_column = column![header].width(Length::Fill).height(Length::Fill);
+        let mut editor_column = column![].width(Length::Fill).height(Length::Fill);
         if let Some(state) = &self.find {
             // The bar owns the keyboard: a press no field claimed lands on
             // the background and refocuses the query field; a release
@@ -1434,9 +1868,14 @@ impl App {
             .into();
         }
 
-        let body = row![self.sidebar.view(&self.doc, &self.outline), editor_area]
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let body: Element<'_, Message> = if self.sidebar_visible {
+            row![self.sidebar.view(&self.doc, &self.outline), editor_area]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            editor_area
+        };
 
         let mut content: Element<'_, Message> = column![
             menu::bar(self.open_menu),
@@ -1466,7 +1905,7 @@ impl App {
             .height(Length::Fill);
 
             let layer = column![
-                space::vertical().height(Length::Fixed(menu::BAR_HEIGHT - 2.0)),
+                space::vertical().height(Length::Fixed(menu::BAR_HEIGHT)),
                 row![
                     space::horizontal().width(Length::Fixed(menu::offset(menu))),
                     menu::dropdown(menu),
@@ -1477,6 +1916,64 @@ impl App {
             .height(Length::Fill);
 
             content = stack![content, catcher, layer]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        if let Some(context) = &self.context_menu {
+            let path = context.path.clone();
+            let anchor = context.anchor;
+            let layer = responsive(move |size| {
+                let card = context_menu_card(path.clone());
+                // Keep the card inside the window, close to the pointer.
+                let x = anchor.x.min((size.width - 168.0).max(8.0)).max(8.0);
+                let y = anchor.y.min((size.height - 48.0).max(8.0)).max(8.0);
+                container(card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Start)
+                    .align_y(Alignment::Start)
+                    .padding(Padding {
+                        top: y,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: x,
+                    })
+                    .into()
+            });
+            // A press outside the card dismisses the menu; the card's own
+            // widgets see the event first.
+            content = stack![
+                content,
+                mouse_area(layer).on_press(Message::CloseContextMenu)
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        }
+
+        if let Some(state) = &self.palette {
+            // Clicking the dimmed backdrop dismisses the card; clicks inside
+            // it are claimed by its own widgets first.
+            let overlay = mouse_area(
+                container(palette::dialog(state))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(Padding {
+                        top: 96.0,
+                        right: 32.0,
+                        bottom: 32.0,
+                        left: 32.0,
+                    })
+                    .center_x(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.55).into()),
+                        ..Default::default()
+                    }),
+            )
+            .on_press(Message::Palette(palette::Message::Close));
+            content = stack![content, overlay]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into();
@@ -1535,27 +2032,14 @@ impl App {
             .into()
     }
 
-    /// The trailing path segments shown above the editor, like a breadcrumb.
-    fn breadcrumb(&self) -> String {
-        let Some(path) = self.doc.path() else {
-            return "未命名".to_owned();
-        };
-        let text = path.display().to_string().replace('\\', "/");
-        let parts: Vec<&str> = text.split('/').filter(|part| !part.is_empty()).collect();
-        if parts.is_empty() {
-            return text;
-        }
-        let start = parts.len().saturating_sub(2);
-        parts[start..].join(" / ")
-    }
-
-    /// The document name shown in the status bar.
+    /// The document name shown in the status bar. The status bar is the only
+    /// place the name is displayed: the editor has no header strip.
     fn document_name(&self) -> String {
         self.doc
             .path()
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
-            .unwrap_or("Untitled.md")
+            .unwrap_or("未命名")
             .to_owned()
     }
 
@@ -1577,7 +2061,7 @@ impl App {
 
         let mut meta = row![
             text(format!("行 {line}, 列 {column}"))
-                .size(10)
+                .size(11)
                 .color(palette.muted),
         ]
         .spacing(12)
@@ -1633,6 +2117,36 @@ fn dropped_file(
     }
 }
 
+/// F2 renames the open file in the sidebar tree.
+fn rename_key(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F2),
+            ..
+        }) => Some(Message::RenameDocument),
+        _ => None,
+    }
+}
+
+/// Every left press while a name is being edited asks whether the rename
+/// field still holds the focus; a press elsewhere blurs it.
+fn rename_blur(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+            Some(Message::RenameBlurCheck)
+        }
+        _ => None,
+    }
+}
+
 /// F5 re-reads the sidebar tree.
 fn refresh_key(
     event: iced::Event,
@@ -1659,11 +2173,63 @@ fn divider() -> Element<'static, Message> {
         .into()
 }
 
+/// The right-click menu for a file in the tree.
+fn context_menu_card(path: PathBuf) -> Element<'static, Message> {
+    let shell = ui().shell;
+    container(
+        button(text("重命名").size(11).color(shell.text))
+            .on_press(Message::StartRename(path))
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 6.0,
+                right: 10.0,
+                bottom: 6.0,
+                left: 10.0,
+            })
+            .style(|_theme, status| {
+                let shell = ui().shell;
+                let background = match status {
+                    button::Status::Hovered => Some(shell.hover.into()),
+                    button::Status::Pressed => Some(shell.pressed.into()),
+                    _ => None,
+                };
+                button::Style {
+                    background,
+                    text_color: shell.text,
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: Radius::from(6.0),
+                    },
+                    ..Default::default()
+                }
+            }),
+    )
+    .width(Length::Fixed(160.0))
+    .padding(4)
+    .style(|_| container::Style {
+        background: Some(ui().editor.card_bg.into()),
+        border: Border {
+            color: ui().editor.card_border,
+            width: 1.0,
+            radius: Radius::from(8.0),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
 /// The card of the unsaved-changes dialog: save, discard, or cancel.
 fn confirm_card(pending: &Pending, untitled: bool) -> Element<'static, Message> {
     let shell = ui().shell;
     let title = match pending {
         Pending::OpenFile(_) => "打开其他文件",
+        Pending::NewDocument => "新建文档",
         Pending::Quit(_) => "退出 Rusk",
     };
     let save_label = if untitled { "另存为…" } else { "保存" };
@@ -1771,7 +2337,7 @@ fn confirm_ghost(label: &'static str, message: Message) -> Element<'static, Mess
 
 /// The clickable view-mode pill shown in the status bar.
 fn mode_pill(mode: &'static str) -> Element<'static, Message> {
-    button(text(mode).size(10))
+    button(text(mode).size(11))
         .on_press(Message::Editor(editor::Message::ToggleMode))
         .padding(Padding {
             top: 3.0,
@@ -1794,30 +2360,6 @@ fn mode_pill(mode: &'static str) -> Element<'static, Message> {
             }
         })
         .into()
-}
-
-/// Translate a menu action into the message that performs it.
-fn menu_message(action: menu::Action) -> Option<Message> {
-    Some(match action {
-        menu::Action::OpenFile => Message::Editor(editor::Message::Open),
-        menu::Action::OpenFolder => Message::OpenFolderDialog,
-        menu::Action::Save => Message::Editor(editor::Message::Save),
-        menu::Action::SaveAs => Message::Editor(editor::Message::SaveAs),
-        menu::Action::Undo => Message::Editor(editor::Message::Undo),
-        menu::Action::Redo => Message::Editor(editor::Message::Redo),
-        menu::Action::Find => Message::Find(find::Message::Open { replace: false }),
-        menu::Action::Replace => Message::Find(find::Message::Open { replace: true }),
-        menu::Action::Bold => Message::Editor(editor::Message::WrapInline(editor::Inline::Bold)),
-        menu::Action::Italic => {
-            Message::Editor(editor::Message::WrapInline(editor::Inline::Italic))
-        }
-        menu::Action::Link => Message::Editor(editor::Message::WrapInline(editor::Inline::Link)),
-        menu::Action::ToggleMode => Message::Editor(editor::Message::ToggleMode),
-        menu::Action::OpenStudio => Message::OpenStudio,
-        menu::Action::OpenThemeLab => Message::OpenThemeLab,
-        menu::Action::OpenSettings => Message::OpenSettings,
-        menu::Action::Exit => Message::Quit,
-    })
 }
 
 /// Commit a fence line that is being typed once the caret leaves it.
@@ -2267,6 +2809,17 @@ fn next_list_prefix(prefix: &str) -> String {
     format!("{}{}{}", &prefix[..start], number + 1, after)
 }
 
+/// The first free `未命名.md`, `未命名 2.md`, … in `directory`.
+fn unique_document_path(directory: &Path) -> PathBuf {
+    let mut path = directory.join("未命名.md");
+    let mut index = 2;
+    while path.exists() {
+        path = directory.join(format!("未命名 {index}.md"));
+        index += 1;
+    }
+    path
+}
+
 /// Open a native "save as" dialog and report the chosen path.
 fn save_dialog() -> Task<Message> {
     Task::perform(
@@ -2492,7 +3045,15 @@ mod tests {
     }
 
     fn test_app() -> App {
-        App::new(None, None, None, theme::Theme::builtin_dark(), false, false)
+        App::new(
+            None,
+            None,
+            None,
+            theme::Theme::builtin_dark(),
+            false,
+            false,
+            false,
+        )
     }
 
     fn temp_file(name: &str, text: &str) -> PathBuf {
@@ -2742,25 +3303,49 @@ mod tests {
     }
 
     #[test]
-    fn the_edit_menu_wraps_the_selection_like_the_shortcut() {
+    fn the_format_command_wraps_the_selection_like_the_shortcut() {
         let mut app = test_app();
         insert_text(&mut app, "hello world");
         app.doc.set_selection(Selection::new(6, 11));
 
-        let _ = app.update(Message::Menu(menu::Action::Bold));
+        let _ = app.update(command::message(command::Command::Bold));
 
         assert_eq!(app.doc.text(), "hello **world**");
     }
 
     #[test]
-    fn escape_closes_an_open_menu() {
+    fn escape_dismisses_the_command_palette() {
+        let mut app = test_app();
+        let _ = app.update(Message::Palette(palette::Message::Open));
+        assert!(app.palette.is_some(), "the palette opens");
+        assert!(app.find_keys.get(), "the palette owns the keyboard");
+
+        let _ = app.update(Message::Palette(palette::Message::Close));
+
+        assert!(app.palette.is_none(), "Esc dismisses the palette");
+        assert!(!app.find_keys.get(), "closing hands the keyboard back");
+    }
+
+    #[test]
+    fn escape_dismisses_an_open_menu() {
         let mut app = test_app();
         let _ = app.update(Message::ToggleMenu(menu::Menu::Edit));
-        assert!(app.open_menu.is_some(), "the menu opens");
+        assert_eq!(app.open_menu, Some(menu::Menu::Edit), "the menu opens");
 
         let _ = app.update(Message::Find(find::Message::Close));
 
         assert!(app.open_menu.is_none(), "Esc dismisses the menu");
+    }
+
+    #[test]
+    fn choosing_a_menu_item_runs_its_command() {
+        let mut app = test_app();
+        let _ = app.update(Message::Menu(menu::Action::Command(
+            command::Command::ToggleSidebar,
+        )));
+
+        assert!(app.open_menu.is_none(), "the menu closes");
+        assert!(!app.sidebar_visible, "the command ran");
     }
 
     #[test]

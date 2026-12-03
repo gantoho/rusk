@@ -4,14 +4,18 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use iced::border::Radius;
-use iced::widget::{button, column, container, row, scrollable, text};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
 use core::Document;
 use core::markdown::OutlineItem;
 
 use crate::app::Message;
+use crate::studio;
 use crate::theme_ui::{self, ui};
+
+/// The inline rename field in the file tree.
+pub const RENAME_INPUT_ID: &str = "rusk-rename-input";
 
 /// Which list the sidebar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +28,7 @@ pub enum SidebarTab {
 pub struct Sidebar {
     tab: SidebarTab,
     explorer: Explorer,
+    rename: Option<Rename>,
 }
 
 impl Default for Sidebar {
@@ -31,8 +36,15 @@ impl Default for Sidebar {
         Self {
             tab: SidebarTab::Files,
             explorer: Explorer::default(),
+            rename: None,
         }
     }
+}
+
+/// A file name being edited in the tree.
+struct Rename {
+    path: PathBuf,
+    value: String,
 }
 
 impl Sidebar {
@@ -48,8 +60,48 @@ impl Sidebar {
         self.explorer.reveal(file);
     }
 
+    /// The folder the tree browses, when it shows a folder rather than a
+    /// single file. Used to remember the workspace between launches.
+    pub fn root(&self) -> Option<&Path> {
+        self.explorer.root.as_deref().filter(|root| root.is_dir())
+    }
+
     pub fn toggle_dir(&mut self, dir: &Path) {
         self.explorer.toggle(dir);
+    }
+
+    /// Start editing the name of `path` in the tree.
+    pub fn start_rename(&mut self, path: &Path) {
+        let value = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.rename = Some(Rename {
+            path: path.to_path_buf(),
+            value,
+        });
+    }
+
+    /// Whether a row is currently being renamed.
+    pub fn is_renaming(&self) -> bool {
+        self.rename.is_some()
+    }
+
+    /// Replace the text in the rename field.
+    pub fn set_rename_value(&mut self, value: String) {
+        if let Some(rename) = &mut self.rename {
+            rename.value = value;
+        }
+    }
+
+    /// Take the rename in progress: the file it applies to and the typed name.
+    pub fn take_rename(&mut self) -> Option<(PathBuf, String)> {
+        self.rename.take().map(|rename| (rename.path, rename.value))
+    }
+
+    /// Abandon the rename in progress.
+    pub fn cancel_rename(&mut self) {
+        self.rename = None;
     }
 
     /// Re-read the tree from disk, keeping the folders that are expanded.
@@ -58,7 +110,7 @@ impl Sidebar {
     }
 
     pub fn view(&self, doc: &Document, outline: &[OutlineItem]) -> Element<'static, Message> {
-        let mut body = column![brand_row(), tab_strip(self.tab)]
+        let mut body = column![tab_strip(self.tab)]
             .spacing(10)
             .width(Length::Fill)
             .height(Length::Fill);
@@ -89,25 +141,30 @@ impl Sidebar {
         body = body.push(tree);
 
         let sidebar = ui().sidebar;
-        container(body)
-            .width(Length::Fixed(ui().metrics.sidebar_width))
-            .height(Length::Fill)
-            .padding(Padding {
-                top: 14.0,
-                right: 10.0,
-                bottom: 10.0,
-                left: 10.0,
-            })
-            .style(move |_| container::Style {
-                background: Some(sidebar.background.into()),
-                border: Border {
-                    color: sidebar.border,
-                    width: 1.0,
-                    radius: Radius::from(0.0),
-                },
-                ..Default::default()
-            })
-            .into()
+        // Track the cursor while it is over the tree, so a right-click can
+        // place its context menu at the pointer without listening globally.
+        mouse_area(
+            container(body)
+                .width(Length::Fixed(ui().metrics.sidebar_width))
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 14.0,
+                    right: 10.0,
+                    bottom: 10.0,
+                    left: 10.0,
+                })
+                .style(move |_| container::Style {
+                    background: Some(sidebar.background.into()),
+                    border: Border {
+                        color: sidebar.border,
+                        width: 1.0,
+                        radius: Radius::from(0.0),
+                    },
+                    ..Default::default()
+                }),
+        )
+        .on_move(Message::SidebarCursor)
+        .into()
     }
 
     /// The file tree shown in the "Files" tab.
@@ -138,6 +195,35 @@ impl Sidebar {
 
     /// One row of the file tree: a folder that toggles, or a file that opens.
     fn explorer_row(&self, doc: &Document, entry: &ExplorerEntry) -> Element<'static, Message> {
+        let indent = 4.0 + 12.0 * entry.depth as f32;
+        if !entry.is_dir
+            && let Some(rename) = &self.rename
+            && rename.path == entry.path
+        {
+            return container(
+                text_input("文件名", &rename.value)
+                    .id(RENAME_INPUT_ID)
+                    .on_input(Message::RenameChanged)
+                    .on_submit(Message::RenameSubmit)
+                    .size(12)
+                    .padding(Padding {
+                        top: 4.0,
+                        right: 6.0,
+                        bottom: 4.0,
+                        left: 6.0,
+                    })
+                    .width(Length::Fill)
+                    .style(|_theme, status| studio::input_style(status, false)),
+            )
+            .padding(Padding {
+                top: 2.0,
+                right: 8.0,
+                bottom: 2.0,
+                left: indent,
+            })
+            .width(Length::Fill)
+            .into();
+        }
         let selected = !entry.is_dir && doc.path() == Some(entry.path.as_path());
         let icon = if entry.is_dir {
             if self.explorer.expanded.contains(&entry.path) {
@@ -148,7 +234,6 @@ impl Sidebar {
         } else {
             "▤"
         };
-        let indent = 4.0 + 12.0 * entry.depth as f32;
         let tree = ui().tree;
         let color = if selected {
             tree.selected_text
@@ -181,12 +266,20 @@ impl Sidebar {
             Message::OpenFile(Some(entry.path.clone()))
         };
 
-        button(label)
+        let row = button(label)
             .on_press(message)
             .width(Length::Fill)
             .padding(0)
-            .style(move |_theme, status| row_style(status, selected))
-            .into()
+            .style(move |_theme, status| row_style(status, selected));
+
+        if entry.is_dir {
+            row.into()
+        } else {
+            // A right-click asks for the file's context menu.
+            mouse_area(row)
+                .on_right_press(Message::ContextMenuRequest(entry.path.clone()))
+                .into()
+        }
     }
 }
 
@@ -249,21 +342,6 @@ fn current_outline(doc: &Document, outline: &[OutlineItem]) -> Option<usize> {
         }
     }
     current
-}
-
-/// The wordmark above the tabs, mirroring the theme lab's mock.
-fn brand_row() -> Element<'static, Message> {
-    let mut font = ui().ui_font;
-    font.weight = iced::font::Weight::Bold;
-    container(text("Rusk").font(font).size(12).color(ui().shell.text))
-        .width(Length::Fill)
-        .padding(Padding {
-            top: 0.0,
-            right: 4.0,
-            bottom: 2.0,
-            left: 4.0,
-        })
-        .into()
 }
 
 /// The Files / Outline switch, drawn as one rounded segment track.
@@ -555,7 +633,23 @@ fn is_markdown(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Explorer, is_markdown};
+    use super::{Explorer, Sidebar, is_markdown};
+
+    #[test]
+    fn rename_starts_with_the_current_file_name() {
+        let mut sidebar = Sidebar::default();
+        sidebar.start_rename(std::path::Path::new("notes/today.md"));
+
+        assert!(sidebar.is_renaming());
+        assert_eq!(
+            sidebar.take_rename(),
+            Some((
+                std::path::PathBuf::from("notes/today.md"),
+                "today.md".to_owned()
+            ))
+        );
+        assert!(!sidebar.is_renaming());
+    }
 
     #[test]
     fn refresh_picks_up_files_created_on_disk() {

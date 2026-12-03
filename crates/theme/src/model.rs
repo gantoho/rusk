@@ -385,7 +385,7 @@ impl Default for Theme {
                 card_radius: 12.0,
                 sidebar_width: 248.0,
                 content_padding_x: 48.0,
-                content_padding_top: 32.0,
+                content_padding_top: 20.0,
                 content_padding_bottom: 48.0,
                 scrollbar_width: 5.0,
                 scrollbar_gutter: 14.0,

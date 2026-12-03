@@ -3,40 +3,35 @@
 //! The platform menu is deliberately not used: a self-drawn bar follows the
 //! theme on every platform and sits inside the same surface as the rest of the
 //! chrome. Each top-level entry opens a drop-down card below it.
+//!
+//! The bar is grouped by task — 文件 / 编辑 / 格式 / 视图 / 主题 / 帮助 — and
+//! every item comes from the command registry, so labels, shortcuts and
+//! behaviour stay in one place. The command palette remains available from
+//! 视图 and from its `Ctrl+Shift+P` shortcut.
 
 use iced::border::Radius;
 use iced::widget::{button, column, container, mouse_area, row, space, text};
 use iced::{Alignment, Border, Color, Element, Length, Padding, Shadow, Vector};
 
 use crate::app::Message;
+use crate::command::{self, Command};
 use crate::theme_ui::ui;
 
 /// The height of the menu bar strip, in logical pixels.
 pub const BAR_HEIGHT: f32 = 28.0;
 
-const ITEM_WIDTH: f32 = 46.0;
+const ITEM_WIDTH: f32 = 48.0;
 const ITEM_GAP: f32 = 2.0;
-const BAR_LEFT: f32 = 6.0;
+const BAR_LEFT: f32 = 8.0;
+const CARD_WIDTH: f32 = 240.0;
 
-/// A command chosen from the menu.
+/// A click in an open menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    OpenFile,
-    OpenFolder,
-    Save,
-    SaveAs,
-    Undo,
-    Redo,
-    Find,
-    Replace,
-    Bold,
-    Italic,
-    Link,
-    ToggleMode,
-    OpenStudio,
-    OpenThemeLab,
-    OpenSettings,
-    Exit,
+    /// Run a registry command.
+    Command(Command),
+    /// Open the command palette.
+    Palette,
 }
 
 /// A top-level menu.
@@ -44,19 +39,30 @@ pub enum Action {
 pub enum Menu {
     File,
     Edit,
+    Format,
     View,
     Theme,
+    Help,
 }
 
 impl Menu {
-    const ALL: [Menu; 4] = [Menu::File, Menu::Edit, Menu::View, Menu::Theme];
+    const ALL: [Menu; 6] = [
+        Menu::File,
+        Menu::Edit,
+        Menu::Format,
+        Menu::View,
+        Menu::Theme,
+        Menu::Help,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Menu::File => "文件",
             Menu::Edit => "编辑",
-            Menu::View => "查看",
+            Menu::Format => "格式",
+            Menu::View => "视图",
             Menu::Theme => "主题",
+            Menu::Help => "帮助",
         }
     }
 
@@ -64,127 +70,62 @@ impl Menu {
         match self {
             Menu::File => 0,
             Menu::Edit => 1,
-            Menu::View => 2,
-            Menu::Theme => 3,
+            Menu::Format => 2,
+            Menu::View => 3,
+            Menu::Theme => 4,
+            Menu::Help => 5,
         }
     }
 }
 
 /// One row of a drop-down. An item without an action is a separator.
-struct Item {
-    label: &'static str,
-    shortcut: &'static str,
-    action: Option<Action>,
+#[derive(Debug, Clone, Copy)]
+enum Row {
+    Command(Command),
+    Palette,
+    Separator,
 }
 
-fn items(menu: Menu) -> &'static [Item] {
+use Row::{Command as Cmd, Palette as PaletteRow, Separator as Sep};
+
+/// The planned contents of each menu.
+fn rows(menu: Menu) -> &'static [Row] {
     match menu {
         Menu::File => &[
-            Item {
-                label: "打开文件",
-                shortcut: "Ctrl+O",
-                action: Some(Action::OpenFile),
-            },
-            Item {
-                label: "打开文件夹…",
-                shortcut: "",
-                action: Some(Action::OpenFolder),
-            },
-            Item {
-                label: "",
-                shortcut: "",
-                action: None,
-            },
-            Item {
-                label: "保存",
-                shortcut: "Ctrl+S",
-                action: Some(Action::Save),
-            },
-            Item {
-                label: "另存为…",
-                shortcut: "Ctrl+Shift+S",
-                action: Some(Action::SaveAs),
-            },
-            Item {
-                label: "",
-                shortcut: "",
-                action: None,
-            },
-            Item {
-                label: "退出",
-                shortcut: "",
-                action: Some(Action::Exit),
-            },
+            Cmd(Command::NewDocument),
+            Cmd(Command::OpenFile),
+            Cmd(Command::OpenFolder),
+            Sep,
+            Cmd(Command::Save),
+            Cmd(Command::SaveAs),
+            Cmd(Command::Rename),
+            Sep,
+            Cmd(Command::Quit),
         ],
         Menu::Edit => &[
-            Item {
-                label: "撤销",
-                shortcut: "Ctrl+Z",
-                action: Some(Action::Undo),
-            },
-            Item {
-                label: "重做",
-                shortcut: "Ctrl+Shift+Z",
-                action: Some(Action::Redo),
-            },
-            Item {
-                label: "",
-                shortcut: "",
-                action: None,
-            },
-            Item {
-                label: "查找",
-                shortcut: "Ctrl+F",
-                action: Some(Action::Find),
-            },
-            Item {
-                label: "替换",
-                shortcut: "Ctrl+H",
-                action: Some(Action::Replace),
-            },
-            Item {
-                label: "",
-                shortcut: "",
-                action: None,
-            },
-            Item {
-                label: "粗体",
-                shortcut: "Ctrl+B",
-                action: Some(Action::Bold),
-            },
-            Item {
-                label: "斜体",
-                shortcut: "Ctrl+I",
-                action: Some(Action::Italic),
-            },
-            Item {
-                label: "链接",
-                shortcut: "Ctrl+K",
-                action: Some(Action::Link),
-            },
+            Cmd(Command::Undo),
+            Cmd(Command::Redo),
+            Sep,
+            Cmd(Command::Find),
+            Cmd(Command::Replace),
         ],
-        Menu::View => &[Item {
-            label: "切换预览 / 源码",
-            shortcut: "Ctrl+M",
-            action: Some(Action::ToggleMode),
-        }],
+        Menu::Format => &[Cmd(Command::Bold), Cmd(Command::Italic), Cmd(Command::Link)],
+        Menu::View => &[
+            PaletteRow,
+            Sep,
+            Cmd(Command::ToggleMode),
+            Cmd(Command::ToggleSidebar),
+            Sep,
+            Cmd(Command::ZoomIn),
+            Cmd(Command::ZoomOut),
+            Cmd(Command::ZoomReset),
+        ],
         Menu::Theme => &[
-            Item {
-                label: "设置…",
-                shortcut: "",
-                action: Some(Action::OpenSettings),
-            },
-            Item {
-                label: "主题工作台…",
-                shortcut: "",
-                action: Some(Action::OpenStudio),
-            },
-            Item {
-                label: "主题实验室（浏览器）…",
-                shortcut: "",
-                action: Some(Action::OpenThemeLab),
-            },
+            Cmd(Command::OpenSettings),
+            Cmd(Command::OpenStudio),
+            Cmd(Command::OpenThemeLab),
         ],
+        Menu::Help => &[Cmd(Command::Shortcuts), Cmd(Command::About)],
     }
 }
 
@@ -206,14 +147,14 @@ pub fn bar(open: Option<Menu>) -> Element<'static, Message> {
         .align_y(Alignment::Center)
         .padding(Padding {
             top: 0.0,
-            right: 6.0,
+            right: 10.0,
             bottom: 0.0,
             left: BAR_LEFT,
         })
         .style(|_| container::Style {
             background: Some(ui().toolbar.background.into()),
             border: Border {
-                color: ui().shell.border,
+                color: ui().toolbar.border,
                 width: 1.0,
                 radius: Radius::from(0.0),
             },
@@ -223,14 +164,22 @@ pub fn bar(open: Option<Menu>) -> Element<'static, Message> {
 }
 
 fn menu_button(menu: Menu, open: bool) -> Element<'static, Message> {
-    let button = button(text(menu.label()).size(11))
+    // Centre the label in the fixed-width cell; a button lays its content out
+    // from the top-left, so a full-width container does the centring.
+    let label = container(text(menu.label()).size(11))
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+    let button = button(label)
         .on_press(Message::ToggleMenu(menu))
         .width(Length::Fixed(ITEM_WIDTH))
         .padding(Padding {
-            top: 3.0,
-            right: 5.0,
+            // iced centres the line box, but CJK glyphs have no descenders and
+            // sit high inside it. One extra pixel at the top optically centres
+            // the ink in the 28px strip.
+            top: 5.0,
+            right: 4.0,
             bottom: 3.0,
-            left: 5.0,
+            left: 4.0,
         })
         .style(move |_theme, status| {
             let shell = ui().shell;
@@ -245,7 +194,7 @@ fn menu_button(menu: Menu, open: bool) -> Element<'static, Message> {
             };
             button::Style {
                 background,
-                text_color: if open { shell.text } else { shell.muted },
+                text_color: shell.text,
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 0.0,
@@ -261,16 +210,16 @@ fn menu_button(menu: Menu, open: bool) -> Element<'static, Message> {
 /// Build the drop-down card for an open menu.
 pub fn dropdown(menu: Menu) -> Element<'static, Message> {
     let mut list = column![].spacing(1).width(Length::Fill);
-    for item in items(menu) {
-        if item.action.is_some() {
-            list = list.push(item_row(item));
-        } else {
+    for row in rows(menu) {
+        if matches!(row, Row::Separator) {
             list = list.push(separator());
+        } else {
+            list = list.push(item_row(*row));
         }
     }
 
     container(list)
-        .width(Length::Fixed(224.0))
+        .width(Length::Fixed(CARD_WIDTH))
         .padding(4)
         .style(|_| container::Style {
             background: Some(ui().editor.card_bg.into()),
@@ -289,15 +238,28 @@ pub fn dropdown(menu: Menu) -> Element<'static, Message> {
         .into()
 }
 
-fn item_row(item: &Item) -> Element<'static, Message> {
-    let action = item.action.expect("only actionable items are rendered");
+fn item_row(row: Row) -> Element<'static, Message> {
+    let (label, shortcut) = match row {
+        Row::Command(command) => {
+            let meta = command::meta(command);
+            (meta.label, meta.shortcut)
+        }
+        Row::Palette => ("命令面板…", "Ctrl+Shift+P"),
+        Row::Separator => ("", ""),
+    };
+    let action = match row {
+        Row::Command(command) => Action::Command(command),
+        Row::Palette => Action::Palette,
+        Row::Separator => return separator(),
+    };
+
     button(
         row![
-            text(item.label)
+            text(label)
                 .size(11)
                 .color(ui().shell.text)
                 .width(Length::Fill),
-            text(item.shortcut).size(9).color(ui().shell.subtle),
+            text(shortcut).size(9).color(ui().shell.subtle),
         ]
         .spacing(16)
         .align_y(Alignment::Center),

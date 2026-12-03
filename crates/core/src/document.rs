@@ -79,10 +79,12 @@ impl Default for Document {
 }
 
 impl Document {
+    /// A blank untitled document. Opening the editor starts empty rather than
+    /// on a built-in sample page; `welcome_document` is still available for
+    /// demos and tests.
     #[must_use]
     pub fn new() -> Self {
-        let welcome = welcome_document();
-        Self::from_text(&welcome)
+        Self::empty()
     }
 
     #[must_use]
@@ -167,6 +169,12 @@ impl Document {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Point the document at a new location without touching its contents.
+    /// Used after the backing file was renamed on disk.
+    pub fn relocate(&mut self, path: impl Into<PathBuf>) {
+        self.path = Some(path.into());
     }
 
     #[must_use]

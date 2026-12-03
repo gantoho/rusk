@@ -89,6 +89,7 @@ dependencies = [
  "iced",
  "image",
  "rfd",
+ "serde",
  "serde_json",
  "theme",
  "tiny_http",

@@ -93,6 +93,13 @@ pub const FIND_MAX: usize = 500;
 /// Snapped to a whole pixel: the centering term `(available - MEASURE) * 0.5`
 /// lands on a half pixel for odd widths, and a half-pixel text origin blurs
 /// every glyph horizontally.
+/// Left inset for a card or rule nested in a quote. The rules live in the
+/// strip between the band and the text, so the card only has to clear the
+/// first few of them to keep its own text inside the box.
+fn quote_inset(depth: usize) -> f32 {
+    (depth as f32 * 6.0).min(8.0)
+}
+
 fn content_padding(width: f32) -> f32 {
     let metrics = ui().metrics;
     let base = metrics.content_padding_x;
@@ -289,6 +296,8 @@ pub enum Message {
     SaveAs,
     /// Open a file chosen by a dialog.
     Open,
+    /// Start an empty document.
+    NewDocument,
     /// Insert a newline, continuing a list or blockquote when appropriate.
     Enter,
     /// Add a table row or list item at the caret (Ctrl+Enter). Rendered blocks
@@ -384,6 +393,8 @@ struct ImageSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockVisual {
     Code,
+    /// A YAML front-matter card: metadata, not code, so it gets its own accent.
+    FrontMatter,
     Table,
     /// The thin horizontal separator under a table's header row.
     TableRule,
@@ -1041,7 +1052,8 @@ impl Projected {
 /// The background visual a block needs, if any.
 fn visual_for(block: &Block) -> Option<BlockVisual> {
     match &block.kind {
-        BlockKind::CodeBlock(_) | BlockKind::FrontMatter => Some(BlockVisual::Code),
+        BlockKind::CodeBlock(_) => Some(BlockVisual::Code),
+        BlockKind::FrontMatter => Some(BlockVisual::FrontMatter),
         // An HTML block is shown verbatim; frame it like a code card so it
         // reads as an object rather than as loose prose.
         BlockKind::Html => Some(BlockVisual::Code),
@@ -1328,6 +1340,66 @@ fn raw_line(source: &str, start: usize, end: usize, style: InlineStyle, atomic: 
     line
 }
 
+/// Build the rows of a YAML front-matter block. Keys, values and the `---`
+/// delimiter rows get separate tones, so the card reads as document metadata
+/// rather than as a code block.
+fn front_matter_lines(source: &str, starts: &[usize], start: usize, end: usize) -> Vec<Line> {
+    (start..=end)
+        .map(|line| {
+            let (line_start, content_end, _) = line_bounds(source, starts, line);
+            let raw = &source[line_start..content_end];
+            let body = raw.trim_start();
+            let body_start = line_start + raw.len() - body.len();
+            let mut out = Line::default();
+            let mut push = |from: usize, to: usize, tone: Tone| {
+                out.pieces.push(Piece {
+                    display: source[from..to].to_owned(),
+                    source: from..to,
+                    style: code_style(),
+                    tone,
+                    atomic: false,
+                });
+            };
+            if body_start > line_start {
+                push(line_start, body_start, Tone::Plain);
+            }
+            if body.is_empty() {
+                return out;
+            }
+            // Both YAML delimiters and comments are structure, not data.
+            if body == "---" || body == "..." || body.starts_with('#') {
+                push(body_start, content_end, Tone::CodeComment);
+                return out;
+            }
+            match yaml_key_end(body) {
+                Some(length) => {
+                    push(body_start, body_start + length, Tone::CodeKeyword);
+                    push(body_start + length, content_end, Tone::Plain);
+                }
+                None => push(body_start, content_end, Tone::Plain),
+            }
+            out
+        })
+        .collect()
+}
+
+/// The byte length of a plain `key:` opener at the start of `line`, colon
+/// included. Values that merely contain a colon (`url: https://…`) still
+/// report their leading key.
+fn yaml_key_end(line: &str) -> Option<usize> {
+    let colon = line.find(':')?;
+    let key = &line[..colon];
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(colon + 1)
+}
+
 /// Show one source line of a block verbatim, painting the inline styles and
 /// syntax markers on top. Used for the node that contains the caret.
 fn raw_block_line(block: &Block, source: &str, starts: &[usize], line: usize) -> Line {
@@ -1511,13 +1583,16 @@ fn block_display_lines(
         BlockKind::CodeBlock(_) => code_lines(block, source, starts, start, end, active),
         BlockKind::Table if block.table.is_some() => table_lines(block, count),
         BlockKind::Heading(_) => heading_lines(block, source, count, text_reveal),
-        // HTML and front matter are shown verbatim in a code card.
-        BlockKind::Html | BlockKind::FrontMatter => (start..=end)
+        // HTML is shown verbatim in a code card.
+        BlockKind::Html => (start..=end)
             .map(|line| {
                 let (line_start, content_end, _) = line_bounds(source, starts, line);
                 raw_line(source, line_start, content_end, code_style(), false)
             })
             .collect(),
+        // Front matter is YAML metadata, so its keys and delimiters are toned
+        // instead of being painted as one flat code run.
+        BlockKind::FrontMatter => front_matter_lines(source, starts, start, end),
         BlockKind::Image(info) => image_lines(info, count),
         BlockKind::Rule => Vec::new(),
         _ if block.quote_depth > 0 => quote_lines(block, source, count, text_reveal),
@@ -1607,13 +1682,14 @@ fn block_display_lines(
         }
     }
 
-    // A nested blockquote steps its text in one measure per extra level. The
-    // extra rule already marks the depth, but without the indent a depth-2
-    // quote sits at the same margin as the depth-1 quote above it and reads as
-    // a second block rather than as a nested one. Cards (code, tables, images)
-    // keep their own quote inset and are left alone.
+    // A nested blockquote steps its text in one space per extra level, the
+    // same measure the nesting rules step by. The extra rule already marks
+    // the depth, but without the indent a depth-2 quote sits at the same
+    // margin as the depth-1 quote above it and reads as a second block rather
+    // than as a nested one. Cards (code, tables, images) keep their own quote
+    // inset and are left alone.
     if block.quote_depth > 1 && matches!(block.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
-        let indent = "  ".repeat(block.quote_depth - 1);
+        let indent = " ".repeat(block.quote_depth - 1);
         for (offset, line) in lines.iter_mut().enumerate() {
             let anchor = starts
                 .get(start + offset)
@@ -3106,7 +3182,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 })
                 .max()
                 .unwrap_or(0);
-            let inset = (quote_depth as f32 * 6.0).min(8.0);
+            let inset = quote_inset(quote_depth);
             let text = label.text.clone();
             let font_size = (ui.font_size * 0.78).round();
             let chip_h = (lh - 8.0).max(15.0);
@@ -3132,7 +3208,12 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             .projected
             .blocks
             .iter()
-            .filter(|(_, _, visual)| matches!(visual, BlockVisual::Code | BlockVisual::Math))
+            .filter(|(_, _, visual)| {
+                matches!(
+                    visual,
+                    BlockVisual::Code | BlockVisual::FrontMatter | BlockVisual::Math
+                )
+            })
             .map(|(start, end, _)| (*start, *end))
             .collect();
         for (range, run) in &self.projected.runs {
@@ -3341,7 +3422,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         .max()
                         .unwrap_or(0)
                 };
-                let inset = (quote_depth as f32 * 6.0).min(8.0);
+                let inset = quote_inset(quote_depth);
                 let card_x = base_x + inset;
                 let card_width = (base_width - inset).max(0.0);
 
@@ -3351,6 +3432,29 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             renderer,
                             Rectangle::new(Point::new(card_x, y), Size::new(card_width, height)),
                             ui.editor.card_bg,
+                        );
+                    }
+                    BlockVisual::FrontMatter => {
+                        fill_card(
+                            renderer,
+                            Rectangle::new(Point::new(card_x, y), Size::new(card_width, height)),
+                            ui.editor.card_bg,
+                        );
+                        // Metadata is not code: a short accent stripe on the
+                        // left marks the card, while code cards stay unbranded.
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(card_x + 1.0, y + 6.0),
+                                    Size::new(2.5, (height - 12.0).max(1.0)),
+                                ),
+                                border: Border {
+                                    radius: Radius::from(1.5),
+                                    ..Border::default()
+                                },
+                                ..renderer::Quad::default()
+                            },
+                            ui.shell.accent,
                         );
                     }
                     BlockVisual::Table => {
@@ -3413,13 +3517,18 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             },
                             ui.editor.quote_bg,
                         );
-                        // One solid rule per nesting level, inset just enough to
-                        // stay inside the rounded corner. The text never paints
-                        // a bar glyph, so wrapped rows stay aligned with the
-                        // first row instead of hanging back to the page margin.
-                        let width = 2.5;
+                        // One thin rule per nesting level, spaced well apart so
+                        // two levels read as two rules instead of one thick bar.
+                        // Deeper rules fade a little, which keeps a nested quote
+                        // readable. The text never paints a bar glyph, so wrapped
+                        // rows stay aligned with the first row instead of
+                        // hanging back to the page margin.
+                        let width = 2.0;
+                        let pitch = 6.5;
                         for level in 0..depth.max(1) {
-                            let x = card_x + 1.0 + level as f32 * (width + 1.5);
+                            let x = card_x + 2.0 + level as f32 * pitch;
+                            let mut color = ui.editor.quote_bar;
+                            color.a *= 0.82_f32.powi(level as i32);
                             renderer.fill_quad(
                                 renderer::Quad {
                                     bounds: Rectangle::new(
@@ -3427,12 +3536,12 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                                         Size::new(width, (height - radius).max(1.0)),
                                     ),
                                     border: Border {
-                                        radius: Radius::from(1.5),
+                                        radius: Radius::from(width * 0.5),
                                         ..Border::default()
                                     },
                                     ..renderer::Quad::default()
                                 },
-                                ui.editor.quote_bar,
+                                color,
                             );
                         }
                     }
@@ -4144,6 +4253,11 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         }
                         Key::Character(c) if c.eq_ignore_ascii_case("o") => {
                             self.publish(shell, Message::Open);
+                            shell.capture_event();
+                            return;
+                        }
+                        Key::Character(c) if c.eq_ignore_ascii_case("n") => {
+                            self.publish(shell, Message::NewDocument);
                             shell.capture_event();
                             return;
                         }
@@ -5503,8 +5617,8 @@ mod tests {
     }
 
     #[test]
-    fn front_matter_renders_as_a_code_card() {
-        let source = "---\ntitle: x\n---\n\n# Hi\n";
+    fn front_matter_renders_as_a_metadata_card() {
+        let source = "---\ntitle: x\ntags: [a, b]\n---\n\n# Hi\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
         let text = projection.text();
@@ -5519,8 +5633,32 @@ mod tests {
             projection
                 .blocks
                 .iter()
+                .any(|&(_, _, visual)| visual == BlockVisual::FrontMatter),
+            "front matter draws its own card: {:?}",
+            projection.blocks
+        );
+        assert!(
+            !projection
+                .blocks
+                .iter()
                 .any(|&(_, _, visual)| visual == BlockVisual::Code),
-            "front matter draws a code card"
+            "front matter must not reuse the code card: {:?}",
+            projection.blocks
+        );
+        // Keys read like keywords, delimiters like comments.
+        assert!(
+            projection
+                .runs
+                .iter()
+                .any(|(_, run)| run.tone == Tone::CodeKeyword),
+            "front-matter keys are toned"
+        );
+        assert!(
+            projection
+                .runs
+                .iter()
+                .any(|(_, run)| run.tone == Tone::CodeComment),
+            "front-matter delimiters are toned"
         );
     }
 
@@ -5907,7 +6045,8 @@ mod tests {
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
         let lines: Vec<&str> = projection.text().lines().collect();
-        assert_eq!(lines, ["outer", "  inner", "    deepest"]);
+        // One space per level, matching the spacing of the nesting rules.
+        assert_eq!(lines, ["outer", " inner", "  deepest"]);
     }
 
     #[test]
