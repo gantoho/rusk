@@ -11,7 +11,7 @@ use core::Document;
 use core::markdown::OutlineItem;
 
 use crate::app::Message;
-use crate::theme_ui::ui;
+use crate::theme_ui::{self, ui};
 
 /// Which list the sidebar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,13 +74,18 @@ impl Sidebar {
             SidebarTab::Files => self.files_panel(doc),
             SidebarTab::Outline => outline_items(doc, outline),
         };
-        let tree = container(scrollable(content).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(ui().tree.background.into()),
-                ..Default::default()
-            });
+        let tree = container(
+            scrollable(content)
+                .height(Length::Fill)
+                .direction(theme_ui::thin_scrollbar())
+                .style(theme_ui::scrollbar_style),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(ui().tree.background.into()),
+            ..Default::default()
+        });
         body = body.push(tree);
 
         let sidebar = ui().sidebar;

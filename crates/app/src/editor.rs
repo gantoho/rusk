@@ -240,6 +240,27 @@ fn caret_span(
     }
 }
 
+/// The window-space rectangle of the caret, so the input method can place its
+/// candidate window next to it. The engine's coordinates are shifted the same
+/// way [`Widget::draw`] shifts its text.
+fn caret_rect(bounds: Rectangle, state: &State) -> Rectangle {
+    let padding = content_padding(bounds.width);
+    let origin = Point::new(
+        bounds.x + padding,
+        bounds.y + ui().metrics.content_padding_top - state.scroll,
+    );
+    let (x, y) = match state.engine.selection() {
+        editor::Selection::Caret(position) => (position.x, position.y),
+        editor::Selection::Range(rectangles) => rectangles
+            .last()
+            .map_or((0.0, 0.0), |rect| (rect.x, rect.y)),
+    };
+    Rectangle::new(
+        Point::new(origin.x + x, origin.y + y),
+        Size::new(1.0, line_height_px()),
+    )
+}
+
 /// A message produced by the editor, to be applied to the `Document`.
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -2709,7 +2730,8 @@ struct State {
     layout_width: f32,
     layout_height: f32,
     focused: bool,
-    ime_requested: bool,
+    /// The IME composition preview, drawn by the runtime over the caret.
+    preedit: Option<(String, Option<Range<usize>>)>,
     dragging: bool,
     drag_anchor: usize,
     /// Vertical scroll offset, in logical pixels.
@@ -2778,7 +2800,7 @@ impl State {
             engine: TextEngine::with_text(""),
             text: String::new(),
             focused: true,
-            ime_requested: false,
+            preedit: None,
             dragging: false,
             drag_anchor: 0,
             scroll: 0.0,
@@ -3794,20 +3816,29 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
 
-        // Enable the input method once, so IME composition works before the
-        // first click. Suppressed while the find input owns the keyboard.
-        if state.focused && !state.ime_requested && !self.find_keys.get() {
-            shell.request_input_method(&InputMethod::<String>::Enabled {
-                cursor: Rectangle {
-                    x: bounds.x,
-                    y: bounds.y,
-                    width: 1.0,
-                    height: line_height_px(),
-                },
-                purpose: Purpose::Normal,
-                preedit: None,
-            });
-            state.ime_requested = true;
+        // The runtime only honours an input method request during a redraw, so
+        // the request has to be made here; one made while handling a click or a
+        // key press is silently dropped. Sent every frame while focused so the
+        // candidate window follows the caret, together with any composition
+        // preview the runtime should draw over it.
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            if self.find_keys.get() {
+                // The find bar owns the keyboard and drives the IME itself.
+            } else if state.focused {
+                shell.request_input_method(&InputMethod::<String>::Enabled {
+                    cursor: caret_rect(bounds, state),
+                    purpose: Purpose::Normal,
+                    preedit: state.preedit.as_ref().map(|(content, selection)| {
+                        input_method::Preedit {
+                            content: content.clone(),
+                            selection: selection.clone(),
+                            text_size: Some(Pixels(ui().font_size)),
+                        }
+                    }),
+                });
+            } else {
+                shell.request_input_method(&InputMethod::<String>::Disabled);
+            }
         }
 
         // Ctrl+wheel zooms the type, so the wheel needs the modifier state,
@@ -3901,16 +3932,6 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             Selection::new(hit.source.start, hit.source.end)
                         };
                         self.publish(shell, Message::Select(selection));
-                        shell.request_input_method(&InputMethod::<String>::Enabled {
-                            cursor: Rectangle {
-                                x: bounds.x + point.x,
-                                y: bounds.y + point.y,
-                                width: 1.0,
-                                height: line_height_px(),
-                            },
-                            purpose: Purpose::Normal,
-                            preedit: None,
-                        });
                         shell.capture_event();
                         return;
                     }
@@ -3962,16 +3983,6 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     state.dragging = true;
                     state.drag_anchor = byte;
                     self.publish(shell, Message::Select(Selection::caret(byte)));
-                    shell.request_input_method(&InputMethod::<String>::Enabled {
-                        cursor: Rectangle {
-                            x: bounds.x + point.x,
-                            y: bounds.y + point.y,
-                            width: 1.0,
-                            height: line_height_px(),
-                        },
-                        purpose: Purpose::Normal,
-                        preedit: None,
-                    });
                     shell.capture_event();
                 }
             }
@@ -4189,13 +4200,26 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             }
             Event::Window(window::Event::Unfocused) => {
                 state.focused = false;
+                state.preedit = None;
+            }
+            Event::InputMethod(input_method::Event::Preedit(content, selection)) => {
+                if state.focused && !self.find_keys.get() {
+                    state.preedit =
+                        (!content.is_empty()).then(|| (content.clone(), selection.clone()));
+                    shell.request_redraw();
+                }
             }
             Event::InputMethod(input_method::Event::Commit(text))
                 if state.focused && !self.find_keys.get() && !text.is_empty() =>
             {
+                state.preedit = None;
                 state.follow_caret = true;
                 self.edit_insert(shell, text);
                 shell.capture_event();
+            }
+            Event::InputMethod(input_method::Event::Closed) => {
+                state.preedit = None;
+                shell.request_redraw();
             }
             _ => {}
         }
