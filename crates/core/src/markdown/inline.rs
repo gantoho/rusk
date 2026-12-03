@@ -221,6 +221,7 @@ impl InlineCollector {
         if inner_start > inner_end || !raw.starts_with('$') {
             return;
         }
+        let inner = &source[inner_start..inner_end];
         self.push_token(InlineToken {
             text: text.to_owned(),
             source: inner_start..inner_end,
@@ -229,8 +230,10 @@ impl InlineCollector {
                 ..self.style()
             },
             kind: TokenKind::Math,
+            // Math bodies are literal LaTeX: when the event text matches the
+            // source bytes the caret can map into them and edit in place.
+            atomic: text != inner,
             url: None,
-            atomic: true,
         });
         if range.start < inner_start {
             self.markers.push(InlineMarker {

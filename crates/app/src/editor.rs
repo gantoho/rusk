@@ -17,8 +17,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use core::markdown::{
-    Alignment, Block, BlockKind, ImageInfo, InlineStyle, ListKind, ListMarker, ParsedDocument,
-    PrefixKind,
+    Alignment, Block, BlockKind, CodeBlockInfo, ImageInfo, InlineStyle, ListKind, ListMarker,
+    ParsedDocument, PrefixKind, TokenKind,
 };
 use core::nodes::{EchoStrategy, line_of, line_starts, segment};
 use core::projection::project;
@@ -309,6 +309,33 @@ pub struct Projected {
     line_map: Vec<usize>,
     /// Bitmap images resolved against the document's folder.
     images: Vec<ImageSpec>,
+    /// Language tags of rendered fenced code blocks, drawn as a small badge at
+    /// the card's top-left instead of as a text run on the hidden fence row.
+    code_labels: Vec<CodeLabel>,
+    /// Display lines that are the bare closing fence of a fenced code block.
+    /// The card stops just before them so the empty fence row does not read as
+    /// a trailing blank line inside the block.
+    card_fences: Vec<usize>,
+}
+
+/// A fenced code block's language tag.
+#[derive(Clone, Debug)]
+pub struct CodeLabel {
+    /// Display line span of the code card (the same span as its `Code` visual).
+    pub from: usize,
+    pub to: usize,
+    /// The non-empty language name, or empty for a block without one.
+    pub text: String,
+    /// True when the block has no language. Such a block shows no badge at
+    /// all; the blank opener row is trimmed to a normal padding.
+    pub hint: bool,
+    /// Source bytes of the name, or the insertion point after the opening
+    /// fence when there is none.
+    pub source: Range<usize>,
+    /// Whether the caret sits on the fence line, where the raw fence is echoed
+    /// so the language can be edited. The badge is hidden then: the fence text
+    /// itself is the editable language.
+    pub editing: bool,
 }
 
 /// A resolvable local image block, addressed by display lines.
@@ -331,9 +358,15 @@ enum BlockVisual {
     /// The thin horizontal separator under a table's header row.
     TableRule,
     Rule,
-    Quote,
+    /// A blockquote background band; the payload is the nesting depth, used to
+    /// draw one left rule per level.
+    Quote(usize),
     /// A heading level marker: a left accent bar whose colour steps with H1-H6.
     Heading(u8),
+    /// The underline row of a setext heading, drawn as a hairline.
+    HeadingUnderline(u8),
+    /// A display-math block (`$$ … $$`), framed like a code card.
+    Math,
     /// A rendered bitmap; the payload indexes [`Projected::images`].
     Image(usize),
 }
@@ -458,19 +491,18 @@ impl Projected {
                     // the raw definition must be visible so it can be edited.
                     if is_link_definition(&source[line_start..content_end]) && line != caret_line {
                         Line::default()
-                    } else if let Some(depth) = quote_only_depth(&source[line_start..content_end]) {
+                    } else if quote_only_depth(&source[line_start..content_end]).is_some() {
                         // A line that is only quote markers (`> `) belongs to no
-                        // block, but it is still inside the quote: render its
-                        // bar instead of leaking the raw marker.
+                        // block, but it is still inside the quote: the band and
+                        // left rules are drawn as block visuals. One blank
+                        // placeholder keeps the line addressable for the caret
+                        // without painting a stray bar glyph in the text.
                         let mut line = Line::default();
-                        // The bar consumes the markers of this line, so a caret
-                        // on any of them resolves past the bar instead of
-                        // sitting before it.
                         line.pieces.push(Piece {
-                            display: "│ ".repeat(depth),
+                            display: " ".to_owned(),
                             source: line_start..content_end,
                             style: InlineStyle::default(),
-                            tone: Tone::QuoteBar,
+                            tone: Tone::QuoteMark,
                             atomic: true,
                         });
                         line
@@ -498,38 +530,77 @@ impl Projected {
         // nodes echoed as raw source lose their decoration; structured nodes
         // keep it even when active.
         let mut blocks: Vec<(usize, usize, BlockVisual)> = Vec::new();
+        let mut code_labels: Vec<CodeLabel> = Vec::new();
+        let mut card_fences: Vec<usize> = Vec::new();
         for (index, block) in parsed.blocks.iter().enumerate() {
             let node = &node_map.nodes[index];
             if active_node == Some(index) && node.strategy == EchoStrategy::Source {
                 continue;
             }
-            if let Some(visual) = visual_for(block) {
-                // A fenced code block's closing fence is structure, not content:
-                // the card must stop at the last content line so it never shows a
-                // blank row the source does not have. Indented code and front
-                // matter have no closing fence and keep their full span.
-                let end_line = if matches!(&block.kind, BlockKind::CodeBlock(_)) {
-                    block
-                        .prefix
-                        .iter()
-                        .filter(|prefix| {
-                            prefix.kind == PrefixKind::Fence
-                                && prefix.range.start > block.range.start
-                        })
-                        .map(|prefix| line_of(source_line_starts, prefix.range.start))
-                        .min()
-                        .map_or(node.end_line, |closing| closing.saturating_sub(1))
-                        .max(node.start_line)
-                } else {
-                    node.end_line
-                };
+            let visual = visual_for(block)
+                .or_else(|| is_math_block(block, source).then_some(BlockVisual::Math));
+            // A nested block (code card, table, rule) still belongs to its
+            // quote: lay the band down first so the card paints on top of it
+            // and the quote never looks cut in two.
+            if block.quote_depth > 0 && visual != Some(BlockVisual::Quote(block.quote_depth)) {
+                blocks.push((
+                    line_map[node.start_line],
+                    line_map[node.end_line],
+                    BlockVisual::Quote(block.quote_depth),
+                ));
+            }
+            if let Some(visual) = visual {
+                // The stored span covers the whole fence, closing line
+                // included, so labels and hit-testing keep one row per source
+                // line. The renderer crops the blank closing row (see
+                // `card_fences`); the opener row stays as header padding.
                 let start = line_map[node.start_line];
-                let end = line_map[end_line];
+                let end = line_map[node.end_line];
                 blocks.push((start, end, visual));
+                if visual == BlockVisual::Code
+                    && let BlockKind::CodeBlock(info) = &block.kind
+                    && info.fenced
+                {
+                    let (text, hint, source_range) = code_label_info(block, source, info);
+                    let active = active_node == Some(index);
+                    // Only a caret inside the language bytes (or on the bare
+                    // fence of an untagged block) turns the header row into
+                    // editable text. Merely starting a document on a code block
+                    // must not expose the language as source.
+                    let editing = active
+                        && if hint {
+                            selection.head == source_range.start
+                        } else {
+                            source_range.start <= selection.head
+                                && selection.head <= source_range.end
+                        };
+                    code_labels.push(CodeLabel {
+                        from: start,
+                        to: end,
+                        text,
+                        hint,
+                        source: source_range,
+                        editing,
+                    });
+                    if let Some(line) = closing_fence_line(block, source_line_starts)
+                        && line_map[line] > start
+                    {
+                        card_fences.push(line_map[line]);
+                    }
+                }
                 // The delimiter row is drawn as a crisp hairline instead of a
                 // row of `─` glyphs, which never align across fonts.
                 if visual == BlockVisual::Table && start < end {
                     blocks.push((start + 1, start + 1, BlockVisual::TableRule));
+                }
+                // A setext underline is a second source line that renders as a
+                // blank row. Draw it as a hairline in its own row so the gap
+                // reads as part of the heading instead of as an empty line.
+                if let BlockKind::Heading(level) = &block.kind
+                    && let Some(line) = setext_underline(block, source_line_starts)
+                {
+                    let display = line_map[line];
+                    blocks.push((display, display, BlockVisual::HeadingUnderline(*level)));
                 }
             }
         }
@@ -547,12 +618,42 @@ impl Projected {
                 continue;
             }
             let display = line_map[line];
+            let depth = quote_only_depth(text_line).unwrap_or(0);
             let covered = blocks.iter().any(|&(from, to, visual)| {
-                visual == BlockVisual::Quote && from <= display && display <= to
+                visual == BlockVisual::Quote(depth) && from <= display && display <= to
             });
             if !covered {
-                blocks.push((display, display, BlockVisual::Quote));
+                blocks.push((display, display, BlockVisual::Quote(depth)));
             }
+        }
+
+        // Quote bands are a single shape per contiguous nested run. Without
+        // merging, every paragraph and every blank `>` line contributes its own
+        // rounded rectangle, so the left edge looks scalloped (and a card in
+        // between cuts the band in half). Merge touching runs of the same depth
+        // and paint them before every other decoration.
+        let mut quotes: Vec<(usize, usize, usize)> = blocks
+            .iter()
+            .filter_map(|&(from, to, visual)| match visual {
+                BlockVisual::Quote(depth) => Some((from, to, depth)),
+                _ => None,
+            })
+            .collect();
+        quotes.sort_unstable();
+        let mut merged: Vec<(usize, usize, usize)> = Vec::new();
+        for (from, to, depth) in quotes {
+            if let Some(last) = merged.last_mut()
+                && last.2 == depth
+                && from <= last.1 + 1
+            {
+                last.1 = last.1.max(to);
+            } else {
+                merged.push((from, to, depth));
+            }
+        }
+        blocks.retain(|&(_, _, visual)| !matches!(visual, BlockVisual::Quote(_)));
+        for (from, to, depth) in merged.into_iter().rev() {
+            blocks.insert(0, (from, to, BlockVisual::Quote(depth)));
         }
 
         // Painterly visuals above the caption line reserved for each bitmap.
@@ -571,6 +672,8 @@ impl Projected {
             #[cfg(test)]
             line_map,
             images,
+            code_labels,
+            card_fences,
         }
     }
 
@@ -604,6 +707,8 @@ impl Projected {
             #[cfg(test)]
             line_map,
             images: Vec::new(),
+            code_labels: Vec::new(),
+            card_fences: Vec::new(),
         }
     }
 
@@ -611,6 +716,30 @@ impl Projected {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The display text of one line, without its trailing newline.
+    #[must_use]
+    pub fn line(&self, index: usize) -> &str {
+        let start = self.line_starts.get(index).copied().unwrap_or(0);
+        let end = self
+            .line_starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        self.text
+            .get(start..end)
+            .unwrap_or("")
+            .trim_end_matches('\n')
+    }
+
+    /// Whether the code card spanning these display lines shows no language
+    /// badge, so its opener row is nothing but blank padding.
+    #[must_use]
+    fn code_card_is_headerless(&self, from: usize, to: usize) -> bool {
+        self.code_labels
+            .iter()
+            .any(|label| label.from == from && label.to == to && label.hint && !label.editing)
     }
 
     /// Every invariant a projection of `source` must satisfy.
@@ -883,12 +1012,89 @@ impl Projected {
 fn visual_for(block: &Block) -> Option<BlockVisual> {
     match &block.kind {
         BlockKind::CodeBlock(_) | BlockKind::FrontMatter => Some(BlockVisual::Code),
+        // An HTML block is shown verbatim; frame it like a code card so it
+        // reads as an object rather than as loose prose.
+        BlockKind::Html => Some(BlockVisual::Code),
         BlockKind::Table => Some(BlockVisual::Table),
         BlockKind::Rule => Some(BlockVisual::Rule),
-        _ if block.quote_depth > 0 => Some(BlockVisual::Quote),
+        _ if block.quote_depth > 0 => Some(BlockVisual::Quote(block.quote_depth)),
         BlockKind::Heading(level) => Some(BlockVisual::Heading(*level)),
         _ => None,
     }
+}
+
+/// The language name of a fenced code block and the source bytes that hold it
+/// (or the insertion point after the opening fence when there is none).
+fn code_label_info(
+    block: &Block,
+    source: &str,
+    info: &CodeBlockInfo,
+) -> (String, bool, Range<usize>) {
+    // The opener may sit inside a blockquote, so its physical line starts
+    // before any `> ` markers. Locate the fence run on that line instead of
+    // trusting the block range to start at the backticks.
+    let line_start = source[..block.range.start.min(source.len())]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |offset| line_start + offset);
+    let opener = &source[line_start..line_end];
+    let fence_offset = opener.find(['`', '~']).unwrap_or(0);
+    let fence_len = opener[fence_offset..]
+        .chars()
+        .take_while(|c| *c == '`' || *c == '~')
+        .count();
+    let info_start = line_start + fence_offset + fence_len;
+    let language = info.language.as_deref().map(str::trim).unwrap_or("");
+    if language.is_empty() {
+        let at = info_start.min(source.len());
+        return (String::new(), true, at..at);
+    }
+    let start = opener[fence_offset + fence_len..]
+        .find(language)
+        .map_or(info_start, |offset| info_start + offset)
+        .min(source.len());
+    let end = (start + language.len()).min(source.len());
+    (language.to_owned(), false, start..end)
+}
+
+/// Whether a paragraph is really a display-math block (`$$` on its own lines).
+/// pulldown reports display math as an inline event, so the paragraph around it
+/// must be recognized by its single math token and its `$$` delimiters.
+fn is_math_block(block: &Block, source: &str) -> bool {
+    matches!(block.kind, BlockKind::Paragraph)
+        && block.quote_depth == 0
+        && block.list_marker.is_none()
+        && block.tokens.len() == 1
+        && block.tokens[0].kind == TokenKind::Math
+        && source
+            .get(block.content.clone())
+            .is_some_and(|raw| raw.trim().starts_with("$$"))
+}
+
+/// The source line holding a setext heading's underline, if this is one.
+fn setext_underline(block: &Block, starts: &[usize]) -> Option<usize> {
+    block
+        .prefix
+        .iter()
+        .filter(|prefix| prefix.kind == PrefixKind::HeadingUnderline)
+        .map(|prefix| line_of(starts, prefix.range.start))
+        .find(|&line| line > line_of(starts, block.range.start))
+}
+
+/// The source line of a fenced code block's closing fence, if it is closed.
+/// The fence is recorded as a prefix on the block, so the closing one is the
+/// fence prefix past the opener line.
+fn closing_fence_line(block: &Block, starts: &[usize]) -> Option<usize> {
+    let opener = line_of(starts, block.range.start);
+    block
+        .prefix
+        .iter()
+        .filter(|prefix| prefix.kind == PrefixKind::Fence)
+        .map(|prefix| line_of(starts, prefix.range.start))
+        .filter(|&line| line > opener)
+        .max()
 }
 
 /// A semantic tint applied on top of the inline style, used purely for the
@@ -898,10 +1104,21 @@ enum Tone {
     #[default]
     Plain,
     Heading(u8),
+    /// A heading line drawn by the renderer at its own size. The engine still
+    /// lays the line out (so wrapping and hit-testing stay exact) but paints
+    /// nothing for it.
+    HeadingScaled(u8),
     Bullet,
-    QuoteBar,
-    TableHeader,
-    CodeLang,
+    /// A structural placeholder for a quote-only line: it consumes the `>`
+    /// bytes for caret mapping but paints no glyph (the band and rules are
+    /// block visuals).
+    QuoteMark,
+    TableHeader {
+        /// The header row contains double-width characters. Its bold fallback
+        /// face has a wider advance than two ASCII cells, so the bold weight is
+        /// dropped to keep the monospace grid aligned.
+        wide: bool,
+    },
     /// A fenced-code token class (comment, keyword, string, number).
     CodeComment,
     CodeKeyword,
@@ -1227,12 +1444,13 @@ fn push_atomic(line: &mut Line, text: &str, source: std::ops::Range<usize>) {
 /// Nodes are the unit of the live preview and each has an [`EchoStrategy`]:
 ///
 /// - `Source`: the node under the caret is shown as its raw source. Used when
-///   the block *is* the markdown node (heading, HTML block, rule, image). Its
+///   the block *is* the markdown node (HTML block, rule, image). Its
 ///   decoration is suppressed, so `---` never appears together with a drawn
 ///   rule.
-/// - `Content`: structure stays rendered (`•`, `│`) and only the inline node
-///   under the caret reveals its markers. Paragraphs use this so a `**bold**`
-///   elsewhere on the line stays hidden while the caret is on plain text.
+/// - `Content`: structure stays rendered (`•`, quote band, heading face) and only the
+///   inline node under the caret reveals its markers. Paragraphs and headings
+///   use this so a `**bold**` elsewhere on the line stays hidden while the
+///   caret is on plain text.
 /// - `Rendered`: structured nodes (code, tables, front matter) always render;
 ///   they are never replaced by raw markup.
 fn block_display_lines(
@@ -1260,15 +1478,8 @@ fn block_display_lines(
         Selection::caret(usize::MAX)
     };
     let mut lines = match &block.kind {
-        BlockKind::CodeBlock(_) => code_lines(block, source, starts, start, end),
+        BlockKind::CodeBlock(_) => code_lines(block, source, starts, start, end, active),
         BlockKind::Table if block.table.is_some() => table_lines(block, count),
-        // A heading inside a quote is built by the heading path, which does not
-        // add the quote bar; do it here so the quote structure stays visible.
-        BlockKind::Heading(_) if block.quote_depth > 0 => {
-            let mut lines = heading_lines(block, source, count, text_reveal);
-            push_quote_bar(&mut lines, block.quote_depth, source, starts, start);
-            lines
-        }
         BlockKind::Heading(_) => heading_lines(block, source, count, text_reveal),
         // HTML and front matter are shown verbatim in a code card.
         BlockKind::Html | BlockKind::FrontMatter => (start..=end)
@@ -1279,7 +1490,7 @@ fn block_display_lines(
             .collect(),
         BlockKind::Image(info) => image_lines(info, count),
         BlockKind::Rule => Vec::new(),
-        _ if block.quote_depth > 0 => quote_lines(block, source, count, text_reveal, starts, start),
+        _ if block.quote_depth > 0 => quote_lines(block, source, count, text_reveal),
         _ => paragraph_lines(block, source, count, text_reveal),
     };
 
@@ -1293,7 +1504,7 @@ fn block_display_lines(
     {
         for line in &mut lines {
             for piece in &mut line.pieces {
-                if !matches!(piece.tone, Tone::QuoteBar | Tone::Bullet | Tone::Task) {
+                if !matches!(piece.tone, Tone::Bullet | Tone::Task) {
                     piece.style.strikethrough = true;
                 }
             }
@@ -1302,15 +1513,15 @@ fn block_display_lines(
 
     if let Some(marker) = &block.list_marker {
         if let Some(first) = lines.first_mut() {
-            // The bullet follows the quote bar (`│ • item`), never precedes it.
-            let at = prefix_len(first);
+            // Quote nesting is drawn as a block visual, so the bullet is simply
+            // the first piece of the line.
             // The marker plus any indentation before it is structure: a caret
             // on any of those bytes belongs to the content after the prefix.
             let (line_start, line_end, _) = line_bounds(source, starts, start);
             let item_start = (line_start + quote_prefix_len(&source[line_start..line_end]))
                 .min(marker.source.start);
             first.pieces.insert(
-                at,
+                0,
                 Piece {
                     display: list_prefix(marker, block.list_depth),
                     source: item_start..marker.source.end,
@@ -1329,7 +1540,6 @@ fn block_display_lines(
         // `• `), not a fixed two spaces per level.
         let indent = " ".repeat(list_prefix(marker, block.list_depth).chars().count());
         for (offset, line) in lines.iter_mut().enumerate().skip(1) {
-            let at = prefix_len(line).min(line.pieces.len());
             // Each continuation indent maps to its own source line, so the
             // mapping stays monotonic and vertical movement can cross lines.
             let anchor = starts
@@ -1337,7 +1547,7 @@ fn block_display_lines(
                 .copied()
                 .unwrap_or(block.range.start);
             line.pieces.insert(
-                at,
+                0,
                 Piece {
                     display: indent.clone(),
                     source: anchor..anchor,
@@ -1354,9 +1564,8 @@ fn block_display_lines(
         // A continuation block inside a list keeps the list's indentation.
         let indent = "  ".repeat(block.list_depth.saturating_sub(1));
         if let Some(first) = lines.first_mut() {
-            let at = prefix_len(first).min(first.pieces.len());
             first.pieces.insert(
-                at,
+                0,
                 Piece {
                     display: indent,
                     source: block.range.start..block.range.start,
@@ -1368,55 +1577,55 @@ fn block_display_lines(
         }
     }
 
+    // A nested blockquote steps its text in one measure per extra level. The
+    // extra rule already marks the depth, but without the indent a depth-2
+    // quote sits at the same margin as the depth-1 quote above it and reads as
+    // a second block rather than as a nested one. Cards (code, tables, images)
+    // keep their own quote inset and are left alone.
+    if block.quote_depth > 1 && matches!(block.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
+        let indent = "  ".repeat(block.quote_depth - 1);
+        for (offset, line) in lines.iter_mut().enumerate() {
+            let anchor = starts
+                .get(start + offset)
+                .copied()
+                .unwrap_or(block.range.start);
+            line.pieces.insert(
+                0,
+                Piece {
+                    display: indent.clone(),
+                    source: anchor..anchor,
+                    style: InlineStyle::default(),
+                    tone: Tone::Plain,
+                    atomic: true,
+                },
+            );
+        }
+    }
+
     fit_lines(lines, count)
 }
 
-/// The number of leading pieces that belong to the rendered block prefix
-/// (currently the quote bars).
-fn prefix_len(line: &Line) -> usize {
-    line.pieces
-        .iter()
-        .take_while(|piece| piece.tone == Tone::QuoteBar)
-        .count()
-}
-
-/// Insert the rendered quote bar at the start of every line.
-///
-/// Each bar maps to *its own* source line, never to the block's first line:
-/// a shared anchor would make `display_to_source` run backwards on continuation
-/// lines, so moving the caret down into a later bar would map back to the first
-/// line and the layout would snap it back (the caret appears stuck).
-fn push_quote_bar(
-    lines: &mut [Line],
-    depth: usize,
-    source: &str,
-    starts: &[usize],
-    first_line: usize,
-) {
-    let bar = "│ ".repeat(depth.max(1));
-    for (offset, line) in lines.iter_mut().enumerate() {
-        let start = starts
-            .get(first_line + offset)
-            .copied()
-            .unwrap_or(source.len());
-        let end = starts
-            .get(first_line + offset + 1)
-            .copied()
-            .unwrap_or(source.len());
-        let anchor = start + quote_prefix_len(&source[start..end]);
-        line.pieces.insert(
-            0,
-            Piece {
-                display: bar.clone(),
-                // The bar consumes the `>` markers of its own line: a caret
-                // anywhere in them resolves to the content after the bar.
-                source: start..anchor,
-                style: InlineStyle::default(),
-                tone: Tone::QuoteBar,
-                atomic: true,
-            },
-        );
+/// The byte offset just past exactly `depth` leading blockquote markers of a
+/// line. Used for code content, where a `>` that belongs to the code must not
+/// be mistaken for another quote level.
+fn quote_prefix_bytes(line: &str, depth: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    for _ in 0..depth {
+        let mut cursor = index;
+        while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'>' {
+            break;
+        }
+        cursor += 1;
+        if cursor < bytes.len() && bytes[cursor] == b' ' {
+            cursor += 1;
+        }
+        index = cursor;
     }
+    index
 }
 
 /// The byte offset just past the leading blockquote markers of a line.
@@ -1448,9 +1657,10 @@ fn paragraph_lines(block: &Block, source: &str, count: usize, reveal: Selection)
 
 fn heading_lines(block: &Block, source: &str, count: usize, reveal: Selection) -> Vec<Line> {
     let level = block.heading_level().unwrap_or(1);
-    // Headings render with their `#` run hidden unless the node is `Content`
-    // (a heading inside a list item or quote) and currently edited, in which
-    // case the caller passes the real selection so inline markers can be seen.
+    // Headings render with their `#` run hidden unless the node is active
+    // (`Content`), in which case the caller passes the real selection so the
+    // marker and any inline markers under the caret can be seen. The heading
+    // face, colour and accent bar stay on while editing.
     let projection = project(block, source, reveal);
     let mut lines = projection_lines(&projection);
     for line in &mut lines {
@@ -1465,21 +1675,18 @@ fn heading_lines(block: &Block, source: &str, count: usize, reveal: Selection) -
     fit_lines(lines, count)
 }
 
-fn quote_lines(
-    block: &Block,
-    source: &str,
-    count: usize,
-    reveal: Selection,
-    starts: &[usize],
-    first_line: usize,
-) -> Vec<Line> {
+fn quote_lines(block: &Block, source: &str, count: usize, reveal: Selection) -> Vec<Line> {
     let projection = project(block, source, reveal);
-    let mut lines = fit_lines(projection_lines(&projection), count);
-    push_quote_bar(&mut lines, block.quote_depth, source, starts, first_line);
-    lines
+    // The quote band, left rules and padding are block visuals; the text itself
+    // stays flush with the content column so wrapped rows align with the first
+    // row instead of hanging back to the page margin.
+    fit_lines(projection_lines(&projection), count)
 }
 
 fn image_lines(info: &ImageInfo, count: usize) -> Vec<Line> {
+    // The bitmap sits on the reserved rows above; this row is the image's own
+    // source line, kept as a quiet caption so the block can still be clicked
+    // and edited without showing `![alt](url)` next to the rendered picture.
     let label = if info.alt.trim().is_empty() {
         info.url.clone()
     } else {
@@ -1487,7 +1694,7 @@ fn image_lines(info: &ImageInfo, count: usize) -> Vec<Line> {
     };
     let mut line = Line::default();
     line.pieces.push(Piece {
-        display: format!("[image] {label}"),
+        display: label,
         source: info.source.clone(),
         style: image_style(),
         tone: Tone::Plain,
@@ -1556,6 +1763,7 @@ fn code_lines(
     starts: &[usize],
     start: usize,
     end: usize,
+    active: Option<Selection>,
 ) -> Vec<Line> {
     // The scanner keeps state across lines, so it has to see the content lines
     // in order; fence lines are skipped and never feed it.
@@ -1565,7 +1773,42 @@ fn code_lines(
     };
     let mut highlighter = crate::highlight::Highlighter::new(language);
 
-    let mut lines: Vec<Line> = (start..=end)
+    // The fence line carries the language, which is the only editable fence
+    // data. It stays hidden except while the caret is inside the language bytes
+    // (or on the bare fence of an untagged block): then the opener row echoes
+    // just the language name so it edits like ordinary text.
+    let caret_line = active.map(|selection| line_of(starts, selection.head.min(source.len())));
+    let label = match &block.kind {
+        BlockKind::CodeBlock(info) => Some(code_label_info(block, source, info)),
+        _ => None,
+    };
+    let fence_edited = active.is_some_and(|selection| {
+        let head = selection.head.min(source.len());
+        match &label {
+            Some((text, true, range)) => !text.is_empty() || head == range.start,
+            Some((_, false, range)) => range.start <= head && head <= range.end,
+            None => false,
+        }
+    });
+    // CommonMark strips up to the opening fence's indentation from every
+    // content line. Without it a fenced block nested in a list stays shifted
+    // right inside its card. Indented blocks have no fence; their content is
+    // defined as the line minus exactly four structural spaces.
+    let fenced = matches!(&block.kind, BlockKind::CodeBlock(info) if info.fenced);
+    let fence_indent = if fenced {
+        let (opener_start, opener_end, _) = line_bounds(source, starts, start);
+        let anchor = (opener_start
+            + quote_prefix_bytes(&source[opener_start..opener_end], block.quote_depth))
+        .min(opener_end);
+        source[anchor..opener_end]
+            .bytes()
+            .take_while(|byte| *byte == b' ')
+            .count()
+    } else {
+        4
+    };
+
+    let lines: Vec<Line> = (start..=end)
         .map(|line| {
             let (line_start, content_end, _) = line_bounds(source, starts, line);
             let is_fence = block.prefix.iter().any(|prefix| {
@@ -1574,16 +1817,63 @@ fn code_lines(
                     && line_start < prefix.range.end
             });
             if is_fence {
+                if line == start {
+                    if fence_edited {
+                        // A tagged opener shows only its language, mapped one
+                        // to one, so the badge edits like ordinary text. An
+                        // untagged one still needs the fence glyphs for an
+                        // insertion point.
+                        if let Some((text, false, range)) = &label
+                            && !text.is_empty()
+                        {
+                            let mut rendered = Line::default();
+                            rendered.pieces.push(Piece {
+                                display: text.clone(),
+                                source: range.clone(),
+                                style: code_style(),
+                                tone: Tone::Plain,
+                                atomic: false,
+                            });
+                            return rendered;
+                        }
+                        // Echo the fence without the quote markers so the
+                        // editable row lines up with the code, just like
+                        // content rows.
+                        let anchor = (line_start
+                            + quote_prefix_bytes(
+                                &source[line_start..content_end],
+                                block.quote_depth,
+                            ))
+                        .min(content_end);
+                        return raw_line(source, anchor, content_end, code_style(), false);
+                    }
+                    return Line::default();
+                }
+                // The closing fence is inside the card's footer padding; show it
+                // only while its own row carries the caret.
+                if caret_line == Some(line) {
+                    let anchor = (line_start
+                        + quote_prefix_bytes(&source[line_start..content_end], block.quote_depth))
+                    .min(content_end);
+                    return raw_line(source, anchor, content_end, code_style(), false);
+                }
                 return Line::default();
             }
-            let content = &source[line_start..content_end];
-            let mut line = raw_line(
-                source,
-                line_start,
-                content_end,
-                InlineStyle::default(),
-                false,
-            );
+            // Inside a blockquote every code line still carries its `> `
+            // markers in the source. They are structure, not code: hide exactly
+            // the block's own markers so a code line that starts with `>` keeps
+            // its own glyph.
+            let mut anchor = (line_start
+                + quote_prefix_bytes(&source[line_start..content_end], block.quote_depth))
+            .min(content_end);
+            let strip = source[anchor..content_end]
+                .bytes()
+                .take_while(|byte| *byte == b' ')
+                .count()
+                .min(fence_indent);
+            anchor += strip;
+            let content = &source[anchor..content_end];
+            let mut line = raw_line(source, anchor, content_end, InlineStyle::default(), false);
             for (range, kind) in highlighter.line(content) {
                 let tone = match kind {
                     crate::highlight::Kind::Comment => Tone::CodeComment,
@@ -1603,62 +1893,69 @@ fn code_lines(
         })
         .collect();
 
-    // Show the language label on the opening fence row; without one, show a
-    // clickable "语言" hint so a plain block can be given a language in place.
-    let opening_fence = block
-        .prefix
-        .iter()
-        .find(|prefix| prefix.kind == PrefixKind::Fence && prefix.range.start == block.range.start);
-    let has_label = match &block.kind {
-        BlockKind::CodeBlock(info) => info
-            .language
-            .as_ref()
-            .is_some_and(|lang| !lang.trim().is_empty()),
-        _ => false,
-    };
-    if let BlockKind::CodeBlock(info) = &block.kind
-        && let Some(language) = info
-            .language
-            .as_ref()
-            .filter(|lang| !lang.trim().is_empty())
-        && let Some(prefix) = opening_fence
-        && let Some(first) = lines.first_mut()
-    {
-        // Map only the language bytes, not the whole opener (which
-        // ends in a newline). Otherwise the run swallows the content
-        // position and the caret is drawn at the end of the label
-        // instead of on the first content line. Not atomic: the caret
-        // steps through the name so it can be edited in place.
-        let opener_end = prefix.range.end.saturating_sub(1).max(prefix.range.start);
-        let opener = &source[prefix.range.start..opener_end];
-        let offset = opener.find(language.as_str()).unwrap_or(0);
-        let language_start = prefix.range.start + offset;
-        first.pieces.push(Piece {
-            display: language.clone(),
-            source: language_start..language_start + language.len(),
-            style: InlineStyle::default(),
-            tone: Tone::CodeLang,
-            atomic: false,
-        });
-    } else if let Some(prefix) = opening_fence
-        && !has_label
-        && let Some(first) = lines.first_mut()
-    {
-        // An empty source range on purpose: clicking the hint puts the caret
-        // right after the opening backticks, where the language name is typed
-        // straight into the fence's info string. The card stays rendered; the
-        // backticks are never shown.
-        let at = (prefix.range.start + 3).min(prefix.range.end);
-        first.pieces.push(Piece {
-            display: "语言".to_owned(),
-            source: at..at,
-            style: InlineStyle::default(),
-            tone: Tone::CodeLang,
-            atomic: true,
-        });
-    }
-
     lines
+}
+
+/// Approximate width of a short label in the editor's monospace face. ASCII
+/// takes roughly 0.62 em, CJK and other wide glyphs a full em.
+fn label_width(text: &str, size: f32) -> f32 {
+    text.chars()
+        .map(|c| if c.is_ascii() { size * 0.62 } else { size })
+        .sum()
+}
+
+/// How much larger than body text each heading level is drawn.
+///
+/// The editor's text engine has a single global font size, so headings are
+/// painted separately with `fill_text`. The scales stay inside the body line
+/// box so a heading never collides with the lines above or below it.
+fn heading_scale(level: u8) -> f32 {
+    match level {
+        1 => 1.38,
+        2 => 1.28,
+        3 => 1.18,
+        4 => 1.10,
+        5 => 1.05,
+        _ => 1.0,
+    }
+}
+
+/// The size at which a heading line can be drawn across `available` pixels, or
+/// `None` when even a readable size would not fit. A line that does not fit is
+/// left to the engine at body size, so long headings degrade to plain text
+/// instead of clipping or overlapping their neighbours.
+fn heading_draw_size(text: &str, level: u8, available: f32) -> Option<f32> {
+    let units = label_width(text, 1.0);
+    if units <= 0.0 || available <= 0.0 {
+        return None;
+    }
+    let ui = ui();
+    let size = (ui.font_size * heading_scale(level)).min(available / units);
+    (size >= ui.font_size * 0.85).then_some(size)
+}
+
+/// Display lines whose heading text the renderer paints itself.
+///
+/// This mirrors [`heading_draw_size`] exactly: the engine hides a line's glyphs
+/// only when the renderer can draw the replacement at a readable size, so a
+/// heading too long for the column stays visible at body size.
+fn scaled_heading_lines(projected: &Projected, available: f32) -> Vec<bool> {
+    let mut hidden = vec![false; projected.line_starts.len()];
+    for &(start, end, visual) in &projected.blocks {
+        let BlockVisual::Heading(level) = visual else {
+            continue;
+        };
+        for line in start..=end.min(hidden.len().saturating_sub(1)) {
+            let text = projected.line(line);
+            if text.trim().is_empty() {
+                continue;
+            }
+            if heading_draw_size(text, level, available).is_some() {
+                hidden[line] = true;
+            }
+        }
+    }
+    hidden
 }
 
 /// Approximate monospace width of a character: East Asian wide/fullwidth
@@ -1712,6 +2009,16 @@ fn table_lines(block: &Block, count: usize) -> Vec<Line> {
     }
 
     let mut lines = Vec::with_capacity(count);
+    // A bold header whose text falls back to CJK is set in a different face
+    // whose advance is wider than two ASCII cells, which visibly drifts the
+    // `│` grid away from the data rows. Keep the bold face only when the
+    // header is pure ASCII; otherwise the band and rule carry the emphasis and
+    // the text stays on the regular (column-accurate) face.
+    let header_wide = table.rows.first().is_some_and(|row| {
+        row.cells
+            .iter()
+            .any(|cell| text_width(&cell.text) > cell.text.chars().count())
+    });
 
     for row in 0..count {
         let mut line = Line::default();
@@ -1740,7 +2047,7 @@ fn table_lines(block: &Block, count: usize) -> Vec<Line> {
                     match data.cells.get(index) {
                         Some(cell) => {
                             let tone = if row == 0 {
-                                Tone::TableHeader
+                                Tone::TableHeader { wide: header_wide }
                             } else {
                                 Tone::Plain
                             };
@@ -1840,7 +2147,7 @@ fn append_line(
             display: start..end,
             source: piece.source.clone(),
             atomic: piece.atomic,
-            prefix: matches!(piece.tone, Tone::QuoteBar | Tone::Bullet | Tone::Task),
+            prefix: matches!(piece.tone, Tone::QuoteMark | Tone::Bullet | Tone::Task),
             task: piece.tone == Tone::Task,
         });
     }
@@ -1888,6 +2195,9 @@ fn list_prefix(marker: &ListMarker, depth: usize) -> String {
 struct StyleHighlighter {
     runs: Vec<(std::ops::Range<usize>, Run)>,
     line_starts: Vec<usize>,
+    /// Display lines the renderer paints itself (scaled headings). The engine
+    /// still lays them out but must not paint their glyphs.
+    hidden: Vec<bool>,
     current: usize,
 }
 
@@ -1903,6 +2213,7 @@ impl Highlighter for StyleHighlighter {
         Self {
             runs: Vec::new(),
             line_starts: Vec::new(),
+            hidden: Vec::new(),
             current: 0,
         }
     }
@@ -1918,9 +2229,11 @@ impl Highlighter for StyleHighlighter {
     }
 
     fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
-        let start = self.line_starts.get(self.current).copied().unwrap_or(0);
+        let index = self.current;
+        let start = self.line_starts.get(index).copied().unwrap_or(0);
         let end = start + line.len();
         self.current += 1;
+        let hidden = self.hidden.get(index).copied().unwrap_or(false);
 
         let mut out = Vec::new();
         for (run, highlight) in &self.runs {
@@ -1930,7 +2243,19 @@ impl Highlighter for StyleHighlighter {
             let from = run.start.max(start) - start;
             let to = run.end.min(end) - start;
             if from < to {
-                out.push((from..to, *highlight));
+                let highlight = if hidden {
+                    let level = match highlight.tone {
+                        Tone::Heading(level) => level,
+                        _ => 1,
+                    };
+                    Run {
+                        tone: Tone::HeadingScaled(level),
+                        ..*highlight
+                    }
+                } else {
+                    *highlight
+                };
+                out.push((from..to, highlight));
             }
         }
         out.into_iter()
@@ -1960,6 +2285,15 @@ fn format_style(run: &Run) -> Format<Font> {
     let ui = ui();
 
     match run.tone {
+        // The renderer paints the heading itself at a level-dependent size
+        // (`fill_text`); the engine's copy only reserves the line and keeps
+        // caret/hit-test geometry exact, so it stays invisible.
+        Tone::HeadingScaled(_) => {
+            return Format {
+                color: Some(Color::TRANSPARENT),
+                font: None,
+            };
+        }
         Tone::Heading(level) => {
             let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
             let mut font = ui.font;
@@ -1983,18 +2317,6 @@ fn format_style(run: &Run) -> Format<Font> {
             return Format {
                 color: Some(ui.editor.bullet),
                 font: task_box_font(),
-            };
-        }
-        Tone::QuoteBar => {
-            return Format {
-                color: Some(ui.editor.quote_bar),
-                font: None,
-            };
-        }
-        Tone::CodeLang => {
-            return Format {
-                color: Some(ui.editor.syntax),
-                font: None,
             };
         }
         Tone::CodeComment => {
@@ -2021,7 +2343,7 @@ fn format_style(run: &Run) -> Format<Font> {
                 font: None,
             };
         }
-        Tone::TableHeader | Tone::Plain => {}
+        Tone::QuoteMark | Tone::TableHeader { .. } | Tone::Plain => {}
     }
 
     if style.syntax {
@@ -2048,8 +2370,39 @@ fn format_style(run: &Run) -> Format<Font> {
             font: None,
         };
     }
+    if style.math {
+        // Math is shown in the code accent but keeps a proportional italic
+        // face: LaTeX reads as math, while the colour sets it apart from prose
+        // the same way inline code is set apart.
+        let mut font = ui.font;
+        font.style = iced::font::Style::Italic;
+        if style.bold {
+            font.weight = Weight::Bold;
+        }
+        return Format {
+            color: Some(ui.editor.code),
+            font: Some(font),
+        };
+    }
+    if style.footnote {
+        // A footnote reference is a jump to its definition, so it borrows the
+        // link colour; the superscript glyph itself already marks it.
+        return Format {
+            color: Some(ui.editor.link),
+            font: None,
+        };
+    }
 
-    let header = run.tone == Tone::TableHeader;
+    // A CJK header is drawn on the regular face: its bold fallback would drift
+    // the `│` grid, so the band and rule mark the row instead and the text is
+    // only brightened.
+    if run.tone == (Tone::TableHeader { wide: true }) {
+        return Format {
+            color: Some(ui.editor.bold),
+            font: None,
+        };
+    }
+    let header = run.tone == (Tone::TableHeader { wide: false });
     let mut font = ui.font;
     let mut changed = header;
     if header {
@@ -2380,16 +2733,30 @@ struct State {
     content_px: f32,
     /// Block decorations, resolved against the wrapped layout.
     visuals: Vec<(BlockVisual, f32, f32)>,
+    /// Heading lines painted by the renderer at their own size:
+    /// `(level, top, display line index)`.
+    headings: Vec<(u8, f32, usize)>,
     /// Pre-resolved lines to draw through struck-through text.
     strikes: Vec<Rectangle>,
     /// Pre-resolved backgrounds behind inline code.
     code_chips: Vec<Rectangle>,
     /// Pre-resolved underlines below link text.
     underlines: Vec<Rectangle>,
-    /// Pre-resolved backgrounds behind a code block's language tag.
-    lang_chips: Vec<Rectangle>,
+    /// Pre-resolved language tags of fenced code blocks, drawn at the card's
+    /// bottom-right. Their rectangles double as click targets for editing the
+    /// name in place.
+    lang_hits: Vec<LangHit>,
     /// Pre-resolved find-match rectangles, `(rect, is_current)`.
     find_hits: Vec<(Rectangle, bool)>,
+}
+
+/// A clickable language tag drawn over a code card.
+#[derive(Clone, Debug)]
+struct LangHit {
+    rect: Rectangle,
+    /// The language bytes, selected when the badge is clicked.
+    source: std::ops::Range<usize>,
+    text: String,
 }
 
 /// A scrollbar drag in progress.
@@ -2430,10 +2797,11 @@ impl State {
             layout_height: 0.0,
             content_px: line_height_px(),
             visuals: Vec::new(),
+            headings: Vec::new(),
             strikes: Vec::new(),
             code_chips: Vec::new(),
             underlines: Vec::new(),
-            lang_chips: Vec::new(),
+            lang_hits: Vec::new(),
             find_hits: Vec::new(),
         }
     }
@@ -2514,6 +2882,10 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         let defer_style =
             text_changed && !state.restyle_pending && changed_ratio(&state.text, display) > 0.5;
 
+        // Heading lines the renderer paints itself at a scaled size. The engine
+        // keeps their layout but not their glyphs, so the two must agree.
+        let hidden_headings = scaled_heading_lines(self.projected, engine_size.width);
+
         if text_changed {
             state.engine = TextEngine::with_text(display);
             state.text = display.to_owned();
@@ -2536,6 +2908,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 let mut highlighter = StyleHighlighter {
                     runs: self.projected.runs.clone(),
                     line_starts: self.projected.line_starts.clone(),
+                    hidden: hidden_headings.clone(),
                     current: 0,
                 };
                 state
@@ -2554,6 +2927,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             let mut highlighter = StyleHighlighter {
                 runs: self.projected.runs.clone(),
                 line_starts: self.projected.line_starts.clone(),
+                hidden: hidden_headings.clone(),
                 current: 0,
             };
             state
@@ -2588,19 +2962,33 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             .perform(editor::Action::Move(editor::Motion::DocumentStart));
         let line_count = self.projected.line_starts.len();
         let mut visuals = Vec::with_capacity(self.projected.blocks.len());
+        state.headings.clear();
         for &(start, end, visual) in &self.projected.blocks {
-            let top = probe_line(
+            // The closing fence row of a code block is blank: its text is
+            // hidden. Letting the card cover that whole row makes the block
+            // end with an empty line. Stop the card at the last content line
+            // and keep only a sliver of footer padding instead.
+            let mut span_end = end;
+            let mut footer = 0.0;
+            if visual == BlockVisual::Code
+                && span_end > start
+                && self.projected.card_fences.contains(&span_end)
+            {
+                span_end -= 1;
+                footer = lh * 0.55;
+            }
+            let mut top = probe_line(
                 &mut state.engine,
                 Position {
                     line: start.min(line_count - 1),
                     column: 0,
                 },
             );
-            let bottom = if end + 1 < line_count {
+            let bottom = if span_end + 1 < line_count {
                 probe_line(
                     &mut state.engine,
                     Position {
-                        line: end + 1,
+                        line: span_end + 1,
                         column: 0,
                     },
                 )
@@ -2614,7 +3002,29 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     },
                 ) + lh
             };
-            visuals.push((visual, top, (bottom - top).max(lh)));
+            let mut height = ((bottom - top).max(lh) + footer).max(lh);
+            // A card with no language badge spends its whole opener row on
+            // blank padding. Trim that row down to the footer height so an
+            // unlabelled block has equal space above and below its code.
+            if visual == BlockVisual::Code
+                && footer > 0.0
+                && self.projected.code_card_is_headerless(start, end)
+            {
+                let trim = lh - footer;
+                top += trim;
+                height -= trim;
+            }
+            visuals.push((visual, top, height));
+
+            // Remember where the renderer must paint a scaled heading line.
+            if let BlockVisual::Heading(level) = visual {
+                for line in start..=end.min(line_count - 1) {
+                    if hidden_headings.get(line).copied().unwrap_or(false) {
+                        let line_top = probe_line(&mut state.engine, Position { line, column: 0 });
+                        state.headings.push((level, line_top, line));
+                    }
+                }
+            }
         }
         state.visuals = visuals;
 
@@ -2627,19 +3037,71 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             },
         ) + lh;
 
-        // Resolve inline-code chips, link underlines, language tags and
-        // struck-through runs into drawable rectangles. The text engine
-        // supports none of them, so all are painted by this widget: chips and
-        // underlines under the text, strike lines over it.
+        // Language tags are UI chrome, not text: they sit as a small badge at
+        // the card's top-left, in the otherwise-blank fence row. The fence row
+        // echoes the raw fence while its caret is on it, so the badge yields to
+        // that editable text.
+        state.lang_hits.clear();
+        for label in &self.projected.code_labels {
+            // A block without a language gets no header chrome at all: no
+            // placeholder badge, just the code. Only a real language name is
+            // shown as a badge, and only while its fence is not being edited.
+            if label.editing || label.hint {
+                continue;
+            }
+            let Some(index) = self
+                .projected
+                .blocks
+                .iter()
+                .position(|&(start, end, visual)| {
+                    visual == BlockVisual::Code && start == label.from && end == label.to
+                })
+            else {
+                continue;
+            };
+            let (_, top, _) = state.visuals[index];
+            // A card nested in a quote is inset past the quote's left rules, so
+            // the badge follows the card's left edge rather than the text's.
+            let quote_depth = state
+                .visuals
+                .iter()
+                .filter_map(|&(other, other_top, other_height)| match other {
+                    BlockVisual::Quote(depth)
+                        if other_top <= top + 0.5 && top < other_top + other_height =>
+                    {
+                        Some(depth)
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let inset = (quote_depth as f32 * 6.0).min(8.0);
+            let text = label.text.clone();
+            let font_size = ui.font_size * 0.78;
+            let chip_h = (lh - 8.0).max(15.0);
+            let chip_w = label_width(&text, font_size) + 12.0;
+            // Text-origin coordinates: the card starts 12px left of the text.
+            let x = -12.0 + inset + 7.0;
+            let y = top + 4.0;
+            state.lang_hits.push(LangHit {
+                rect: Rectangle::new(Point::new(x, y), Size::new(chip_w, chip_h)),
+                source: label.source.clone(),
+                text,
+            });
+        }
+
+        // Resolve inline-code chips, link underlines and struck-through runs
+        // into drawable rectangles. The text engine supports none of them, so
+        // all are painted by this widget: chips and underlines under the text,
+        // strike lines over it. Language tags were resolved above as chrome.
         state.strikes.clear();
         state.code_chips.clear();
         state.underlines.clear();
-        state.lang_chips.clear();
         let code_visuals: Vec<(usize, usize)> = self
             .projected
             .blocks
             .iter()
-            .filter(|(_, _, visual)| *visual == BlockVisual::Code)
+            .filter(|(_, _, visual)| matches!(visual, BlockVisual::Code | BlockVisual::Math))
             .map(|(start, end, _)| (*start, *end))
             .collect();
         for (range, run) in &self.projected.runs {
@@ -2652,7 +3114,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     *start <= line && line <= *end
                 })
             };
-            if (run.style.code && !in_code_card()) || run.tone == Tone::CodeLang {
+            if (run.style.code || run.style.math) && !in_code_card() {
                 let start = self.projected.position(range.start);
                 let end = self.projected.position(range.end);
                 if start.line != end.line || start.column != end.column {
@@ -2666,11 +3128,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                                 Point::new(rect.x - 2.0, rect.y + 1.0),
                                 Size::new(rect.width + 4.0, (rect.height - 2.0).max(1.0)),
                             );
-                            if run.tone == Tone::CodeLang {
-                                state.lang_chips.push(chip);
-                            } else {
-                                state.code_chips.push(chip);
-                            }
+                            state.code_chips.push(chip);
                         }
                     }
                 }
@@ -2824,13 +3282,37 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             // Block visuals: rounded cards, quote bands and rules. Their
             // positions come from the wrapped layout, so they stay glued to
             // the text even when lines wrap.
-            let card_x = bounds.x + padding - 12.0;
-            let card_width = (bounds.width - 2.0 * (padding - 12.0)).max(0.0);
+            let base_x = bounds.x + padding - 12.0;
+            let base_width = (bounds.width - 2.0 * (padding - 12.0)).max(0.0);
             for &(visual, top, height) in &state.visuals {
                 let y = bounds.y + metrics.content_padding_top + top - scroll;
                 if height <= 0.0 || y + height < bounds.y || y > bounds.y + bounds.height {
                     continue;
                 }
+
+                // A card/rule nested in a quote is inset past the quote's left
+                // rules, so the nesting stays visible instead of being painted
+                // over by the card.
+                let quote_depth = if matches!(visual, BlockVisual::Quote(_)) {
+                    0
+                } else {
+                    state
+                        .visuals
+                        .iter()
+                        .filter_map(|&(other, other_top, other_height)| match other {
+                            BlockVisual::Quote(depth)
+                                if other_top <= top + 0.5 && top < other_top + other_height =>
+                            {
+                                Some(depth)
+                            }
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0)
+                };
+                let inset = (quote_depth as f32 * 6.0).min(8.0);
+                let card_x = base_x + inset;
+                let card_width = (base_width - inset).max(0.0);
 
                 match visual {
                     BlockVisual::Code => {
@@ -2844,10 +3326,17 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         let card =
                             Rectangle::new(Point::new(card_x, y), Size::new(card_width, height));
                         fill_card(renderer, card, ui.editor.card_bg);
-                        // A slightly lighter band behind the header row.
+                        // A slightly lighter band behind the header row. It also
+                        // covers the delimiter row below it: that row has to keep
+                        // a display line of its own (one line per source line), so
+                        // without it the table shows a blank strip between the
+                        // header and the first row.
                         let header = Rectangle::new(
                             Point::new(card.x + 1.0, card.y + 1.0),
-                            Size::new((card.width - 2.0).max(0.0), (height - 2.0).min(line_height)),
+                            Size::new(
+                                (card.width - 2.0).max(0.0),
+                                (height - 2.0).min(line_height * 2.0),
+                            ),
                         );
                         renderer.fill_quad(
                             renderer::Quad {
@@ -2878,42 +3367,85 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             ui.editor.table_rule,
                         );
                     }
-                    BlockVisual::Quote => {
+                    BlockVisual::Quote(depth) => {
                         let band =
                             Rectangle::new(Point::new(card_x, y), Size::new(card_width, height));
+                        let radius = (metrics.card_radius * 0.5).max(2.0);
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: band,
                                 border: Border {
-                                    radius: Radius::from(metrics.card_radius),
+                                    radius: Radius::from(radius),
                                     ..Border::default()
                                 },
                                 ..renderer::Quad::default()
                             },
                             ui.editor.quote_bg,
                         );
-                        // The quote rule is the `│` glyph in the text itself;
-                        // drawing a second bar here would double it up.
+                        // One solid rule per nesting level, inset just enough to
+                        // stay inside the rounded corner. The text never paints
+                        // a bar glyph, so wrapped rows stay aligned with the
+                        // first row instead of hanging back to the page margin.
+                        let width = 2.5;
+                        for level in 0..depth.max(1) {
+                            let x = card_x + 1.0 + level as f32 * (width + 1.5);
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(x, y + radius * 0.5),
+                                        Size::new(width, (height - radius).max(1.0)),
+                                    ),
+                                    border: Border {
+                                        radius: Radius::from(1.5),
+                                        ..Border::default()
+                                    },
+                                    ..renderer::Quad::default()
+                                },
+                                ui.editor.quote_bar,
+                            );
+                        }
                     }
                     BlockVisual::Heading(level) => {
-                        // The text engine cannot vary font size per run, so the
-                        // level is carried by a left accent bar instead. Its
-                        // colour steps through the same H1-H6 palette the
-                        // heading text uses.
+                        // The level is carried by the glyph size (painted as an
+                        // overlay) and reinforced by a left accent bar whose
+                        // width and colour both step down from H1 to H6.
                         let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
+                        let width = (5.0 - index as f32 * 0.6).max(2.0);
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: Rectangle::new(
                                     Point::new(card_x, y + 3.0),
-                                    Size::new(3.0, (height - 6.0).max(1.0)),
+                                    Size::new(width, (height - 6.0).max(1.0)),
                                 ),
                                 border: Border {
-                                    radius: Radius::from(1.5),
+                                    radius: Radius::from(width * 0.5),
                                     ..Border::default()
                                 },
                                 ..renderer::Quad::default()
                             },
                             ui.heading[index],
+                        );
+                    }
+                    BlockVisual::HeadingUnderline(level) => {
+                        let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
+                        let mut color = ui.heading[index];
+                        color.a *= 0.55;
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(card_x + 4.0, y + 1.0),
+                                    Size::new((card_width - 8.0).max(1.0), 1.5),
+                                ),
+                                ..renderer::Quad::default()
+                            },
+                            color,
+                        );
+                    }
+                    BlockVisual::Math => {
+                        fill_card(
+                            renderer,
+                            Rectangle::new(Point::new(card_x, y), Size::new(card_width, height)),
+                            ui.editor.code_bg,
                         );
                     }
                     BlockVisual::Image(index) => {
@@ -3003,23 +3535,6 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 );
             }
 
-            // A code block's language tag gets a small chip so it reads as a
-            // label rather than as part of the code.
-            for chip in &state.lang_chips {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: *chip + translation,
-                        border: Border {
-                            color: ui.editor.syntax,
-                            width: 1.0,
-                            radius: Radius::from(3.0),
-                        },
-                        ..renderer::Quad::default()
-                    },
-                    ui.editor.code_bg,
-                );
-            }
-
             // Find matches sit under the text like code chips; the current one
             // gets a caret-coloured outline so it stands out beyond opacity.
             for (hit, is_current) in &state.find_hits {
@@ -3073,6 +3588,48 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
 
             renderer.fill_editor(&state.engine, text_origin, ui.editor.text, *viewport);
 
+            // Heading lines are painted here instead of by the engine: the text
+            // engine has one global font size, so each level gets its own
+            // `fill_text` at a scaled size. The engine's copy is transparent
+            // (see `Tone::HeadingScaled`), which keeps wrapping, caret geometry
+            // and hit-testing exact.
+            let column_width = (bounds.width - padding * 2.0 - metrics.scrollbar_gutter).max(1.0);
+            // A deferred restyle leaves the engine's text un-highlighted for one
+            // frame; painting the overlay then would double every heading.
+            if !state.restyle_pending {
+                for &(level, top, line) in &state.headings {
+                    let text = self.projected.line(line);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let y = text_origin.y + top;
+                    if y + line_height < bounds.y || y > bounds.y + bounds.height {
+                        continue;
+                    }
+                    let size =
+                        heading_draw_size(text, level, column_width).unwrap_or(ui.font_size * 0.85);
+                    let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
+                    let mut font = ui.font;
+                    font.weight = Weight::Bold;
+                    renderer.fill_text(
+                        text::Text {
+                            content: text.to_owned(),
+                            bounds: Size::new(column_width, line_height),
+                            size: Pixels(size),
+                            line_height: LineHeight::Relative(1.0),
+                            font,
+                            align_x: text::Alignment::Left,
+                            align_y: iced::alignment::Vertical::Center,
+                            shaping: text::Shaping::Auto,
+                            wrapping: Wrapping::None,
+                        },
+                        Point::new(text_origin.x, y + line_height * 0.5),
+                        ui.heading[index],
+                        *viewport,
+                    );
+                }
+            }
+
             // Drawn strikethrough for `~~text~~` (the text engine has no
             // line-through format).
             for strike in &state.strikes {
@@ -3082,6 +3639,46 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         ..renderer::Quad::default()
                     },
                     ui.editor.strike,
+                );
+            }
+
+            // A fenced code block's language tag sits at the card's top-left as
+            // a small badge, in the blank fence row. It is chrome, not text, so
+            // it never consumes a line and never fights the quote band's rules;
+            // it paints above the card so nothing underneath cuts through it.
+            for hit in &state.lang_hits {
+                let rect = hit.rect + translation;
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: rect,
+                        border: Border {
+                            color: ui.editor.card_border,
+                            width: 1.0,
+                            radius: Radius::from(4.0),
+                        },
+                        ..renderer::Quad::default()
+                    },
+                    ui.editor.code_bg,
+                );
+                let color = ui.editor.code;
+                // `fill_text` treats the position as the alignment anchor, so
+                // centering means passing the chip's centre rather than its
+                // top-left; otherwise the glyphs spill above and left of it.
+                renderer.fill_text(
+                    text::Text {
+                        content: hit.text.clone(),
+                        bounds: Size::new(rect.width, rect.height),
+                        size: Pixels(ui.font_size * 0.78),
+                        line_height: LineHeight::Relative(1.0),
+                        font: ui.font,
+                        align_x: text::Alignment::Center,
+                        align_y: iced::alignment::Vertical::Center,
+                        shaping: text::Shaping::Auto,
+                        wrapping: Wrapping::None,
+                    },
+                    rect.center(),
+                    color,
+                    bounds,
                 );
             }
 
@@ -3281,6 +3878,41 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             shell.capture_event();
                             return;
                         }
+                    }
+
+                    // A click on a code card's language tag edits the fence info
+                    // in place, exactly like clicking the label used to.
+                    let padding = content_padding(bounds.width);
+                    let content_point = Point::new(
+                        point.x - padding,
+                        point.y - ui().metrics.content_padding_top + state.scroll,
+                    );
+                    if let Some(hit) = state
+                        .lang_hits
+                        .iter()
+                        .find(|hit| hit.rect.contains(content_point))
+                        .cloned()
+                    {
+                        state.focused = true;
+                        state.follow_caret = false;
+                        let selection = if hit.source.is_empty() {
+                            Selection::caret(hit.source.start)
+                        } else {
+                            Selection::new(hit.source.start, hit.source.end)
+                        };
+                        self.publish(shell, Message::Select(selection));
+                        shell.request_input_method(&InputMethod::<String>::Enabled {
+                            cursor: Rectangle {
+                                x: bounds.x + point.x,
+                                y: bounds.y + point.y,
+                                width: 1.0,
+                                height: line_height_px(),
+                            },
+                            purpose: Purpose::Normal,
+                            preedit: None,
+                        });
+                        shell.capture_event();
+                        return;
                     }
 
                     state.focused = true;
@@ -4009,7 +4641,9 @@ mod tests {
     fn keeps_blank_lines() {
         let source = "# Title\n\nparagraph\n";
         let (_, text) = projected(source);
-        assert_eq!(text, source);
+        // The heading renders (its `#` is hidden at the line start); the blank
+        // separator line still keeps its row.
+        assert_eq!(text, "Title\n\nparagraph\n");
     }
 
     #[test]
@@ -4060,12 +4694,123 @@ mod tests {
     }
 
     #[test]
-    fn active_heading_shows_hashes() {
-        // The heading node echoes its raw `#` while the caret is on it.
+    fn active_heading_shows_hashes_without_losing_its_face() {
+        // A heading is a `Content` node: editing it reveals the `#` run next
+        // to the caret but keeps the heading face, colour and accent bar, so
+        // the line never collapses into plain text.
         let source = "### 标题\n";
         let parsed = parse(source);
-        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        let projection = Projected::new(source, &parsed, Selection::caret(5));
         assert_eq!(projection.text(), source);
+        assert!(
+            projection
+                .runs
+                .iter()
+                .any(|(_, run)| run.tone == Tone::Heading(3)),
+            "heading face was lost: {:?}",
+            projection.runs
+        );
+        assert!(
+            projection
+                .blocks
+                .iter()
+                .any(|&(_, _, visual)| visual == BlockVisual::Heading(3)),
+            "heading accent bar was lost"
+        );
+
+        // At the line start the marker is outside the heading's content, so it
+        // stays hidden like any other construct the caret is not inside.
+        let rendered = Projected::new(source, &parsed, Selection::caret(0));
+        assert_eq!(rendered.text(), "标题\n");
+    }
+
+    #[test]
+    fn setext_heading_keeps_source_echo_and_draws_underline() {
+        let source = "Setext H1\n=========\n\nbody\n";
+        let parsed = parse(source);
+
+        // Idle: the heading face stays, and the blank underline row is drawn as
+        // a hairline instead of reading as an empty line.
+        let idle = Projected::new(source, &parsed, Selection::caret(source.len()));
+        assert!(!idle.text().contains("========="), "{:?}", idle.text());
+        assert!(
+            idle.blocks
+                .iter()
+                .any(|(_, _, visual)| *visual == BlockVisual::Heading(1)),
+            "heading face missing"
+        );
+        assert!(
+            idle.blocks
+                .iter()
+                .any(|(_, _, visual)| *visual == BlockVisual::HeadingUnderline(1)),
+            "setext underline missing: {:?}",
+            idle.blocks
+        );
+
+        // Active: the underline row stays raw source so it remains editable.
+        let active = Projected::new(source, &parsed, Selection::caret(3));
+        assert!(active.text().contains("========="), "{:?}", active.text());
+    }
+
+    #[test]
+    fn display_math_gets_a_card_and_hides_its_delimiters() {
+        let source = "para\n\n$$\n\\int_0^1 x^2\\,dx\n$$\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        assert!(!projection.text().contains("$$"), "{:?}", projection.text());
+        assert!(
+            projection.text().contains("\\int_0^1"),
+            "{:?}",
+            projection.text()
+        );
+        assert!(
+            projection
+                .blocks
+                .iter()
+                .any(|(_, _, visual)| *visual == BlockVisual::Math),
+            "display math must be framed as a card: {:?}",
+            projection.blocks
+        );
+    }
+
+    #[test]
+    fn math_and_footnote_have_distinct_inline_styles() {
+        let math = format_style(&Run {
+            style: InlineStyle {
+                math: true,
+                ..InlineStyle::default()
+            },
+            tone: Tone::Plain,
+        });
+        assert_eq!(math.color, Some(ui().editor.code));
+        assert!(
+            math.font
+                .is_some_and(|font| font.style == iced::font::Style::Italic),
+            "math should use an italic face: {:?}",
+            math.font
+        );
+
+        let footnote = format_style(&Run {
+            style: InlineStyle {
+                footnote: true,
+                ..InlineStyle::default()
+            },
+            tone: Tone::Plain,
+        });
+        assert_eq!(footnote.color, Some(ui().editor.link));
+        assert_eq!(footnote.font, None);
+    }
+
+    #[test]
+    fn inline_math_maps_into_its_body_for_editing() {
+        let source = "a $x^2$ b\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        assert_eq!(projection.text(), "a x^2 b\n");
+        // `x`/`2` in the display map to the same bytes inside the \$…\$ run,
+        // so clicking the formula puts the caret in it instead of after it.
+        assert_eq!(projection.display_to_source(2), 3);
+        assert_eq!(projection.display_to_source(4), 5);
     }
 
     #[test]
@@ -4104,7 +4849,10 @@ mod tests {
         assert!(tones.contains(&Tone::CodeKeyword), "{tones:?}");
         assert!(tones.contains(&Tone::CodeNumber), "{tones:?}");
         assert!(tones.contains(&Tone::CodeComment), "{tones:?}");
-        assert!(tones.contains(&Tone::CodeLang), "language label lost");
+        assert_eq!(projection.code_labels.len(), 1);
+        assert_eq!(projection.code_labels[0].text, "rust");
+        assert!(!projection.code_labels[0].hint);
+        assert_eq!(&source[projection.code_labels[0].source.clone()], "rust");
 
         // A language without rules keeps the card but paints no tokens.
         let source = "para\n\n```unknown\nfn main() {}\n```\n";
@@ -4121,66 +4869,112 @@ mod tests {
     }
 
     #[test]
-    fn code_block_without_language_offers_a_hint() {
-        // The opener row is never blank: it carries a clickable language hint.
-        let source = "para\n\n```\nplain text\n```\n";
+    fn a_closed_fence_is_marked_so_the_card_drops_its_blank_footer() {
+        let source = "para\n\n```rust\nfn main() {}\n```\n\nafter\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
-        let text = projection.text();
-        assert!(text.starts_with("para\n\n语言\n"), "{text:?}");
-        assert!(
-            !text.contains("\n\nplain text"),
-            "blank opener row: {text:?}"
-        );
+        let card = projection
+            .blocks
+            .iter()
+            .find(|&&(_, _, visual)| visual == BlockVisual::Code)
+            .expect("code card");
+        assert_eq!(card.0 + 2, card.1, "opener, body, closer");
+        assert_eq!(projection.card_fences, vec![card.1]);
 
-        // With a language the row carries the label instead.
-        let source = "para\n\n```rust\nfn main() {}\n```\n";
-        let parsed = parse(source);
-        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        // An indented code block has no fence row to crop.
+        let indented = "para\n\n    indented\n    code\n\nafter\n";
+        let parsed = parse(indented);
+        let projection = Projected::new(indented, &parsed, Selection::caret(0));
         assert!(
-            projection.text().starts_with("para\n\nrust\nfn main()"),
+            projection.card_fences.is_empty(),
             "{:?}",
-            projection.text()
+            projection.card_fences
         );
     }
 
     #[test]
-    fn clicking_the_language_hint_edits_the_language_in_place() {
-        let source = "para\n\n```\nplain text\n```\n";
-        let parsed = parse(source);
-        let rendered = Projected::new(source, &parsed, Selection::caret(0));
-        let hint = rendered.text().find("语言").expect("hint");
-        // The hint maps to the spot right after the opening backticks.
-        let fence = source.find("```").expect("fence");
-        assert_eq!(rendered.display_to_source(hint), fence + 3);
-
-        // A caret there keeps the card: the language is typed straight into
-        // the info string, never behind a raw-source reveal.
-        let editing = Projected::new(source, &parsed, Selection::caret(fence + 3));
-        assert!(
-            editing.text().starts_with("para\n\n语言\nplain text"),
-            "{:?}",
-            editing.text()
-        );
-        assert!(!editing.text().contains("```"), "{:?}", editing.text());
-        assert!(
-            editing
+    fn an_unlabelled_code_card_has_no_header_row_to_pad() {
+        // No language: the opener row is blank, so the renderer trims its top
+        // padding down to the footer height and the block is spaced evenly.
+        let span = |projection: &Projected| {
+            projection
                 .blocks
                 .iter()
-                .any(|(_, _, visual)| *visual == BlockVisual::Code),
-            "the card must stay"
+                .find(|(_, _, visual)| *visual == BlockVisual::Code)
+                .map(|&(start, end, _)| (start, end))
+                .expect("code card")
+        };
+        let source = "para\n\n```\nplain\n```\n";
+        let parsed = parse(source);
+        let idle = Projected::new(source, &parsed, Selection::caret(0));
+        let card = span(&idle);
+        assert!(idle.code_card_is_headerless(card.0, card.1));
+
+        // With no placeholder badge, being active keeps the blank opener row;
+        // only the editable fence row itself needs the full line.
+        let active = Projected::new(source, &parsed, Selection::caret(10));
+        assert!(active.code_card_is_headerless(card.0, card.1));
+        let editing = Projected::new(source, &parsed, Selection::caret(9));
+        assert!(!editing.code_card_is_headerless(card.0, card.1));
+
+        // A language badge fills the opener row and keeps the full top padding.
+        let named = "para\n\n```rust\nplain\n```\n";
+        let parsed = parse(named);
+        let projection = Projected::new(named, &parsed, Selection::caret(0));
+        let card = span(&projection);
+        assert!(!projection.code_card_is_headerless(card.0, card.1));
+    }
+
+    #[test]
+    fn code_block_without_language_shows_no_tag() {
+        let source = "para\n\n```\nplain text\n```\n";
+        let parsed = parse(source);
+
+        // No "语言" text, no placeholder row, no visible tag.
+        let idle = Projected::new(source, &parsed, Selection::caret(0));
+        assert!(!idle.text().contains("语言"), "{:?}", idle.text());
+        assert_eq!(idle.code_labels.len(), 1);
+        assert!(idle.code_labels[0].hint);
+        assert!(idle.code_labels[0].source.is_empty());
+        assert_eq!(
+            idle.code_labels[0].source.start,
+            source.find("```").expect("fence") + 3
         );
 
-        // Typing the name replaces the hint with the label, caret after it.
-        let typed = "para\n\n```rust\nplain text\n```\n";
-        let parsed = parse(typed);
-        let label = Projected::new(typed, &parsed, Selection::caret(fence + 3 + 4));
+        // A named language is never injected into the display text either.
+        let named = "para\n\n```rust\nfn main() {}\n```\n";
+        let parsed = parse(named);
+        let projection = Projected::new(named, &parsed, Selection::caret(0));
         assert!(
-            label.text().starts_with("para\n\nrust\nplain text"),
+            !projection.text().contains("rust"),
             "{:?}",
-            label.text()
+            projection.text()
         );
-        assert_eq!(label.source_to_display(fence + 3 + 4), 10);
+        assert_eq!(projection.code_labels[0].text, "rust");
+    }
+
+    #[test]
+    fn quoted_code_blocks_keep_their_language_tag() {
+        let source = "> ```js\n> code\n> ```\n";
+        let parsed = parse(source);
+        let body = source.find("code").expect("code");
+        let projection = Projected::new(source, &parsed, Selection::caret(body));
+        assert_eq!(projection.code_labels.len(), 1);
+        assert_eq!(projection.code_labels[0].text, "js");
+        assert!(!projection.code_labels[0].hint);
+        assert_eq!(&source[projection.code_labels[0].source.clone()], "js");
+
+        // An untagged quoted fence still inserts the language right after the
+        // backticks, not after the quote marker.
+        let blank = "> ```\n> code\n> ```\n";
+        let parsed = parse(blank);
+        let body = blank.find("code").expect("code");
+        let projection = Projected::new(blank, &parsed, Selection::caret(body));
+        assert!(projection.code_labels[0].hint);
+        assert_eq!(
+            projection.code_labels[0].source.start,
+            blank.find("```").expect("fence") + 3
+        );
     }
 
     #[test]
@@ -4246,11 +5040,10 @@ mod tests {
 
     #[test]
     fn every_echo_style_drops_bold() {
-        // Both echo paths must agree: `Source` nodes (headings) echo the whole
-        // line, `Content` nodes (paragraphs, list items, quotes) reveal only the
-        // construct under the caret. Neither may paint bold over a visible `**`.
+        // `Content` nodes (paragraphs, list items, quotes) reveal only the
+        // construct under the caret. None may paint bold over a visible `**`,
+        // because the line then reads as literal Markdown.
         let cases = [
-            "## **one two**\n",
             "- **one two**\n",
             "> **one two**\n",
             "  **one two**\n",
@@ -4278,6 +5071,27 @@ mod tests {
                 );
             }
         }
+
+        // A heading is different on purpose: its whole line is bold *because it
+        // is a heading*, so revealing `**` must not drop the heading face.
+        let heading = "## **one two**\n";
+        let parsed = parse(heading);
+        let caret = heading.find("one").expect("bold text") + 1;
+        let projection = Projected::new(heading, &parsed, Selection::caret(caret));
+        assert!(projection.text().contains("##"));
+        assert!(projection.text().contains("**one two**"));
+        assert!(
+            projection.runs.iter().any(|(_, run)| run.style.bold),
+            "the heading face must survive editing; runs={:?}",
+            projection.runs
+        );
+        assert!(
+            projection
+                .runs
+                .iter()
+                .any(|(_, run)| run.tone == Tone::Heading(2)),
+            "the heading tone must survive editing"
+        );
     }
 
     #[test]
@@ -4316,13 +5130,21 @@ mod tests {
     }
 
     #[test]
-    fn quote_prefix_is_replaced_by_bar() {
+    fn quote_prefix_is_hidden_in_favour_of_the_band() {
         let source = "> one\n> two\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
         let text = projection.text();
-        assert!(text.contains("│ one"), "{text:?}");
-        assert!(!text.contains("> "), "{text:?}");
+        assert_eq!(text, "one\ntwo\n", "{text:?}");
+        assert!(!text.contains('>'), "{text:?}");
+        assert!(
+            projection
+                .blocks
+                .iter()
+                .any(|&(_, _, visual)| visual == BlockVisual::Quote(1)),
+            "quote band missing: {:?}",
+            projection.blocks
+        );
     }
 
     #[test]
@@ -4332,7 +5154,7 @@ mod tests {
         let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
         let text = projection.text();
         assert!(text.contains("<div>hi</div>"), "{text:?}");
-        assert!(text.contains("[image] alt"), "{text:?}");
+        assert!(text.lines().any(|line| line == "alt"), "{text:?}");
     }
 
     #[test]
@@ -4372,9 +5194,11 @@ mod tests {
     }
 
     #[test]
-    fn code_card_excludes_the_closing_fence_line() {
-        // The closing fence is structure, not content: the card must stop at the
-        // last content line so it does not paint a blank row the source lacks.
+    fn code_card_stores_the_closing_fence_row() {
+        // The stored span keeps both fence rows so every source line maps to a
+        // display row. The renderer crops the blank closer row, keeping the
+        // opener row as header padding instead of ending the card on a blank
+        // line.
         let source = "para\n\n```rust\nfn main() {}\n```\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
@@ -4384,33 +5208,48 @@ mod tests {
             .find(|(_, _, visual)| *visual == BlockVisual::Code)
             .copied()
             .expect("code card");
-        assert_eq!((start, end), (2, 3), "opener + one body line only");
+        assert_eq!((start, end), (2, 4), "opener + body + closing row");
         assert_eq!(visual, BlockVisual::Code);
+        assert_eq!(projection.card_fences, vec![4]);
     }
 
     #[test]
-    fn fence_click_keeps_the_card() {
+    fn fence_language_is_editable_in_place() {
         let source = "```rust\nfn main() {}\n```\n";
         let parsed = parse(source);
-        // A caret on the opener row stays rendered: the language label is
-        // edited in place and the backticks are never shown.
-        let projection = Projected::new(source, &parsed, Selection::caret(3));
+        // The opener row shows just the language while the caret sits on it, so
+        // it edits like ordinary text; the card itself stays.
+        let opener = Projected::new(source, &parsed, Selection::caret(3));
         assert!(
-            projection.text().starts_with("rust\nfn main() {}"),
+            opener.text().starts_with("rust\nfn main() {}"),
             "{:?}",
-            projection.text()
+            opener.text()
         );
+        assert!(!opener.text().contains("```"), "{:?}", opener.text());
         assert!(
-            projection
+            opener
                 .blocks
                 .iter()
                 .any(|(_, _, visual)| *visual == BlockVisual::Code),
-            "the card must stay while the caret sits on the opener"
+            "the card must stay while its language is edited"
         );
+        assert_eq!(opener.code_labels.len(), 1);
+        assert_eq!(opener.code_labels[0].text, "rust");
+        assert!(opener.code_labels[0].editing);
+
+        // A caret in the body hides the language again and paints the badge.
+        let body = Projected::new(source, &parsed, Selection::caret(10));
+        assert!(!body.text().contains("```"), "{:?}", body.text());
+        assert_eq!(body.code_labels.len(), 1);
+        assert_eq!(body.code_labels[0].text, "rust");
+        assert!(!body.code_labels[0].editing);
+        assert!(!body.code_labels[0].hint);
     }
 
     #[test]
-    fn empty_code_card_covers_only_the_opener() {
+    fn empty_code_card_covers_both_fence_rows_in_storage() {
+        // An empty card has no body line; its stored span still covers both
+        // fence rows, and the closer is cropped when drawn.
         let source = "para\n\n```java\n```\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
@@ -4420,18 +5259,18 @@ mod tests {
             .find(|(_, _, visual)| *visual == BlockVisual::Code)
             .copied()
             .expect("code card");
-        assert_eq!((start, end), (2, 2));
+        assert_eq!((start, end), (2, 3));
+        assert_eq!(projection.card_fences, vec![3]);
     }
 
     #[test]
     fn empty_code_block_maps_content_start_to_the_blank_line() {
         // The caret sitting on the blank content line of an empty card must map
-        // there, not to the end of the language label on the opener row.
+        // there, not to the opener row that carries the hidden fence.
         let source = "```rust\n\n```\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(8));
-        assert_eq!(projection.source_to_display(8), 5);
-        let position = projection.position(5);
+        let position = projection.position(projection.source_to_display(8));
         assert_eq!(position.line, 1);
         assert_eq!(position.column, 0);
     }
@@ -4470,17 +5309,25 @@ mod tests {
         let sources = vec![
             "```rust\n\n```\n".to_owned(),
             "> quoted\n> \n".to_owned(),
+            "> ```js\n> one()\n> ```\n> \n> tail **b**\n".to_owned(),
             "- one\n- \n".to_owned(),
             "| a | b |\n| - | - |\n| 1 | 2 |\n".to_owned(),
+            "# Title **bold**\n\npara\n".to_owned(),
+            "Title\n=====\n\nbody\n".to_owned(),
+            "$$\nx^2\n$$\n".to_owned(),
             core::document::welcome_document(),
         ];
         for source in sources {
             let parsed = parse(&source);
             let mut heads = vec![0, source.len() / 2, source.len()];
             heads.extend(
-                [source.find("rust"), source.find("quoted")]
-                    .into_iter()
-                    .flatten(),
+                [
+                    source.find("rust"),
+                    source.find("quoted"),
+                    source.find("one("),
+                ]
+                .into_iter()
+                .flatten(),
             );
             for head in heads {
                 let selection = Selection::caret(head).clamped(&source);
@@ -4653,7 +5500,11 @@ mod tests {
         assert_eq!(active.text(), source, "edited image shows its source");
 
         let idle = Projected::new(source, &parsed, Selection::caret(source.len()));
-        assert!(idle.text().contains("[image] alt"), "{:?}", idle.text());
+        assert!(
+            idle.text().lines().any(|line| line == "alt"),
+            "{:?}",
+            idle.text()
+        );
         assert!(!idle.text().contains("a.png"), "{:?}", idle.text());
     }
 
@@ -4682,7 +5533,7 @@ mod tests {
             source.matches('\n').count() + rows
         );
         assert!(
-            idle.text().contains("[image] Rusk cover"),
+            idle.text().lines().any(|line| line == "Rusk cover"),
             "{:?}",
             idle.text()
         );
@@ -4728,7 +5579,7 @@ mod tests {
             Some(&base_dir),
         );
         assert!(projection.images.is_empty(), "{:?}", projection.images);
-        assert_eq!(projection.text(), "[image] alt\n");
+        assert_eq!(projection.text(), "alt\n");
     }
 
     #[test]
@@ -4744,19 +5595,32 @@ mod tests {
     }
 
     #[test]
-    fn quoted_list_puts_the_bullet_after_the_bar() {
+    fn quoted_list_keeps_its_bullet() {
         let source = "> - item\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
-        assert_eq!(projection.text(), "│ • item\n", "{:?}", projection.text());
+        assert_eq!(projection.text(), "• item\n", "{:?}", projection.text());
+        assert!(
+            projection
+                .blocks
+                .iter()
+                .any(|&(_, _, visual)| visual == BlockVisual::Quote(1))
+        );
     }
 
     #[test]
-    fn quoted_heading_keeps_the_quote_bar() {
+    fn quoted_heading_keeps_the_quote_band() {
         let source = "> # Title\n";
         let parsed = parse(source);
         let idle = Projected::new(source, &parsed, Selection::caret(source.len()));
-        assert!(idle.text().contains("│ Title"), "{:?}", idle.text());
+        assert!(idle.text().contains("Title"), "{:?}", idle.text());
+        assert!(
+            idle.blocks
+                .iter()
+                .any(|&(_, _, visual)| visual == BlockVisual::Quote(1)),
+            "quote band missing: {:?}",
+            idle.blocks
+        );
     }
 
     #[test]
@@ -4775,13 +5639,21 @@ mod tests {
     }
 
     #[test]
-    fn blockquote_shows_bar() {
+    fn blockquote_shows_a_band_without_bar_glyphs() {
         let source = "intro\n\n> quoted line\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let text = projection.text();
-        assert!(text.contains("│"), "bar: {text:?}");
-        assert!(text.contains("quoted line"), "content: {text:?}");
+        assert_eq!(text, "intro\n\nquoted line\n", "{text:?}");
+        assert!(!text.contains('│'), "bar glyph leaked: {text:?}");
+        assert!(
+            projection
+                .blocks
+                .iter()
+                .any(|&(_, _, visual)| visual == BlockVisual::Quote(1)),
+            "quote band missing: {:?}",
+            projection.blocks
+        );
         assert_eq!(
             text.matches('\n').count(),
             source.matches('\n').count(),
@@ -4855,15 +5727,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_quote_line_gets_the_quote_band() {
+    fn empty_quote_line_merges_into_one_band() {
         let source = "> quoted\n> \n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
-        assert!(
-            projection.blocks.iter().any(|&(start, end, visual)| {
-                visual == BlockVisual::Quote && start == 1 && end == 1
-            }),
-            "quote-only line needs a band: {:?}",
+        let quotes: Vec<(usize, usize, BlockVisual)> = projection
+            .blocks
+            .iter()
+            .filter(|&&(_, _, visual)| matches!(visual, BlockVisual::Quote(_)))
+            .copied()
+            .collect();
+        assert_eq!(
+            quotes,
+            [(0, 1, BlockVisual::Quote(1))],
+            "adjacent quote rows must share one band: {:?}",
             projection.blocks
         );
     }
@@ -4895,25 +5772,16 @@ mod tests {
     }
 
     #[test]
-    fn quote_bar_lets_the_caret_reach_the_text() {
+    fn quote_content_starts_at_the_left_edge_of_the_band() {
         let source = "> hi\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let display = projection.text();
-        let mut display_byte = 0;
-        let mut reached = None;
-        while let Some(next) = step_display(display, display_byte, true) {
-            display_byte = next;
-            let source_byte = projection.display_to_source(next);
-            if source_byte > 0 {
-                reached = Some(source_byte);
-                break;
-            }
-            if display_byte >= display.len() {
-                break;
-            }
-        }
-        assert_eq!(reached, Some(2), "{display:?}");
+        assert_eq!(display, "hi\n");
+        // The hidden `> ` bytes snap to the content start in both directions,
+        // so typing or clicking never lands before the quote marker.
+        assert_eq!(projection.display_to_source(0), 2, "{display:?}");
+        assert_eq!(projection.source_to_display(2), 0, "{display:?}");
     }
 
     #[test]
@@ -4922,12 +5790,9 @@ mod tests {
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let display = projection.text();
-        assert!(display.starts_with("│ "), "{display:?}");
-        // Clicking the bar maps to the content start (after `> `), never to the
-        // line start, so typing there cannot produce `text> …`.
+        assert_eq!(display, "A quiet page.\n", "{display:?}");
         assert_eq!(projection.display_to_source(0), 2, "{display:?}");
-        // A caret at the content start renders after the bar, not inside it.
-        assert_eq!(projection.source_to_display(2), "│ ".len(), "{display:?}");
+        assert_eq!(projection.source_to_display(2), 0, "{display:?}");
     }
 
     #[test]
@@ -4936,12 +5801,12 @@ mod tests {
         // structure. A caret anywhere in their source markers, and a click
         // anywhere on their glyphs, must resolve to the content after them.
         let cases: &[(&str, usize, usize)] = &[
-            ("> quote\n", 2, "│ ".len()),
+            ("> quote\n", 2, 0),
             ("- item\n", 2, "• ".len()),
             ("1. item\n", 3, "1. ".len()),
             ("- [ ] todo\n", 6, "☐ ".len()),
             ("- [x] done\n", 6, "☑ ".len()),
-            ("> - item\n", 4, "│ • ".len()),
+            ("> - item\n", 4, 0),
         ];
         for &(source, content, display) in cases {
             let parsed = parse(source);
@@ -4982,6 +5847,7 @@ mod tests {
             core::document::welcome_document(),
             "> first line\n> second line\n> third line\n".to_owned(),
             "> > nested one\n> > nested two\n".to_owned(),
+            "> ```js\n> one()\n> ```\n> \n> after\n".to_owned(),
             "- item one\n  continuation line\n- item two\n  another\n".to_owned(),
             "| a | b |\n| :-: | --: |\n| 1 | 2 |\n".to_owned(),
         ];
@@ -5000,6 +5866,71 @@ mod tests {
                 previous = current;
             }
         }
+    }
+
+    #[test]
+    fn nested_quote_text_steps_in_per_level() {
+        let source = "> outer\n> > inner\n> > > deepest\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
+        let lines: Vec<&str> = projection.text().lines().collect();
+        assert_eq!(lines, ["outer", "  inner", "    deepest"]);
+    }
+
+    #[test]
+    fn wide_table_headers_keep_the_regular_face() {
+        // A bold CJK header resolves to a fallback face with a wider advance,
+        // which drifts the `│` grid away from the rows below it.
+        let wide = format_style(&Run {
+            style: InlineStyle::default(),
+            tone: Tone::TableHeader { wide: true },
+        });
+        assert_eq!(wide.font, None, "double-width header must not be bold");
+        let ascii = format_style(&Run {
+            style: InlineStyle::default(),
+            tone: Tone::TableHeader { wide: false },
+        });
+        assert_eq!(
+            ascii.font.map(|font| font.weight),
+            Some(Weight::Bold),
+            "ASCII headers keep the bold face"
+        );
+    }
+
+    #[test]
+    fn heading_sizes_step_down_with_level() {
+        let sizes: Vec<f32> = (1..=6)
+            .map(|level| heading_draw_size("Heading", level, 780.0).expect("fits"))
+            .collect();
+        for pair in sizes.windows(2) {
+            assert!(pair[0] > pair[1], "heading sizes must descend: {sizes:?}");
+        }
+        assert!(
+            sizes[0] > ui().font_size * 1.2,
+            "H1 must be visibly larger than body text"
+        );
+    }
+
+    #[test]
+    fn only_heading_lines_are_painted_by_the_renderer() {
+        let source = "# One\n\nbody text\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(0));
+        let hidden = scaled_heading_lines(&projection, 780.0);
+        assert!(hidden[0], "the heading line is drawn by the renderer");
+        assert!(!hidden[2], "body text stays with the engine");
+    }
+
+    #[test]
+    fn a_heading_too_long_for_the_column_stays_with_the_engine() {
+        let source = format!("# {}\n", "word ".repeat(80));
+        let parsed = parse(&source);
+        let projection = Projected::new(&source, &parsed, Selection::caret(0));
+        let hidden = scaled_heading_lines(&projection, 300.0);
+        assert!(
+            hidden.iter().all(|&hidden| !hidden),
+            "a heading that cannot fit a readable size must keep the engine's text"
+        );
     }
 
     #[test]
@@ -5101,5 +6032,84 @@ mod tests {
             "display must keep one line per source line"
         );
         println!("=====DISPLAY=====\n{}=====END=====", projection.text());
+    }
+
+    #[test]
+    fn quoted_code_keeps_its_own_angle_bracket() {
+        let source = "> ```\n> > shell prompt\n> ```\n";
+        let parsed = parse(source);
+        let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
+        assert!(
+            projection.text().contains("> shell prompt"),
+            "only the quote marker is hidden: {:?}",
+            projection.text()
+        );
+    }
+
+    #[test]
+    fn quoted_code_hides_markers_and_uses_one_quote_band() {
+        let source = concat!(
+            "> text\n",
+            ">\n",
+            "> ```js\n",
+            "> one()\n",
+            "> two()\n",
+            "> ```\n",
+            ">\n",
+            "> after\n",
+        );
+        let parsed = parse(source);
+        // The closing fence must be recognized even though every line starts
+        // with `> `; otherwise the block degrades into literal paragraph text.
+        let code = parsed
+            .blocks
+            .iter()
+            .find(|block| block.is_code())
+            .expect("quoted fence must parse as code");
+        assert_eq!(code.quote_depth, 1);
+        assert_eq!(
+            code.prefix
+                .iter()
+                .filter(|prefix| prefix.kind == PrefixKind::Fence)
+                .count(),
+            2,
+            "opening and closing fence both hidden"
+        );
+
+        let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
+        let text = projection.text();
+        assert!(!text.contains("```"), "{text:?}");
+        assert!(
+            !text.contains("> one"),
+            "quote markers leak into code: {text:?}"
+        );
+        assert!(text.contains("one()"), "{text:?}");
+        assert!(text.contains("after"), "{text:?}");
+        // Code maps in place: a click on `one()` lands on the code byte, not
+        // after the whole block.
+        let display = text.find("one()").expect("code text");
+        assert_eq!(
+            projection.display_to_source(display),
+            source.find("one()").expect("code source")
+        );
+
+        let quotes: Vec<(usize, usize, BlockVisual)> = projection
+            .blocks
+            .iter()
+            .filter(|&&(_, _, visual)| matches!(visual, BlockVisual::Quote(_)))
+            .copied()
+            .collect();
+        assert_eq!(
+            quotes,
+            [(0, 7, BlockVisual::Quote(1))],
+            "paragraphs, blank quote lines and the code card must share one band"
+        );
+        assert!(
+            projection
+                .blocks
+                .iter()
+                .any(|&(_, _, visual)| visual == BlockVisual::Code),
+            "the code card must survive inside the quote"
+        );
     }
 }

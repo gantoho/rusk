@@ -14,7 +14,7 @@
 
 use std::ops::Range;
 
-use crate::markdown::{Block, BlockKind, ParsedDocument};
+use crate::markdown::{Block, BlockKind, ParsedDocument, PrefixKind};
 
 /// How a node presents itself while the caret is inside it.
 ///
@@ -25,16 +25,17 @@ use crate::markdown::{Block, BlockKind, ParsedDocument};
 pub enum EchoStrategy {
     /// Echo the node's source verbatim, markers included.
     ///
-    /// Used when the block *is* the markdown node: headings, HTML blocks,
-    /// thematic breaks and images. The whole line is the node, so it is shown
-    /// as source while the caret is on it.
+    /// Used when the block *is* the markdown node: HTML blocks, thematic
+    /// breaks and images. The whole line is the node, so it is shown as source
+    /// while the caret is on it.
     Source,
     /// Keep the rendered view and reveal only the inline node under the caret.
     ///
-    /// Used for paragraphs, list items and blockquotes. The `•`/number/checkbox
-    /// and the `│` bar stay rendered, and inside the content only the construct
-    /// that contains the caret (`**bold**`, `[text](url)`, …) reveals its
-    /// markers — markup elsewhere on the line stays hidden.
+    /// Used for paragraphs, headings, list items and blockquotes. The `•`
+    /// number/checkbox and the `│` bar stay rendered, and inside the content
+    /// only the construct that contains the caret (`**bold**`, `[text](url)`,
+    /// …) reveals its markers — markup elsewhere on the line stays hidden.
+    /// Headings keep their face, colour and accent bar while edited.
     Content,
     /// Always render the structured view; never echo raw syntax.
     ///
@@ -159,6 +160,16 @@ pub fn segment(source: &str, parsed: &ParsedDocument) -> NodeMap {
 /// even when their leaf kind is a paragraph or a heading.
 #[must_use]
 pub fn strategy_for(block: &Block) -> EchoStrategy {
+    // A setext heading is the one heading that must echo: its underline lives
+    // on a separate source line, so revealing it alongside the text would merge
+    // the lines, while hiding it would make the underline row unreachable.
+    if block
+        .prefix
+        .iter()
+        .any(|prefix| prefix.kind == PrefixKind::HeadingUnderline)
+    {
+        return EchoStrategy::Source;
+    }
     if block.list_marker.is_some() || block.quote_depth > 0 {
         return EchoStrategy::Content;
     }
@@ -172,12 +183,15 @@ pub fn strategy_for(block: &Block) -> EchoStrategy {
         // A paragraph is plain text plus inline nodes. Echoing the whole line
         // just because the caret sits anywhere on it would expose unrelated
         // markup (a `**bold**` three words away), so only the inline construct
-        // under the caret reveals itself. Headings, HTML blocks, rules and
-        // images are themselves the markdown node, so they echo their line.
-        BlockKind::Paragraph => EchoStrategy::Content,
-        BlockKind::Heading(_) | BlockKind::Html | BlockKind::Rule | BlockKind::Image(_) => {
-            EchoStrategy::Source
-        }
+        // under the caret reveals itself.
+        //
+        // Headings follow the same rule instead of echoing their line: keeping
+        // the heading face, colour and accent bar while editing means the line
+        // never collapses into plain text, and only the `#` run appears next to
+        // the caret. HTML blocks, rules and images are themselves the markdown
+        // node, so they echo their line.
+        BlockKind::Paragraph | BlockKind::Heading(_) => EchoStrategy::Content,
+        BlockKind::Html | BlockKind::Rule | BlockKind::Image(_) => EchoStrategy::Source,
     }
 }
 
@@ -222,9 +236,20 @@ mod tests {
                 EchoStrategy::Rendered, // code
                 EchoStrategy::Rendered, // table
                 EchoStrategy::Source,   // rule
-                EchoStrategy::Source,   // heading
+                EchoStrategy::Content,  // heading (keeps its rendered face)
             ]
         );
+    }
+
+    #[test]
+    fn setext_headings_keep_the_source_echo() {
+        // The underline is its own source line, so the whole node echoes while
+        // edited; otherwise the underline row would be unreachable.
+        let setext = map("Title\n=====\n");
+        assert_eq!(setext.nodes[0].strategy, EchoStrategy::Source);
+        // ATX headings keep the rendered face instead.
+        let atx = map("# Title\n");
+        assert_eq!(atx.nodes[0].strategy, EchoStrategy::Content);
     }
 
     #[test]

@@ -221,6 +221,24 @@ mod tests {
     }
 
     #[test]
+    fn a_fenced_code_block_inside_a_quote_stays_code() {
+        // Every continuation line carries `> `, including the closing fence.
+        // Fence detection must strip exactly those markers, or the block looks
+        // unclosed and is demoted to literal paragraph text.
+        let doc = parse("> ```js\n> one()\n> ```\n");
+        assert!(matches!(doc.blocks[0].kind, BlockKind::CodeBlock(_)));
+        assert_eq!(
+            doc.blocks[0]
+                .prefix
+                .iter()
+                .filter(|prefix| prefix.kind == PrefixKind::Fence)
+                .count(),
+            2,
+            "both fences hidden"
+        );
+    }
+
+    #[test]
     fn several_unclosed_fences_all_stay_literal() {
         let source = "```\na\n```\n```\nb\n";
         let doc = parse(source);

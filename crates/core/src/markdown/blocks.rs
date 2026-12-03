@@ -92,6 +92,11 @@ pub struct ListMarker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefixKind {
     Heading,
+    /// The underline row (`===` / `---`) of a setext heading. It lives on its
+    /// own source line, so it cannot be revealed together with the text
+    /// without merging the two lines; the editor keeps setext headings in
+    /// source-echo mode while the caret is on them instead.
+    HeadingUnderline,
     ListMarker,
     Task,
     Fence,
@@ -753,7 +758,8 @@ fn parse_committed(source: &str) -> Vec<Block> {
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 let (language, info, fenced) = code_info(kind);
-                let (content_start, content_end, prefixes) = fenced_content(source, &range, fenced);
+                let (content_start, content_end, prefixes) =
+                    fenced_content(source, &range, fenced, quote_depth);
                 let mut builder = Builder::new(
                     BlockKind::CodeBlock(CodeBlockInfo {
                         language,
@@ -1137,7 +1143,7 @@ fn finish_builder(builder: Builder, source: &str, line_index: &LineIndex, blocks
     // event can normalize line endings.
     let content = if let BlockKind::CodeBlock(info) = &kind {
         if info.fenced {
-            fenced_content_range(source, &range)
+            fenced_content_range(source, &range, quote_depth)
         } else {
             content.clone()
         }
@@ -1148,7 +1154,7 @@ fn finish_builder(builder: Builder, source: &str, line_index: &LineIndex, blocks
     if let BlockKind::CodeBlock(info) = &kind
         && info.fenced
     {
-        for p in fenced_prefixes(source, &range) {
+        for p in fenced_prefixes(source, &range, quote_depth) {
             prefix.push(p);
         }
     }
@@ -1266,7 +1272,7 @@ fn heading_content(source: &str, range: &Range<usize>) -> (usize, usize, Vec<Pre
                 .len();
             prefixes.push(Prefix {
                 range: last_line_start..range.end,
-                kind: PrefixKind::Heading,
+                kind: PrefixKind::HeadingUnderline,
             });
             return (range.start, content_end, prefixes);
         }
@@ -1277,7 +1283,11 @@ fn heading_content(source: &str, range: &Range<usize>) -> (usize, usize, Vec<Pre
 
 /// The content range and the closing-fence line (when the fence is closed)
 /// for a fenced code block.
-fn fenced_parts(source: &str, range: &Range<usize>) -> (Range<usize>, Option<Range<usize>>) {
+fn fenced_parts(
+    source: &str,
+    range: &Range<usize>,
+    quote_depth: usize,
+) -> (Range<usize>, Option<Range<usize>>) {
     let raw = &source[range.clone()];
     let Some(first_newline) = raw.find('\n') else {
         return (range.start..range.start, None);
@@ -1290,7 +1300,13 @@ fn fenced_parts(source: &str, range: &Range<usize>) -> (Range<usize>, Option<Ran
     let last_line_start = source[content_start..block_end]
         .rfind('\n')
         .map_or(content_start, |i| content_start + i + 1);
-    let last_line = source[last_line_start..block_end].trim_start();
+    // Inside a blockquote pulldown's range excludes the `> ` markers on the
+    // opener but every later line still carries them, so the closing fence is
+    // `> ````, not ````. Strip exactly the block's own quote markers before
+    // testing; code content that merely starts with `>` therefore stays
+    // content (a closer at depth 1 would need a second marker to look like a
+    // fence).
+    let last_line = strip_quote_markers(&source[last_line_start..block_end], quote_depth);
     if is_fence_line(last_line) {
         // Drop exactly the newline that terminates the last body line. Blank
         // lines the author typed above the closer are content: they are what
@@ -1309,6 +1325,20 @@ fn fenced_parts(source: &str, range: &Range<usize>) -> (Range<usize>, Option<Ran
     (content_start..block_end, None)
 }
 
+/// Remove exactly `depth` blockquote markers (`>` plus one optional space)
+/// from the start of `line`, leaving code indentation after them intact.
+fn strip_quote_markers(line: &str, depth: usize) -> &str {
+    let mut rest = line;
+    for _ in 0..depth {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let Some(after) = trimmed.strip_prefix('>') else {
+            return trimmed;
+        };
+        rest = after.strip_prefix(' ').unwrap_or(after);
+    }
+    rest
+}
+
 /// A line that holds nothing but a run of at least three backticks or tildes.
 fn is_fence_line(line: &str) -> bool {
     let line = line.trim();
@@ -1324,20 +1354,26 @@ fn is_fence_line(line: &str) -> bool {
 }
 
 /// The content range (between fences) for a fenced code block.
-fn fenced_content_range(source: &str, range: &Range<usize>) -> Range<usize> {
-    fenced_parts(source, range).0
+fn fenced_content_range(source: &str, range: &Range<usize>, quote_depth: usize) -> Range<usize> {
+    fenced_parts(source, range, quote_depth).0
 }
 
-fn fenced_prefixes(source: &str, range: &Range<usize>) -> Vec<Prefix> {
+fn fenced_prefixes(source: &str, range: &Range<usize>, quote_depth: usize) -> Vec<Prefix> {
     let mut prefixes = Vec::new();
     let raw = &source[range.clone()];
     if let Some(first_newline) = raw.find('\n') {
+        // Start at the physical line start so the opener line's `> ` markers
+        // are hidden together with the fence; a quoted opener otherwise leaves
+        // its quote prefix as visible code.
+        let line_start = source[..range.start]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
         prefixes.push(Prefix {
-            range: range.start..range.start + first_newline + 1,
+            range: line_start..range.start + first_newline + 1,
             kind: PrefixKind::Fence,
         });
     }
-    if let (_, Some(closing)) = fenced_parts(source, range) {
+    if let (_, Some(closing)) = fenced_parts(source, range, quote_depth) {
         prefixes.push(Prefix {
             range: closing,
             kind: PrefixKind::Fence,
@@ -1346,9 +1382,14 @@ fn fenced_prefixes(source: &str, range: &Range<usize>) -> Vec<Prefix> {
     prefixes
 }
 
-fn fenced_content(source: &str, range: &Range<usize>, fenced: bool) -> (usize, usize, Vec<Prefix>) {
+fn fenced_content(
+    source: &str,
+    range: &Range<usize>,
+    fenced: bool,
+    quote_depth: usize,
+) -> (usize, usize, Vec<Prefix>) {
     if fenced {
-        let content = fenced_content_range(source, range);
+        let content = fenced_content_range(source, range, quote_depth);
         (content.start, content.end, Vec::new())
     } else {
         let raw = &source[range.clone()];
