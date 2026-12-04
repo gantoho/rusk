@@ -271,6 +271,8 @@ fn caret_rect(bounds: Rectangle, state: &State) -> Rectangle {
             .last()
             .map_or((0.0, 0.0), |rect| (rect.x, rect.y)),
     };
+    // Keep the input-method window beside the painted caret on headings too.
+    let x = x * heading_scale_at_y(&state.headings, y);
     Rectangle::new(
         Point::new(origin.x + x, origin.y + y),
         Size::new(1.0, line_height_px()),
@@ -2040,6 +2042,18 @@ fn heading_draw_size(text: &str, level: u8, available: f32) -> Option<f32> {
     (size >= ui.font_size * 0.85).then_some(size)
 }
 
+/// The x scale of the heading line covering `y`, `1.0` for ordinary lines.
+/// `y` is measured from the top of the text, like the engine's coordinates.
+/// Looking the line up by its stored top avoids rounding a fractional pointer
+/// position onto the next line, which would miss the heading's scale.
+fn heading_scale_at_y(headings: &[(u8, f32, usize, f32)], y: f32) -> f32 {
+    let line_height = line_height_px();
+    headings
+        .iter()
+        .find(|(_, top, _, _)| y >= *top - 0.5 && y < *top + line_height - 0.5)
+        .map_or(1.0, |entry| entry.3)
+}
+
 /// Display lines whose heading text the renderer paints itself.
 ///
 /// This mirrors [`heading_draw_size`] exactly: the engine hides a line's glyphs
@@ -2841,8 +2855,11 @@ struct State {
     /// Block decorations, resolved against the wrapped layout.
     visuals: Vec<(BlockVisual, f32, f32)>,
     /// Heading lines painted by the renderer at their own size:
-    /// `(level, top, display line index)`.
-    headings: Vec<(u8, f32, usize)>,
+    /// `(level, top, display line index, painted x scale)`. The scale is the
+    /// heading size over the base size: the engine lays the line out at the
+    /// base size, so caret and selection coordinates on it need the same
+    /// scale to land on the painted glyphs.
+    headings: Vec<(u8, f32, usize, f32)>,
     /// Pre-resolved lines to draw through struck-through text.
     strikes: Vec<Rectangle>,
     /// Pre-resolved backgrounds behind inline code.
@@ -3127,8 +3144,14 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             if let BlockVisual::Heading(level) = visual {
                 for line in start..=end.min(line_count - 1) {
                     if hidden_headings.get(line).copied().unwrap_or(false) {
+                        let text = self.projected.line(line);
+                        let Some(size) = heading_draw_size(text, level, engine_size.width) else {
+                            continue;
+                        };
                         let line_top = probe_line(&mut state.engine, Position { line, column: 0 });
-                        state.headings.push((level, line_top, line));
+                        state
+                            .headings
+                            .push((level, line_top, line, size / ui.font_size));
                     }
                 }
             }
@@ -3737,7 +3760,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             // A deferred restyle leaves the engine's text un-highlighted for one
             // frame; painting the overlay then would double every heading.
             if !state.restyle_pending {
-                for &(level, top, line) in &state.headings {
+                for &(level, top, line, scale) in &state.headings {
                     let text = self.projected.line(line);
                     if text.trim().is_empty() {
                         continue;
@@ -3746,8 +3769,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     if y + line_height < bounds.y || y > bounds.y + bounds.height {
                         continue;
                     }
-                    let size =
-                        heading_draw_size(text, level, column_width).unwrap_or(ui.font_size * 0.85);
+                    let size = ui.font_size * scale;
                     let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
                     let mut font = ui.font;
                     font.weight = Weight::Bold;
@@ -3834,12 +3856,13 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         % 1_060)
                         < 530;
                     if blink_on {
+                        // The engine's x uses base-size advances; a heading line
+                        // is painted larger, so scale the caret onto the glyphs.
+                        let scale = heading_scale_at_y(&state.headings, position.y);
+                        let caret_x = position.x * scale;
                         // A soft glow behind the caret makes it easier to find.
                         let glow = Rectangle::new(
-                            Point::new(
-                                position.x + translation.x - 1.0,
-                                position.y + translation.y,
-                            ),
+                            Point::new(caret_x + translation.x - 1.0, position.y + translation.y),
                             Size::new(3.0, line_height),
                         );
                         renderer.fill_quad(
@@ -3854,7 +3877,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             ui.editor.caret_alpha(0.25),
                         );
                         let caret = Rectangle::new(
-                            Point::new(position.x + translation.x, position.y + translation.y),
+                            Point::new(caret_x + translation.x, position.y + translation.y),
                             Size::new(2.0, line_height),
                         );
                         renderer.fill_quad(
@@ -3872,9 +3895,19 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 }
                 editor::Selection::Range(rectangles) => {
                     for rectangle in rectangles {
+                        // Heading lines are painted wider than the engine's
+                        // base-size layout; stretch their highlight to match.
+                        let scale = heading_scale_at_y(&state.headings, rectangle.y);
+                        let highlight = Rectangle::new(
+                            Point::new(
+                                rectangle.x * scale + translation.x,
+                                rectangle.y + translation.y,
+                            ),
+                            Size::new(rectangle.width * scale, rectangle.height),
+                        );
                         renderer.fill_quad(
                             renderer::Quad {
-                                bounds: rectangle + translation,
+                                bounds: highlight,
                                 border: Border {
                                     radius: Radius::from(2.0),
                                     ..Border::default()
@@ -4389,10 +4422,16 @@ impl<AppMessage> Editor<'_, AppMessage> {
         // Map from widget space into the engine's text space: undo the padding
         // and the scroll offset.
         let metrics = ui().metrics;
-        let inner = Point::new(
+        let mut inner = Point::new(
             point.x - content_padding(width),
             point.y - metrics.content_padding_top + state.scroll,
         );
+        // A heading is painted wider than its engine layout, so undo the same
+        // scale before asking the engine which byte the pointer is over.
+        let scale = heading_scale_at_y(&state.headings, inner.y);
+        if scale != 1.0 {
+            inner.x /= scale;
+        }
         state.engine.perform(editor::Action::Click(inner));
         let position = state.engine.cursor().position;
         let source = projected.display_to_source(projected.display_byte(position));
