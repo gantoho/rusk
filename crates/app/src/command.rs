@@ -1,39 +1,14 @@
 //! The command registry.
 //!
-//! Every action the UI can trigger lives here once: the toolbar uses it for
-//! its icons and the command palette searches it. A command carries only its
-//! presentation metadata; [`message`] translates it into the message that
-//! actually performs the work.
+//! Every action the UI can trigger lives here once: the menu bar uses it for
+//! labels and shortcuts. A command carries only its presentation metadata;
+//! [`message`] translates it into the message that actually performs the work.
 
 use crate::app::Message;
 use crate::editor;
 use crate::find;
 
-/// The section a command belongs to, shown in the palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
-    File,
-    Edit,
-    Format,
-    View,
-    Theme,
-    Help,
-}
-
-impl Group {
-    pub fn label(self) -> &'static str {
-        match self {
-            Group::File => "文件",
-            Group::Edit => "编辑",
-            Group::Format => "格式",
-            Group::View => "视图",
-            Group::Theme => "主题",
-            Group::Help => "帮助",
-        }
-    }
-}
-
-/// One action offered by the toolbar, the palette and the keyboard.
+/// One action offered by the menu bar and the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     NewDocument,
@@ -67,94 +42,42 @@ pub enum Command {
 pub struct Meta {
     pub label: &'static str,
     pub shortcut: &'static str,
-    pub group: Group,
 }
 
 impl Meta {
-    const fn new(label: &'static str, shortcut: &'static str, group: Group) -> Self {
-        Self {
-            label,
-            shortcut,
-            group,
-        }
+    const fn new(label: &'static str, shortcut: &'static str) -> Self {
+        Self { label, shortcut }
     }
 }
-
-/// Every command, in palette order.
-const ALL: [Command; 24] = [
-    Command::NewDocument,
-    Command::OpenFile,
-    Command::OpenFolder,
-    Command::Save,
-    Command::SaveAs,
-    Command::Rename,
-    Command::Undo,
-    Command::Redo,
-    Command::Find,
-    Command::Replace,
-    Command::Bold,
-    Command::Italic,
-    Command::Link,
-    Command::ToggleMode,
-    Command::ToggleSidebar,
-    Command::ZoomIn,
-    Command::ZoomOut,
-    Command::ZoomReset,
-    Command::OpenSettings,
-    Command::OpenStudio,
-    Command::OpenThemeLab,
-    Command::Shortcuts,
-    Command::About,
-    Command::Quit,
-];
 
 /// The presentation metadata of a command.
 pub fn meta(command: Command) -> Meta {
     match command {
-        Command::NewDocument => Meta::new("新建文档", "Ctrl+N", Group::File),
-        Command::OpenFile => Meta::new("打开文件…", "Ctrl+O", Group::File),
-        Command::OpenFolder => Meta::new("打开文件夹…", "", Group::File),
-        Command::Save => Meta::new("保存", "Ctrl+S", Group::File),
-        Command::SaveAs => Meta::new("另存为…", "Ctrl+Shift+S", Group::File),
-        Command::Rename => Meta::new("重命名", "F2", Group::File),
-        Command::Undo => Meta::new("撤销", "Ctrl+Z", Group::Edit),
-        Command::Redo => Meta::new("重做", "Ctrl+Shift+Z", Group::Edit),
-        Command::Find => Meta::new("查找", "Ctrl+F", Group::Edit),
-        Command::Replace => Meta::new("查找并替换", "Ctrl+H", Group::Edit),
-        Command::Bold => Meta::new("加粗", "Ctrl+B", Group::Format),
-        Command::Italic => Meta::new("斜体", "Ctrl+I", Group::Format),
-        Command::Link => Meta::new("插入链接", "Ctrl+K", Group::Format),
-        Command::ToggleMode => Meta::new("切换预览 / 源码", "Ctrl+M", Group::View),
-        Command::ToggleSidebar => Meta::new("显示 / 隐藏侧边栏", "", Group::View),
-        Command::ZoomIn => Meta::new("放大字号", "", Group::View),
-        Command::ZoomOut => Meta::new("缩小字号", "", Group::View),
-        Command::ZoomReset => Meta::new("重置字号", "", Group::View),
-        Command::OpenSettings => Meta::new("设置…", "", Group::Theme),
-        Command::OpenStudio => Meta::new("主题工作台…", "", Group::Theme),
-        Command::OpenThemeLab => Meta::new("主题实验室（浏览器）…", "", Group::Theme),
-        Command::Shortcuts => Meta::new("键盘快捷键", "", Group::Help),
-        Command::About => Meta::new("关于 Rusk", "", Group::Help),
-        Command::Quit => Meta::new("退出", "", Group::File),
+        Command::NewDocument => Meta::new("新建文档", "Ctrl+N"),
+        Command::OpenFile => Meta::new("打开文件…", "Ctrl+O"),
+        Command::OpenFolder => Meta::new("打开文件夹…", ""),
+        Command::Save => Meta::new("保存", "Ctrl+S"),
+        Command::SaveAs => Meta::new("另存为…", "Ctrl+Shift+S"),
+        Command::Rename => Meta::new("重命名", "F2"),
+        Command::Undo => Meta::new("撤销", "Ctrl+Z"),
+        Command::Redo => Meta::new("重做", "Ctrl+Shift+Z"),
+        Command::Find => Meta::new("查找", "Ctrl+F"),
+        Command::Replace => Meta::new("查找并替换", "Ctrl+H"),
+        Command::Bold => Meta::new("加粗", "Ctrl+B"),
+        Command::Italic => Meta::new("斜体", "Ctrl+I"),
+        Command::Link => Meta::new("插入链接", "Ctrl+K"),
+        Command::ToggleMode => Meta::new("切换预览 / 源码", "Ctrl+M"),
+        Command::ToggleSidebar => Meta::new("显示 / 隐藏侧边栏", ""),
+        Command::ZoomIn => Meta::new("放大字号", ""),
+        Command::ZoomOut => Meta::new("缩小字号", ""),
+        Command::ZoomReset => Meta::new("重置字号", ""),
+        Command::OpenSettings => Meta::new("设置…", ""),
+        Command::OpenStudio => Meta::new("主题工作台…", ""),
+        Command::OpenThemeLab => Meta::new("主题实验室（浏览器）…", ""),
+        Command::Shortcuts => Meta::new("键盘快捷键", ""),
+        Command::About => Meta::new("关于 Rusk", ""),
+        Command::Quit => Meta::new("退出", ""),
     }
-}
-
-/// The commands matching `query`, in registry order. An empty query keeps
-/// everything; otherwise the label, group name and shortcut are searched
-/// case-insensitively.
-pub fn filtered(query: &str) -> Vec<Command> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return ALL.to_vec();
-    }
-    ALL.iter()
-        .copied()
-        .filter(|command| {
-            let meta = meta(*command);
-            meta.label.to_lowercase().contains(&needle)
-                || meta.group.label().to_lowercase().contains(&needle)
-                || meta.shortcut.to_lowercase().contains(&needle)
-        })
-        .collect()
 }
 
 /// The message that performs `command`.
@@ -192,27 +115,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_command_has_a_label() {
-        for command in ALL {
+    fn every_functional_command_has_a_label() {
+        // The menu rows are the only remaining consumers, so the labels that
+        // matter are the ones those rows render.
+        for command in [
+            Command::NewDocument,
+            Command::OpenFile,
+            Command::OpenFolder,
+            Command::Save,
+            Command::SaveAs,
+            Command::Rename,
+            Command::Undo,
+            Command::Redo,
+            Command::Find,
+            Command::Replace,
+            Command::Bold,
+            Command::Italic,
+            Command::Link,
+            Command::ToggleMode,
+            Command::ToggleSidebar,
+            Command::ZoomIn,
+            Command::ZoomOut,
+            Command::ZoomReset,
+            Command::OpenSettings,
+            Command::OpenStudio,
+            Command::OpenThemeLab,
+            Command::Shortcuts,
+            Command::About,
+            Command::Quit,
+        ] {
             assert!(!meta(command).label.is_empty());
         }
-    }
-
-    #[test]
-    fn an_empty_query_keeps_the_registry_order() {
-        assert_eq!(filtered(""), ALL.to_vec());
-        assert_eq!(filtered("   "), ALL.to_vec());
-    }
-
-    #[test]
-    fn queries_match_labels_groups_and_shortcuts() {
-        assert!(filtered("保存").contains(&Command::Save));
-        // The group name finds everything in that section.
-        assert!(filtered("主题").contains(&Command::OpenStudio));
-        // Shortcuts are searchable too.
-        assert!(filtered("ctrl+s").contains(&Command::Save));
-        // Matching is case-insensitive.
-        assert_eq!(filtered("CTRL+S"), filtered("ctrl+s"));
-        assert!(filtered("没有这个命令").is_empty());
     }
 }

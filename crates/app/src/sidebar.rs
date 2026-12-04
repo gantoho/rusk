@@ -153,13 +153,11 @@ impl Sidebar {
                     bottom: 10.0,
                     left: 10.0,
                 })
+                // The separator next to the sidebar draws the only edge; a
+                // border here would stack on the menu bar and status bar
+                // rules and read as a heavier line over the sidebar.
                 .style(move |_| container::Style {
                     background: Some(sidebar.background.into()),
-                    border: Border {
-                        color: sidebar.border,
-                        width: 1.0,
-                        radius: Radius::from(0.0),
-                    },
                     ..Default::default()
                 }),
         )

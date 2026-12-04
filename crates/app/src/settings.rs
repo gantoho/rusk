@@ -27,8 +27,7 @@ pub struct ThemeChoice {
 /// One page of the settings dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Theme,
-    Fonts,
+    /// Theme, fonts and layout all describe how the editor looks.
     Appearance,
     Behavior,
 }
@@ -84,7 +83,7 @@ impl PanelState {
         global_dir: Option<PathBuf>,
     ) -> Self {
         Self {
-            tab: Tab::Theme,
+            tab: Tab::Appearance,
             base: theme.clone(),
             draft: theme,
             path,
@@ -580,20 +579,17 @@ pub fn dialog(state: &PanelState, auto_reload: bool) -> Element<'static, AppMess
     let header = row![
         column![
             text("设置").size(16).color(shell.text),
-            text("主题、字体与外观").size(10).color(shell.muted),
+            text("外观与行为").size(10).color(shell.muted),
         ]
         .spacing(2),
         space::horizontal(),
-        ghost_action("打开主题工作台", Message::OpenStudio),
         icon_action("✕", Message::Close),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
 
     let nav = column![
-        nav_item(Tab::Theme, "◐", "主题", state.tab),
-        nav_item(Tab::Fonts, "Aa", "字体", state.tab),
-        nav_item(Tab::Appearance, "▦", "外观", state.tab),
+        nav_item(Tab::Appearance, "◐", "外观", state.tab),
         nav_item(Tab::Behavior, "◎", "行为", state.tab),
     ]
     .spacing(2)
@@ -628,15 +624,21 @@ pub fn dialog(state: &PanelState, auto_reload: bool) -> Element<'static, AppMess
         .width(Length::Fill)
         .height(Length::Fill);
 
-    let content = column![header, divider_horizontal(), panes, footer(state)]
-        .spacing(12)
-        .padding(Padding {
-            top: 18.0,
-            right: 20.0,
-            bottom: 14.0,
-            left: 20.0,
-        })
-        .height(Length::Fill);
+    let content = column![
+        header,
+        divider_horizontal(),
+        panes,
+        divider_horizontal(),
+        footer(state)
+    ]
+    .spacing(12)
+    .padding(Padding {
+        top: 18.0,
+        right: 20.0,
+        bottom: 14.0,
+        left: 20.0,
+    })
+    .height(Length::Fill);
 
     container(content)
         .width(Length::Fixed(720.0))
@@ -761,42 +763,49 @@ fn nav_item(
 
 fn tab_body(state: &PanelState, auto_reload: bool) -> Element<'static, AppMessage> {
     match state.tab {
-        Tab::Theme => theme_page(state),
-        Tab::Fonts => fonts_page(state),
         Tab::Appearance => appearance_page(state),
         Tab::Behavior => behavior_page(state, auto_reload),
     }
 }
 
-fn theme_page(state: &PanelState) -> Element<'static, AppMessage> {
-    let current = card(
-        column![
-            info_row("当前主题", state.draft.meta.name.clone()),
-            divider_horizontal(),
-            info_row(
-                "当前文件",
-                path_text(state.path.as_deref()).unwrap_or_else(|| "（内置主题）".to_owned()),
-            ),
+fn appearance_page(state: &PanelState) -> Element<'static, AppMessage> {
+    let shell = ui().shell;
+    let source = state
+        .choices
+        .iter()
+        .find(|choice| choice_selected(state, choice))
+        .map_or("内置", |choice| choice.source);
+
+    let mut current = column![
+        text("当前主题").size(9).color(shell.muted),
+        row![
+            text(state.draft.meta.name.clone())
+                .size(13)
+                .color(shell.text),
+            tag(source),
         ]
-        .spacing(10)
-        .into(),
-    );
-
-    column![
-        page_title("主题"),
-        page_hint("选择后会立即套用；保存后主窗口通过热重载更新。"),
-        current,
-        section_title("可用主题"),
-        card(theme_list(state)),
-        ghost_action("重新扫描", Message::RefreshThemes),
+        .spacing(8)
+        .align_y(Alignment::Center),
     ]
-    .spacing(10)
-    .width(Length::Fill)
-    .into()
-}
+    .spacing(4);
+    current = current.push(match &state.path {
+        Some(path) => text(path.display().to_string())
+            .size(9)
+            .color(shell.subtle)
+            .width(Length::Fill),
+        None => text("内置主题，随应用提供").size(9).color(shell.subtle),
+    });
 
-fn fonts_page(state: &PanelState) -> Element<'static, AppMessage> {
-    let settings = card(
+    let theme_header = row![
+        text("主题").size(11).color(shell.text),
+        space::horizontal(),
+        ghost_action("重新扫描", Message::RefreshThemes),
+        ghost_action("打开主题工作台", Message::OpenStudio),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let families = card(
         column![
             font_row(
                 "界面字体",
@@ -819,10 +828,16 @@ fn fonts_page(state: &PanelState) -> Element<'static, AppMessage> {
                     .unwrap_or_else(|| "（系统默认）".to_owned()),
                 Message::PickEditorFont,
             ),
-            divider_horizontal(),
+        ]
+        .spacing(10)
+        .into(),
+    );
+
+    let typography = card(
+        column![
             stepper(
                 "字号",
-                format!("{:.1}", state.draft.fonts.size),
+                format!("{} px", number(state.draft.fonts.size)),
                 Message::SetFontSize((state.draft.fonts.size - 1.0).clamp(8.0, 48.0)),
                 Message::SetFontSize((state.draft.fonts.size + 1.0).clamp(8.0, 48.0)),
             ),
@@ -870,24 +885,11 @@ fn fonts_page(state: &PanelState) -> Element<'static, AppMessage> {
         ..Default::default()
     });
 
-    column![
-        page_title("字体"),
-        page_hint("字体对话框由系统提供；字号与行高会立即生效。"),
-        settings,
-        section_title("预览"),
-        preview,
-    ]
-    .spacing(10)
-    .width(Length::Fill)
-    .into()
-}
-
-fn appearance_page(state: &PanelState) -> Element<'static, AppMessage> {
-    let metrics = card(
+    let layout = card(
         column![
             stepper(
                 "侧栏宽度",
-                format!("{:.0}", state.draft.metrics.sidebar_width),
+                format!("{} px", number(state.draft.metrics.sidebar_width)),
                 Message::SetSidebarWidth(
                     (state.draft.metrics.sidebar_width - 10.0).clamp(160.0, 480.0)
                 ),
@@ -897,22 +899,8 @@ fn appearance_page(state: &PanelState) -> Element<'static, AppMessage> {
             ),
             divider_horizontal(),
             stepper(
-                "控件圆角",
-                format!("{:.0}", state.draft.metrics.radius),
-                Message::SetRadius((state.draft.metrics.radius - 1.0).clamp(0.0, 24.0)),
-                Message::SetRadius((state.draft.metrics.radius + 1.0).clamp(0.0, 24.0)),
-            ),
-            divider_horizontal(),
-            stepper(
-                "卡片圆角",
-                format!("{:.0}", state.draft.metrics.card_radius),
-                Message::SetCardRadius((state.draft.metrics.card_radius - 1.0).clamp(0.0, 32.0)),
-                Message::SetCardRadius((state.draft.metrics.card_radius + 1.0).clamp(0.0, 32.0)),
-            ),
-            divider_horizontal(),
-            stepper(
-                "内容边距",
-                format!("{:.0}", state.draft.metrics.content_padding_x),
+                "正文左右边距",
+                format!("{} px", number(state.draft.metrics.content_padding_x)),
                 Message::SetPaddingX(
                     (state.draft.metrics.content_padding_x - 2.0).clamp(0.0, 120.0)
                 ),
@@ -922,8 +910,8 @@ fn appearance_page(state: &PanelState) -> Element<'static, AppMessage> {
             ),
             divider_horizontal(),
             stepper(
-                "顶部边距",
-                format!("{:.0}", state.draft.metrics.content_padding_top),
+                "正文顶部边距",
+                format!("{} px", number(state.draft.metrics.content_padding_top)),
                 Message::SetPaddingTop(
                     (state.draft.metrics.content_padding_top - 2.0).clamp(0.0, 120.0)
                 ),
@@ -936,10 +924,42 @@ fn appearance_page(state: &PanelState) -> Element<'static, AppMessage> {
         .into(),
     );
 
+    let corners = card(
+        column![
+            stepper(
+                "控件圆角",
+                format!("{} px", number(state.draft.metrics.radius)),
+                Message::SetRadius((state.draft.metrics.radius - 1.0).clamp(0.0, 24.0)),
+                Message::SetRadius((state.draft.metrics.radius + 1.0).clamp(0.0, 24.0)),
+            ),
+            divider_horizontal(),
+            stepper(
+                "卡片圆角",
+                format!("{} px", number(state.draft.metrics.card_radius)),
+                Message::SetCardRadius((state.draft.metrics.card_radius - 1.0).clamp(0.0, 32.0)),
+                Message::SetCardRadius((state.draft.metrics.card_radius + 1.0).clamp(0.0, 32.0)),
+            ),
+        ]
+        .spacing(10)
+        .into(),
+    );
+
     column![
         page_title("外观"),
-        page_hint("这些尺寸会立即应用到侧栏、卡片与正文排版。"),
-        metrics,
+        page_hint("主题、字体与版面尺寸，修改会立即应用。"),
+        theme_header,
+        card(current.into()),
+        card(theme_list(state)),
+        section_title("字体家族"),
+        families,
+        section_title("排版"),
+        typography,
+        section_title("预览"),
+        preview,
+        section_title("布局"),
+        layout,
+        section_title("圆角"),
+        corners,
     ]
     .spacing(10)
     .width(Length::Fill)
@@ -950,27 +970,20 @@ fn behavior_page(state: &PanelState, auto_reload: bool) -> Element<'static, AppM
     let reload = card(
         column![
             row![
-                text("自动重载主题文件")
-                    .size(10)
-                    .color(ui().shell.text)
-                    .width(Length::Fill),
-                ghost_action(
-                    if auto_reload {
-                        "已开启"
-                    } else {
-                        "已关闭"
-                    },
-                    Message::ToggleAutoReload
-                ),
+                column![
+                    text("自动重载主题文件").size(10).color(ui().shell.text),
+                    text("主题文件被外部保存后自动应用")
+                        .size(9)
+                        .color(ui().shell.muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                switch(auto_reload, Message::ToggleAutoReload),
             ]
             .align_y(Alignment::Center)
             .width(Length::Fill),
             divider_horizontal(),
-            row![
-                ghost_action("立即重载当前主题", Message::ReloadTheme),
-                ghost_action("重新扫描主题目录", Message::RefreshThemes),
-            ]
-            .spacing(6),
+            row![ghost_action("立即重载当前主题", Message::ReloadTheme)].width(Length::Fill),
         ]
         .spacing(10)
         .into(),
@@ -988,11 +1001,6 @@ fn behavior_page(state: &PanelState, auto_reload: bool) -> Element<'static, AppM
                 "全局目录",
                 path_text(state.global_dir.as_deref())
                     .unwrap_or_else(|| "（未找到全局目录）".to_owned()),
-            ),
-            divider_horizontal(),
-            info_row(
-                "当前文件",
-                path_text(state.path.as_deref()).unwrap_or_else(|| "（内置主题）".to_owned()),
             ),
         ]
         .spacing(10)
@@ -1012,26 +1020,19 @@ fn behavior_page(state: &PanelState, auto_reload: bool) -> Element<'static, AppM
         .into(),
     );
 
-    let mut body = column![
+    column![
         page_title("行为"),
         page_hint("控制主题文件的重载方式与保存位置。"),
+        section_title("重载"),
         reload,
         section_title("主题目录"),
         directories,
-        section_title("启动"),
+        section_title("启动顺序"),
         startup,
     ]
     .spacing(10)
-    .width(Length::Fill);
-
-    if let Some(status) = &state.status {
-        body = body.push(text(status.clone()).size(10).color(ui().shell.muted));
-    }
-    if state.dirty {
-        body = body.push(text("当前修改尚未保存").size(10).color(ui().shell.accent));
-    }
-
-    body.into()
+    .width(Length::Fill)
+    .into()
 }
 
 fn page_title(label: &'static str) -> Element<'static, AppMessage> {
@@ -1062,13 +1063,18 @@ fn font_row(label: &'static str, value: String, message: Message) -> Element<'st
 fn theme_list(state: &PanelState) -> Element<'static, AppMessage> {
     let mut list = column![].spacing(2).width(Length::Fill);
     for (index, choice) in state.choices.iter().enumerate() {
-        let selected = match &choice.path {
-            Some(path) => state.path.as_ref() == Some(path),
-            None => state.path.is_none() && state.base.meta.name == choice.label,
-        };
+        let selected = choice_selected(state, choice);
         list = list.push(theme_choice_row(index, choice, selected));
     }
     list.into()
+}
+
+/// Whether `choice` is the theme currently shown in the editor.
+fn choice_selected(state: &PanelState, choice: &ThemeChoice) -> bool {
+    match &choice.path {
+        Some(path) => state.path.as_ref() == Some(path),
+        None => state.path.is_none() && state.base.meta.name == choice.label,
+    }
 }
 
 fn theme_choice_row(
@@ -1078,17 +1084,26 @@ fn theme_choice_row(
 ) -> Element<'static, AppMessage> {
     let shell = ui().shell;
     let text_color = if selected { shell.text } else { shell.muted };
+    let mut labels = column![text(choice.label.clone()).size(12).color(text_color)]
+        .spacing(1)
+        .width(Length::Fill);
+    // Local themes carry their file name, so two themes with the same title
+    // stay distinguishable.
+    if let Some(path) = &choice.path {
+        let file = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        labels = labels.push(text(file).size(9).color(shell.subtle));
+    }
     button(
         row![
             text(if selected { "✓" } else { "" })
                 .size(10)
                 .color(shell.accent)
                 .width(Length::Fixed(14.0)),
-            text(choice.label.clone())
-                .size(12)
-                .color(text_color)
-                .width(Length::Fill),
-            text(choice.source).size(9).color(shell.subtle),
+            labels,
+            tag(choice.source),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -1198,6 +1213,93 @@ fn stepper(
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
+}
+
+/// A small source badge, so built-in and local themes read at a glance.
+fn tag(label: &'static str) -> Element<'static, AppMessage> {
+    container(text(label).size(9).color(ui().shell.muted))
+        .padding(Padding {
+            top: 2.0,
+            right: 6.0,
+            bottom: 2.0,
+            left: 6.0,
+        })
+        .style(|_| container::Style {
+            background: Some(ui().shell.pressed.into()),
+            border: Border {
+                color: ui().shell.border,
+                width: 1.0,
+                radius: Radius::from(6.0),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// An on/off switch: a pill track whose knob slides to the active side.
+fn switch(on: bool, message: Message) -> Element<'static, AppMessage> {
+    let shell = ui().shell;
+    let knob = container(space::horizontal())
+        .width(Length::Fixed(12.0))
+        .height(Length::Fixed(12.0))
+        .style(|_| container::Style {
+            background: Some(iced::Color::WHITE.into()),
+            border: Border {
+                color: iced::Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(6.0),
+            },
+            ..Default::default()
+        });
+    let track = container(knob)
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(18.0))
+        .padding(Padding {
+            top: 3.0,
+            right: 3.0,
+            bottom: 3.0,
+            left: 3.0,
+        })
+        .align_x(if on { Alignment::End } else { Alignment::Start })
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(if on { shell.accent } else { shell.border }.into()),
+            border: Border {
+                color: iced::Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(9.0),
+            },
+            ..Default::default()
+        });
+    button(track)
+        .on_press(AppMessage::Panel(message))
+        .padding(0)
+        .style(|_theme, status| {
+            let background = match status {
+                button::Status::Hovered => Some(ui().shell.hover.into()),
+                button::Status::Pressed => Some(ui().shell.pressed.into()),
+                _ => None,
+            };
+            button::Style {
+                background,
+                border: Border {
+                    color: iced::Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: Radius::from(9.0),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+/// Whole values read without a trailing `.0` (15 rather than 15.0).
+fn number(value: f32) -> String {
+    if (value - value.round()).abs() < 0.05 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    }
 }
 
 fn ghost_action(label: impl Into<String>, message: Message) -> Element<'static, AppMessage> {

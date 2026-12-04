@@ -18,7 +18,6 @@ use crate::command;
 use crate::editor::{self, Projected};
 use crate::find;
 use crate::menu;
-use crate::palette;
 use crate::session::Session;
 use crate::settings;
 use crate::sidebar::{self, Sidebar, SidebarTab};
@@ -175,8 +174,6 @@ struct App {
     sidebar_visible: bool,
     /// The top-level menu currently open in the in-app menu bar.
     open_menu: Option<menu::Menu>,
-    /// The command palette, when it is open.
-    palette: Option<palette::State>,
     /// The right-click menu in the file tree, when it is open.
     context_menu: Option<ContextMenu>,
     /// The last pointer position over the sidebar, in window coordinates.
@@ -294,7 +291,6 @@ impl App {
             sidebar,
             sidebar_visible: true,
             open_menu: None,
-            palette: None,
             context_menu: None,
             sidebar_cursor: iced::Point::ORIGIN,
             base_font_size,
@@ -738,8 +734,6 @@ pub enum Message {
     ShowShortcuts,
     /// Describe the app in the status bar.
     About,
-    /// The command palette is open and sent an action.
-    Palette(palette::Message),
     /// Open or close a top-level menu in the in-app menu bar.
     ToggleMenu(menu::Menu),
     /// Move the open menu to another top-level entry.
@@ -779,32 +773,6 @@ pub enum Message {
 
 impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
-        // The palette listener stays wired while the card is closed, so the
-        // arrows and Esc it forwards are meaningless here. Drop them before
-        // the keyboard-reset rule below: otherwise an arrow key typed in the
-        // find bar would hand the keyboard back to the editor.
-        if self.palette.is_none()
-            && matches!(&message, Message::Palette(action) if !matches!(action, palette::Message::Open))
-        {
-            return Task::none();
-        }
-        // The palette is modal, and it owns the keyboard. Gate before the
-        // keyboard-reset rule below: a keystroke meant for the palette (say,
-        // Ctrl+F arriving while it is open) must not hand the keyboard back
-        // to the editor. Only the palette itself and the background ticks pass.
-        if self.palette.is_some()
-            && !matches!(
-                &message,
-                Message::Palette(_)
-                    | Message::ThemeTick
-                    | Message::LabTick
-                    | Message::Blink
-                    | Message::Quit
-                    | Message::CloseRequested(_)
-            )
-        {
-            return Task::none();
-        }
         // Esc dismisses the file tree's context menu first, then leaves an
         // inline rename, then closes an open menu even when no find bar owns
         // the key.
@@ -832,7 +800,6 @@ impl App {
             Message::Find(_)
                 | Message::RenameChanged(_)
                 | Message::RenameSubmit
-                | Message::Palette(_)
                 | Message::SidebarCursor(_)
                 | Message::ContextMenuRequest(_)
                 | Message::CloseContextMenu
@@ -852,10 +819,9 @@ impl App {
             self.context_menu = None;
             self.find_keys.set(false);
         }
-        // Both dialogs are modal: while either is open, editor and palette
-        // messages are ignored so the document behind them cannot change.
-        // Only the dialogs' own controls (and the ticks that keep the UI
-        // alive) may pass through.
+        // The settings dialog is modal: while it is open, editor messages are
+        // ignored so the document behind it cannot change. Only its own
+        // controls (and the ticks that keep the UI alive) may pass through.
         if self.panel.is_some()
             && !matches!(
                 &message,
@@ -1088,15 +1054,11 @@ impl App {
             }
             Message::ShowShortcuts => {
                 self.notice = Some(Notice::Info(
-                    "Ctrl+Shift+P 命令面板 · Ctrl+F 查找 · Ctrl+S 保存 · Ctrl+O 打开 · Ctrl+M 预览 · F5 刷新"
-                        .to_owned(),
+                    "Ctrl+F 查找 · Ctrl+S 保存 · Ctrl+O 打开 · Ctrl+M 预览 · F5 刷新".to_owned(),
                 ));
             }
             Message::About => {
                 self.notice = Some(Notice::Info("Rusk — 源码优先的 Markdown 编辑器".to_owned()));
-            }
-            Message::Palette(message) => {
-                return self.apply_palette(message);
             }
             Message::ToggleMenu(menu) => {
                 self.open_menu = if self.open_menu == Some(menu) {
@@ -1120,7 +1082,6 @@ impl App {
                 self.open_menu = None;
                 return match action {
                     menu::Action::Command(command) => self.update(command::message(command)),
-                    menu::Action::Palette => self.update(Message::Palette(palette::Message::Open)),
                 };
             }
             Message::CopyToken(token) => {
@@ -1167,7 +1128,6 @@ impl App {
                 if self.doc.dirty() {
                     // The close must wait for the unsaved-changes decision;
                     // the newest intent (this window id) replaces any older one.
-                    self.palette = None;
                     self.open_menu = None;
                     self.confirm = Some(Pending::Quit(Some(id)));
                 } else {
@@ -1699,71 +1659,6 @@ impl App {
         self.open_file(path);
     }
 
-    /// Run one command-palette action.
-    fn apply_palette(&mut self, message: palette::Message) -> Task<Message> {
-        match message {
-            palette::Message::Open => {
-                if self.palette.is_some() {
-                    // The shortcut toggles the card, as it does in editors.
-                    self.palette = None;
-                    self.find_keys.set(false);
-                    return Task::none();
-                }
-                // The two overlays never share the keyboard.
-                self.find = None;
-                self.open_menu = None;
-                self.sidebar.cancel_rename();
-                self.context_menu = None;
-                self.palette = Some(palette::State::default());
-                self.find_keys.set(true);
-                iced::widget::operation::focus(palette::INPUT_ID)
-            }
-            palette::Message::Close => {
-                self.palette = None;
-                self.find_keys.set(false);
-                Task::none()
-            }
-            palette::Message::Query(query) => {
-                if let Some(state) = &mut self.palette {
-                    state.query = query;
-                    state.selected = 0;
-                    return palette::scroll_task(state);
-                }
-                Task::none()
-            }
-            palette::Message::Next => {
-                if let Some(state) = &mut self.palette {
-                    state.step(1);
-                    return palette::scroll_task(state);
-                }
-                Task::none()
-            }
-            palette::Message::Prev => {
-                if let Some(state) = &mut self.palette {
-                    state.step(-1);
-                    return palette::scroll_task(state);
-                }
-                Task::none()
-            }
-            palette::Message::Activate => {
-                let Some(state) = &self.palette else {
-                    return Task::none();
-                };
-                let Some(command) = palette::selected_command(state) else {
-                    return Task::none();
-                };
-                self.palette = None;
-                self.find_keys.set(false);
-                self.update(command::message(command))
-            }
-            palette::Message::Run(command) => {
-                self.palette = None;
-                self.find_keys.set(false);
-                self.update(command::message(command))
-            }
-        }
-    }
-
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             // Closing the window goes through the app so unsaved edits can be
@@ -1772,9 +1667,6 @@ impl App {
             // The find bar listens globally: Ctrl+F / Ctrl+H open it, F3 steps
             // through matches and Esc closes it, wherever the focus is.
             iced::event::listen_with(find::key_event),
-            // The palette listens for Ctrl+Shift+P and, while it is open, the
-            // arrow keys and Esc.
-            iced::event::listen_with(palette::key_event),
             // Dropping a file on the window opens it, through the same
             // unsaved-changes gate as the sidebar list.
             iced::event::listen_with(dropped_file),
@@ -1869,10 +1761,14 @@ impl App {
         }
 
         let body: Element<'_, Message> = if self.sidebar_visible {
-            row![self.sidebar.view(&self.doc, &self.outline), editor_area]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            row![
+                self.sidebar.view(&self.doc, &self.outline),
+                sidebar_divider(),
+                editor_area
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
         } else {
             editor_area
         };
@@ -1951,32 +1847,6 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
-        }
-
-        if let Some(state) = &self.palette {
-            // Clicking the dimmed backdrop dismisses the card; clicks inside
-            // it are claimed by its own widgets first.
-            let overlay = mouse_area(
-                container(palette::dialog(state))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding(Padding {
-                        top: 96.0,
-                        right: 32.0,
-                        bottom: 32.0,
-                        left: 32.0,
-                    })
-                    .center_x(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.55).into()),
-                        ..Default::default()
-                    }),
-            )
-            .on_press(Message::Palette(palette::Message::Close));
-            content = stack![content, overlay]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
         }
 
         if let Some(panel) = &self.panel {
@@ -2168,6 +2038,18 @@ fn divider() -> Element<'static, Message> {
         .width(Length::Fill)
         .style(|_| container::Style {
             background: Some(ui().status_bar.border.into()),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// The one-pixel rule between the sidebar and the editor.
+fn sidebar_divider() -> Element<'static, Message> {
+    container(space::horizontal())
+        .width(Length::Fixed(1.0))
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(ui().sidebar.border.into()),
             ..Default::default()
         })
         .into()
@@ -3311,19 +3193,6 @@ mod tests {
         let _ = app.update(command::message(command::Command::Bold));
 
         assert_eq!(app.doc.text(), "hello **world**");
-    }
-
-    #[test]
-    fn escape_dismisses_the_command_palette() {
-        let mut app = test_app();
-        let _ = app.update(Message::Palette(palette::Message::Open));
-        assert!(app.palette.is_some(), "the palette opens");
-        assert!(app.find_keys.get(), "the palette owns the keyboard");
-
-        let _ = app.update(Message::Palette(palette::Message::Close));
-
-        assert!(app.palette.is_none(), "Esc dismisses the palette");
-        assert!(!app.find_keys.get(), "closing hands the keyboard back");
     }
 
     #[test]

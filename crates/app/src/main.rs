@@ -9,7 +9,6 @@ mod highlight;
 mod inspector;
 mod menu;
 mod native_dialog;
-mod palette;
 mod session;
 mod settings;
 mod sidebar;

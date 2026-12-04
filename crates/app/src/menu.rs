@@ -6,8 +6,7 @@
 //!
 //! The bar is grouped by task — 文件 / 编辑 / 格式 / 视图 / 主题 / 帮助 — and
 //! every item comes from the command registry, so labels, shortcuts and
-//! behaviour stay in one place. The command palette remains available from
-//! 视图 and from its `Ctrl+Shift+P` shortcut.
+//! behaviour stay in one place.
 
 use iced::border::Radius;
 use iced::widget::{button, column, container, mouse_area, row, space, text};
@@ -30,8 +29,6 @@ const CARD_WIDTH: f32 = 240.0;
 pub enum Action {
     /// Run a registry command.
     Command(Command),
-    /// Open the command palette.
-    Palette,
 }
 
 /// A top-level menu.
@@ -82,11 +79,10 @@ impl Menu {
 #[derive(Debug, Clone, Copy)]
 enum Row {
     Command(Command),
-    Palette,
     Separator,
 }
 
-use Row::{Command as Cmd, Palette as PaletteRow, Separator as Sep};
+use Row::{Command as Cmd, Separator as Sep};
 
 /// The planned contents of each menu.
 fn rows(menu: Menu) -> &'static [Row] {
@@ -100,6 +96,8 @@ fn rows(menu: Menu) -> &'static [Row] {
             Cmd(Command::SaveAs),
             Cmd(Command::Rename),
             Sep,
+            Cmd(Command::OpenSettings),
+            Sep,
             Cmd(Command::Quit),
         ],
         Menu::Edit => &[
@@ -111,8 +109,6 @@ fn rows(menu: Menu) -> &'static [Row] {
         ],
         Menu::Format => &[Cmd(Command::Bold), Cmd(Command::Italic), Cmd(Command::Link)],
         Menu::View => &[
-            PaletteRow,
-            Sep,
             Cmd(Command::ToggleMode),
             Cmd(Command::ToggleSidebar),
             Sep,
@@ -120,11 +116,7 @@ fn rows(menu: Menu) -> &'static [Row] {
             Cmd(Command::ZoomOut),
             Cmd(Command::ZoomReset),
         ],
-        Menu::Theme => &[
-            Cmd(Command::OpenSettings),
-            Cmd(Command::OpenStudio),
-            Cmd(Command::OpenThemeLab),
-        ],
+        Menu::Theme => &[Cmd(Command::OpenStudio), Cmd(Command::OpenThemeLab)],
         Menu::Help => &[Cmd(Command::Shortcuts), Cmd(Command::About)],
     }
 }
@@ -244,12 +236,10 @@ fn item_row(row: Row) -> Element<'static, Message> {
             let meta = command::meta(command);
             (meta.label, meta.shortcut)
         }
-        Row::Palette => ("命令面板…", "Ctrl+Shift+P"),
         Row::Separator => ("", ""),
     };
     let action = match row {
         Row::Command(command) => Action::Command(command),
-        Row::Palette => Action::Palette,
         Row::Separator => return separator(),
     };
 
