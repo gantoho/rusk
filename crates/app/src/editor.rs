@@ -2582,6 +2582,15 @@ fn format_style(run: &Run) -> Format<Font> {
     }
 }
 
+/// A one-shot keyboard request from the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusRequest {
+    /// Hand the keyboard back to the document.
+    Focus,
+    /// Drop the caret, e.g. when another document opens.
+    Blur,
+}
+
 /// A source editor widget.
 pub struct Editor<'a, AppMessage> {
     doc: &'a Document,
@@ -2592,6 +2601,8 @@ pub struct Editor<'a, AppMessage> {
     find: Vec<std::ops::Range<usize>>,
     /// One-shot ask from the app: scroll back to the caret on the next layout.
     reveal: &'a Cell<bool>,
+    /// One-shot ask from the app: take or drop the keyboard.
+    focus_request: &'a Cell<Option<FocusRequest>>,
     /// While the find input holds the keyboard, the editor must not act on
     /// key events: every widget sees every event, so this flag is the only
     /// thing keeping typing out of the document.
@@ -2603,11 +2614,13 @@ pub struct Editor<'a, AppMessage> {
 
 impl<'a, AppMessage> Editor<'a, AppMessage> {
     /// Create an editor that renders `doc` through `projected`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         doc: &'a Document,
         projected: &'a Projected,
         find: Vec<std::ops::Range<usize>>,
         reveal: &'a Cell<bool>,
+        focus_request: &'a Cell<Option<FocusRequest>>,
         find_keys: &'a Cell<bool>,
         measure: Measure,
         on_message: impl Fn(Message) -> AppMessage + 'a,
@@ -2617,6 +2630,7 @@ impl<'a, AppMessage> Editor<'a, AppMessage> {
             projected,
             find,
             reveal,
+            focus_request,
             find_keys,
             measure,
             on_message: Box::new(on_message),
@@ -2860,6 +2874,9 @@ struct State {
     layout_width: f32,
     layout_height: f32,
     focused: bool,
+    /// Whether the caret owned the keyboard when the window lost focus, so
+    /// returning to the window restores it only in that case.
+    restore_focus: bool,
     /// The IME composition preview, drawn by the runtime over the caret.
     preedit: Option<(String, Option<Range<usize>>)>,
     dragging: bool,
@@ -2932,7 +2949,8 @@ impl State {
         Self {
             engine: TextEngine::with_text(""),
             text: String::new(),
-            focused: true,
+            focused: false,
+            restore_focus: false,
             preedit: None,
             dragging: false,
             drag_anchor: 0,
@@ -3698,8 +3716,11 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             }
 
             // Current-line band: a full-width tint behind the caret's own
-            // line, drawn over the block cards but under the text.
-            if let editor::Selection::Caret(position) = state.engine.selection() {
+            // line, drawn over the block cards but under the text. It belongs
+            // to the focused editor, like the caret.
+            if state.focused
+                && let editor::Selection::Caret(position) = state.engine.selection()
+            {
                 let mut band_color = ui.editor.selection;
                 band_color.a *= 0.3;
                 renderer.fill_quad(
@@ -3903,7 +3924,9 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 );
             }
 
-            if let editor::Selection::Caret(position) = state.engine.selection() {
+            if state.focused
+                && let editor::Selection::Caret(position) = state.engine.selection()
+            {
                 // The caret blinks on a 1.06 s cycle, half on half off,
                 // matching the cadence of desktop text fields. The
                 // subscription only needs to repaint, so the phase lives
@@ -3998,6 +4021,21 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
     ) {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
+
+        // One-shot requests from the app: a document opening drops the caret,
+        // closing the find bar hands the keyboard back.
+        if let Some(request) = self.focus_request.take() {
+            match request {
+                FocusRequest::Focus => state.focused = true,
+                FocusRequest::Blur => {
+                    state.focused = false;
+                    state.preedit = None;
+                    state.dragging = false;
+                    state.scrollbar = None;
+                }
+            }
+            shell.request_redraw();
+        }
 
         // The runtime only honours an input method request during a redraw, so
         // the request has to be made here; one made while handling a click or a
@@ -4167,6 +4205,12 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     state.drag_anchor = byte;
                     self.publish(shell, Message::Select(Selection::caret(byte)));
                     shell.capture_event();
+                } else if state.focused {
+                    // A press anywhere else takes the keyboard away, so the
+                    // caret stops blinking until the document is clicked again.
+                    state.focused = false;
+                    state.preedit = None;
+                    shell.request_redraw();
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -4392,15 +4436,16 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 }
             }
             Event::Window(window::Event::Unfocused) => {
+                state.restore_focus = state.focused;
                 state.focused = false;
                 state.preedit = None;
             }
             Event::Window(window::Event::Focused) => {
                 // Switching to another application clears the keyboard focus;
                 // take it back when the window returns so typing works without
-                // an extra click. The find bar and rename field still win
-                // through their own gate.
-                state.focused = true;
+                // an extra click, but only if the caret had it before. A
+                // document opened without focus stays unfocused.
+                state.focused = state.restore_focus;
                 shell.request_redraw();
             }
             Event::InputMethod(input_method::Event::Preedit(content, selection)) => {
@@ -4726,16 +4771,27 @@ fn motion_of(named: key::Named, command: bool) -> Option<editor::Motion> {
 }
 
 /// Build the editor element.
+#[allow(clippy::too_many_arguments)]
 pub fn editor<'a, AppMessage>(
     doc: &'a Document,
     projected: &'a Projected,
     find: Vec<std::ops::Range<usize>>,
     reveal: &'a Cell<bool>,
+    focus_request: &'a Cell<Option<FocusRequest>>,
     find_keys: &'a Cell<bool>,
     measure: Measure,
     on_message: impl Fn(Message) -> AppMessage + 'a,
 ) -> Editor<'a, AppMessage> {
-    Editor::new(doc, projected, find, reveal, find_keys, measure, on_message)
+    Editor::new(
+        doc,
+        projected,
+        find,
+        reveal,
+        focus_request,
+        find_keys,
+        measure,
+        on_message,
+    )
 }
 
 #[cfg(test)]

@@ -79,6 +79,9 @@ struct Studio {
     /// One-shot reveal flag for the preview editor; never set, because the
     /// preview caret is already visible.
     reveal: std::cell::Cell<bool>,
+    /// One-shot focus request for the preview; never set, because the preview
+    /// is read-only.
+    preview_focus: std::cell::Cell<Option<editor::FocusRequest>>,
     /// The preview has no find bar, so the editor always holds the keyboard.
     find_keys: std::cell::Cell<bool>,
 }
@@ -120,6 +123,7 @@ impl Studio {
             status: None,
             dirty: false,
             reveal: std::cell::Cell::new(false),
+            preview_focus: std::cell::Cell::new(None),
             find_keys: std::cell::Cell::new(false),
         };
         studio.refresh_inputs();
@@ -383,6 +387,7 @@ impl Studio {
                     &self.projected,
                     Vec::new(),
                     &self.reveal,
+                    &self.preview_focus,
                     &self.find_keys,
                     editor::Measure::Narrow,
                     |_| Message::Ignore,

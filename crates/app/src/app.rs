@@ -186,6 +186,8 @@ struct App {
     /// Whether the find input holds the keyboard. Key events reach every
     /// widget, so the editor gates on this flag while the bar is typing.
     find_keys: std::cell::Cell<bool>,
+    /// One-shot ask to the editor: take or drop the caret.
+    editor_focus: std::cell::Cell<Option<editor::FocusRequest>>,
     /// The last resolved match set, so typing a query does not rescan the
     /// document on every frame and every selection move.
     find_cache: std::cell::RefCell<Option<FindCache>>,
@@ -320,6 +322,7 @@ impl App {
             find: None,
             reveal: std::cell::Cell::new(false),
             find_keys: std::cell::Cell::new(false),
+            editor_focus: std::cell::Cell::new(None),
             find_cache: std::cell::RefCell::new(None),
             sidebar,
             sidebar_visible: true,
@@ -883,6 +886,8 @@ impl App {
             if self.sidebar.is_renaming() {
                 self.sidebar.cancel_rename();
                 self.find_keys.set(false);
+                // The rename field had the keyboard; Esc gives it back.
+                self.editor_focus.set(Some(editor::FocusRequest::Focus));
                 return Task::none();
             }
             if self.find.is_none() && self.open_menu.is_some() {
@@ -1172,13 +1177,17 @@ impl App {
                 if !focused && self.sidebar.is_renaming() {
                     self.sidebar.cancel_rename();
                     self.find_keys.set(false);
+                    self.editor_focus.set(Some(editor::FocusRequest::Focus));
                 }
             }
             Message::ContextMenuRequest(path) => {
+                // A menu is an operation outside the document, so the caret
+                // lets go of the keyboard while it is open.
                 self.context_menu = Some(ContextMenu {
                     path,
                     anchor: self.sidebar_cursor,
                 });
+                self.editor_focus.set(Some(editor::FocusRequest::Blur));
                 self.find_keys.set(true);
             }
             Message::CloseContextMenu => {
@@ -1351,6 +1360,9 @@ impl App {
         match message {
             find::Message::Open { replace } => {
                 self.find_keys.set(true);
+                // The bar takes the keyboard, so the caret stops blinking
+                // behind it.
+                self.editor_focus.set(Some(editor::FocusRequest::Blur));
                 self.sidebar.cancel_rename();
                 self.context_menu = None;
                 let state = self.find.get_or_insert_with(find::State::default);
@@ -1379,6 +1391,7 @@ impl App {
                 // what keeps the editor's sticky focus from eating keystrokes.
                 self.find = None;
                 self.find_keys.set(false);
+                self.editor_focus.set(Some(editor::FocusRequest::Focus));
                 Task::none()
             }
             find::Message::Query(query) => {
@@ -1638,6 +1651,9 @@ impl App {
         };
         self.sidebar.reveal(&path);
         if opened {
+            // A document opens without the caret, so it never steals the
+            // keyboard from whatever the user was doing.
+            self.editor_focus.set(Some(editor::FocusRequest::Blur));
             self.remember_session();
         }
     }
@@ -1728,6 +1744,9 @@ impl App {
         self.sidebar.set_tab(SidebarTab::Files);
         self.sidebar.start_rename(&path);
         self.find_keys.set(true);
+        // Renaming is a sidebar operation, so the document lets go of the
+        // caret; finishing the rename hands it back.
+        self.editor_focus.set(Some(editor::FocusRequest::Blur));
         iced::widget::operation::focus(sidebar::RENAME_INPUT_ID)
     }
 
@@ -1737,6 +1756,8 @@ impl App {
             return Task::none();
         };
         self.find_keys.set(false);
+        // The rename field had the keyboard; give it back to the document.
+        self.editor_focus.set(Some(editor::FocusRequest::Focus));
         let name = name.trim();
         if name.is_empty() {
             return Task::none();
@@ -1886,6 +1907,7 @@ impl App {
             &self.projected,
             matches,
             &self.reveal,
+            &self.editor_focus,
             &self.find_keys,
             self.measure,
             Message::Editor,
