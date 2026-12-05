@@ -167,7 +167,7 @@ impl Sidebar {
         body = body.push(match self.tab {
             SidebarTab::Files => row![
                 section_label("工作区"),
-                sort_picker(self.explorer.sort),
+                sort_picker(self.explorer.sort, self.explorer.reverse),
                 refresh_button(),
             ]
             .spacing(4)
@@ -534,14 +534,13 @@ fn outline_items(
                 container(text("")).width(Length::Fixed(16.0)).into()
             };
 
-            let label = container(text(item.text.clone()).size(size).font(font).color(color)).padding(
-                Padding {
+            let label = container(text(item.text.clone()).size(size).font(font).color(color))
+                .padding(Padding {
                     top: 6.0,
                     right: 10.0,
                     bottom: 6.0,
                     left: 4.0,
-                },
-            );
+                });
 
             items = items.push(
                 container(
@@ -786,13 +785,14 @@ fn refresh_button() -> Element<'static, Message> {
         .into()
 }
 
-/// The three-way sort switch for the file tree.
-fn sort_picker(current: SortMode) -> Element<'static, Message> {
+/// The sort switch for the file tree. The active mode carries an arrow showing
+/// the order, and pressing it again reverses that order.
+fn sort_picker(current: SortMode, reverse: bool) -> Element<'static, Message> {
     container(
         row![
-            sort_button("名称", SortMode::Name, current),
-            sort_button("时间", SortMode::Modified, current),
-            sort_button("大小", SortMode::Size, current),
+            sort_button("名称", SortMode::Name, current, reverse),
+            sort_button("时间", SortMode::Modified, current, reverse),
+            sort_button("大小", SortMode::Size, current, reverse),
         ]
         .spacing(1),
     )
@@ -816,8 +816,20 @@ fn sort_button(
     label: &'static str,
     mode: SortMode,
     current: SortMode,
+    reverse: bool,
 ) -> Element<'static, Message> {
     let active = mode == current;
+    // "time" and "size" read best newest/largest first, so their natural order
+    // is the descending one.
+    let descending = match mode {
+        SortMode::Name => reverse,
+        SortMode::Modified | SortMode::Size => !reverse,
+    };
+    let label = if active {
+        format!("{label} {}", if descending { "↓" } else { "↑" })
+    } else {
+        label.to_owned()
+    };
     let tabs = ui().tabs;
     button(
         text(label)
@@ -909,21 +921,18 @@ struct FileEntry {
 }
 
 /// Order one folder's files. The metadata orders put the newest/largest first
-/// and fall back to the name, so equal keys keep a predictable order.
-fn sort_files(files: &mut [FileEntry], mode: SortMode) {
-    match mode {
-        SortMode::Name => files.sort_by_key(|file| file.name.to_lowercase()),
-        SortMode::Modified => files.sort_by(|a, b| {
-            b.modified
-                .cmp(&a.modified)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        }),
-        SortMode::Size => files.sort_by(|a, b| {
-            b.size
-                .cmp(&a.size)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        }),
-    }
+/// and fall back to the name, so equal keys keep a predictable order. `reverse`
+/// flips the whole order, including the name tie-break.
+fn sort_files(files: &mut [FileEntry], mode: SortMode, reverse: bool) {
+    let by_name = |a: &FileEntry, b: &FileEntry| a.name.to_lowercase().cmp(&b.name.to_lowercase());
+    files.sort_by(|a, b| {
+        let order = match mode {
+            SortMode::Name => by_name(a, b),
+            SortMode::Modified => b.modified.cmp(&a.modified).then_with(|| by_name(a, b)),
+            SortMode::Size => b.size.cmp(&a.size).then_with(|| by_name(a, b)),
+        };
+        if reverse { order.reverse() } else { order }
+    });
 }
 
 /// The file tree: a folder to browse, or a single file.
@@ -933,6 +942,8 @@ struct Explorer {
     entries: Vec<ExplorerEntry>,
     expanded: HashSet<PathBuf>,
     sort: SortMode,
+    /// Whether the chosen order is flipped.
+    reverse: bool,
 }
 
 impl Explorer {
@@ -985,10 +996,13 @@ impl Explorer {
     }
 
     fn set_sort(&mut self, sort: SortMode) {
-        if self.sort != sort {
+        if self.sort == sort {
+            self.reverse = !self.reverse;
+        } else {
             self.sort = sort;
-            self.rebuild();
+            self.reverse = false;
         }
+        self.rebuild();
     }
 
     /// Re-read the folders currently expanded, picking up files added or
@@ -1052,8 +1066,11 @@ impl Explorer {
             }
         }
 
-        folders.sort_by_key(|(name, _)| name.to_lowercase());
-        sort_files(&mut files, self.sort);
+        folders.sort_by(|a, b| {
+            let order = a.0.to_lowercase().cmp(&b.0.to_lowercase());
+            if self.reverse { order.reverse() } else { order }
+        });
+        sort_files(&mut files, self.sort, self.reverse);
 
         for (name, path) in folders {
             let expanded = self.expanded.contains(&path);
@@ -1228,13 +1245,37 @@ mod tests {
             size: 0,
         });
 
-        sort_files(&mut files, SortMode::Name);
+        sort_files(&mut files, SortMode::Name, false);
         assert_eq!(names(&files), vec!["a.md", "b.md", "c.md", "z.md"]);
 
-        sort_files(&mut files, SortMode::Modified);
+        sort_files(&mut files, SortMode::Modified, false);
         assert_eq!(names(&files), vec!["c.md", "b.md", "a.md", "z.md"]);
 
-        sort_files(&mut files, SortMode::Size);
+        sort_files(&mut files, SortMode::Size, false);
         assert_eq!(names(&files), vec!["a.md", "c.md", "b.md", "z.md"]);
+
+        sort_files(&mut files, SortMode::Name, true);
+        assert_eq!(names(&files), vec!["z.md", "c.md", "b.md", "a.md"]);
+
+        sort_files(&mut files, SortMode::Modified, true);
+        assert_eq!(names(&files), vec!["z.md", "a.md", "b.md", "c.md"]);
+
+        sort_files(&mut files, SortMode::Size, true);
+        assert_eq!(names(&files), vec!["z.md", "b.md", "c.md", "a.md"]);
+    }
+
+    #[test]
+    fn pressing_the_active_sort_reverses_it() {
+        let mut explorer = Explorer::default();
+
+        explorer.set_sort(SortMode::Size);
+        assert_eq!((explorer.sort, explorer.reverse), (SortMode::Size, false));
+
+        explorer.set_sort(SortMode::Size);
+        assert!(explorer.reverse, "pressing the active mode flips the order");
+
+        // A different mode starts from its own natural order.
+        explorer.set_sort(SortMode::Name);
+        assert_eq!((explorer.sort, explorer.reverse), (SortMode::Name, false));
     }
 }
