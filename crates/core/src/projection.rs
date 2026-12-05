@@ -152,24 +152,21 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
 
 /// Whether the selection reveals a construct's delimiters.
 ///
-/// The caret must be *strictly* inside the construct (or a selection must
-/// overlap it). The construct's two outer edges are rendered-side positions:
-/// a hidden marker has no visual width, so the caret sitting just before or just
-/// after a construct is outside it. Every layer — projection, hit testing,
-/// stepping, deletion — uses this one predicate.
+/// Only a caret *strictly* inside the construct shows the delimiters. The
+/// construct's two outer edges are rendered-side positions: a hidden marker
+/// has no visual width, so the caret sitting just before or just after a
+/// construct is outside it. A range selection keeps the rendered view, because
+/// revealing every overlapped construct would flip the whole line back to
+/// source the moment a drag passes over it.
 #[must_use]
 pub fn reveals(selection: Selection, outer: &Range<usize>) -> bool {
-    if selection.is_caret() {
-        outer.start < selection.head && selection.head < outer.end
-    } else {
-        selection.start() < outer.end && outer.start < selection.end()
-    }
+    selection.is_caret() && outer.start < selection.head && selection.head < outer.end
 }
 
 /// Reveal syntax when the caret/selection is inside the construct, including a
 /// caret placed inside one of the delimiter runs itself.
 fn construct_revealed(reveal: Selection, outer: &Range<usize>, marker: &Range<usize>) -> bool {
-    if marker.start < reveal.head && reveal.head < marker.end {
+    if reveal.is_caret() && marker.start < reveal.head && reveal.head < marker.end {
         return true;
     }
     reveals(reveal, outer)
@@ -182,6 +179,18 @@ struct Piece {
     style: InlineStyle,
     kind: SegmentKind,
     atomic: bool,
+}
+
+/// Whitespace the inline parser dropped, kept in the display so the caret can
+/// travel through it.
+fn gap_piece(source: Range<usize>, text: &str) -> Piece {
+    Piece {
+        source,
+        text: text.to_owned(),
+        style: InlineStyle::default(),
+        kind: SegmentKind::Text,
+        atomic: false,
+    }
 }
 
 /// Build the display projection for a block.
@@ -253,13 +262,12 @@ pub fn project(block: &Block, source: &str, reveal: Selection) -> Projection {
     // A heading reveals its hashes while the caret is inside the heading's own
     // text. The block range ends after the line's newline, so it cannot be used
     // as the bound: a caret at the start of the next paragraph would otherwise
-    // reveal the heading above it.
+    // reveal the heading above it. A range selection keeps the rendered view,
+    // like inline markers do.
     let heading_touched = block.heading_level().is_some()
-        && if reveal.is_caret() {
-            block.range.start < reveal.head && reveal.head <= block.content.end
-        } else {
-            reveal.start() <= block.content.end && block.range.start < reveal.end()
-        };
+        && reveal.is_caret()
+        && block.range.start < reveal.head
+        && reveal.head <= block.content.end;
     if heading_touched {
         for prefix in &block.prefix {
             if !matches!(prefix.kind, PrefixKind::Heading) {
@@ -281,6 +289,35 @@ pub fn project(block: &Block, source: &str, reveal: Selection) -> Projection {
             });
         }
     }
+
+    // pulldown drops whitespace at the end of a line (and at the end of the
+    // block). The bytes are still in the document, and the caret has to move
+    // through them while typing, so paint them as ordinary spaces: otherwise a
+    // space typed at the end of a line only appears once the next character
+    // makes it interior to the line.
+    let mut gaps: Vec<Piece> = Vec::new();
+    let mut cursor = block.content.start;
+    for piece in &pieces {
+        let start = piece
+            .source
+            .start
+            .clamp(block.content.start, block.content.end);
+        if start > cursor {
+            let raw = &source[cursor..start];
+            let before_break = piece.text.starts_with('\n');
+            if before_break && raw.bytes().all(|byte| byte == b' ' || byte == b'\t') {
+                gaps.push(gap_piece(cursor..start, raw));
+            }
+        }
+        cursor = cursor.max(piece.source.end.min(block.content.end));
+    }
+    if cursor < block.content.end {
+        let raw = &source[cursor..block.content.end];
+        if raw.bytes().all(|byte| byte == b' ' || byte == b'\t') {
+            gaps.push(gap_piece(cursor..block.content.end, raw));
+        }
+    }
+    pieces.extend(gaps);
 
     pieces.sort_by_key(|p| {
         (
@@ -352,6 +389,33 @@ mod tests {
         assert_eq!(p.display_to_source(2), 4);
         assert_eq!(p.display_to_source(6), 10);
         assert_eq!(p.source_to_display(2, true), 2);
+    }
+
+    #[test]
+    fn trailing_space_stays_in_the_display() {
+        let md = "abc ";
+        let doc = parse(md);
+        let p = project(&doc.blocks[0], md, Selection::caret(md.len()));
+        assert_eq!(p.text, "abc ");
+        assert_eq!(p.source_to_display(4, true), 4);
+    }
+
+    #[test]
+    fn trailing_spaces_before_a_line_break_stay_in_the_display() {
+        let md = "abc \ndef";
+        let doc = parse(md);
+        let p = project(&doc.blocks[0], md, Selection::caret(3));
+        assert_eq!(p.text, "abc \ndef");
+    }
+
+    #[test]
+    fn trailing_space_in_a_heading_stays_in_the_display() {
+        let md = "## abc ";
+        let doc = parse(md);
+        // A caret on the heading line reveals its hashes, so the whole source
+        // line is shown; the trailing space has to survive as well.
+        let p = project(&doc.blocks[0], md, Selection::caret(md.len()));
+        assert_eq!(p.text, "## abc ");
     }
 
     #[test]

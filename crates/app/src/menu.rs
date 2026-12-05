@@ -111,6 +111,7 @@ fn rows(menu: Menu) -> &'static [Row] {
         Menu::View => &[
             Cmd(Command::ToggleMode),
             Cmd(Command::ToggleSidebar),
+            Cmd(Command::ToggleMeasure),
             Sep,
             Cmd(Command::ZoomIn),
             Cmd(Command::ZoomOut),

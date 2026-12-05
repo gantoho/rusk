@@ -11,7 +11,7 @@ use iced::border::Radius;
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, space, text, text_input,
 };
-use iced::{Alignment, Border, Element, Length, Padding, Task, Theme as IcedTheme};
+use iced::{Alignment, Border, Element, Font, Length, Padding, Task, Theme as IcedTheme};
 
 use core::{Document, ViewMode};
 use theme::{Color, Theme};
@@ -384,6 +384,7 @@ impl Studio {
                     Vec::new(),
                     &self.reveal,
                     &self.find_keys,
+                    editor::Measure::Narrow,
                     |_| Message::Ignore,
                 )))
                 .width(Length::Fill)
@@ -814,8 +815,9 @@ fn style_body(state: &Studio) -> Element<'static, Message> {
             button(
                 row![
                     text(spec.label).size(15).color(shell.text),
-                    text(if state.picker { "▴" } else { "▾" })
-                        .size(9)
+                    text(if state.picker { "\u{E70E}" } else { "\u{E70D}" })
+                        .font(Font::with_name("Segoe MDL2 Assets"))
+                        .size(10)
                         .color(shell.subtle),
                 ]
                 .spacing(6)

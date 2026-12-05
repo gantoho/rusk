@@ -177,7 +177,7 @@ pub fn step_backward(current: Option<usize>, len: usize) -> usize {
 }
 
 /// The bar itself: the query row, plus the replacement row when it is open.
-pub fn bar<'a>(state: &'a State, label: &str) -> Element<'a, Message> {
+pub fn bar<'a>(state: &'a State, label: &str, measure: editor::Measure) -> Element<'a, Message> {
     let metrics = ui().metrics;
     let padding = metrics.content_padding_x;
 
@@ -234,7 +234,7 @@ pub fn bar<'a>(state: &'a State, label: &str) -> Element<'a, Message> {
     // Follow the header's centred measure so the bar lines up with the text.
     let strip = container(content)
         .width(Length::Fill)
-        .max_width(editor::MEASURE + padding * 2.0 + metrics.scrollbar_gutter);
+        .max_width(measure.width() + padding * 2.0 + metrics.scrollbar_gutter);
     container(strip)
         .width(Length::Fill)
         .center_x(Length::Fill)

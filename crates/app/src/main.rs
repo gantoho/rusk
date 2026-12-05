@@ -2,9 +2,11 @@
 
 mod app;
 mod cli;
+mod clipboard_image;
 mod command;
 mod editor;
 mod find;
+mod git;
 mod highlight;
 mod inspector;
 mod menu;

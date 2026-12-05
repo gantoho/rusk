@@ -17,10 +17,11 @@ use core::{Document, Edit, EditKind, Selection, Transaction, ViewMode};
 use crate::command;
 use crate::editor::{self, Projected};
 use crate::find;
+use crate::git;
 use crate::menu;
 use crate::session::Session;
 use crate::settings;
-use crate::sidebar::{self, Sidebar, SidebarTab};
+use crate::sidebar::{self, Sidebar, SidebarTab, SortMode};
 use crate::theme_lab;
 use crate::theme_ui::{self, ui};
 
@@ -73,13 +74,32 @@ pub fn run(
     .title("Rusk")
     .theme(Theme::Dark)
     .default_font(ui().ui_font)
-    .window_size(iced::Size::new(1240.0, 860.0))
-    .centered()
+    .window(window_settings())
     .subscription(App::subscription)
     // The app decides when the last window goes away, so unsaved edits can be
     // intercepted before the close is honoured.
     .exit_on_close_request(false)
     .run()
+}
+
+/// The initial window geometry and the icon shown in the title bar and
+/// taskbar.
+fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(1240.0, 860.0),
+        position: iced::window::Position::Centered,
+        icon: window_icon(),
+        ..iced::window::Settings::default()
+    }
+}
+
+/// The bundled PNG decoded into the RGBA icon the window server wants.
+fn window_icon() -> Option<iced::window::icon::Icon> {
+    let image = image::load_from_memory(include_bytes!("../assets/rusk.png"))
+        .ok()?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    iced::window::icon::from_rgba(image.into_raw(), width, height).ok()
 }
 
 /// How long "已保存" stays in the status bar after a successful save.
@@ -172,6 +192,10 @@ struct App {
     sidebar: Sidebar,
     /// Whether the sidebar is shown beside the editor.
     sidebar_visible: bool,
+    /// The width of the editor's text column.
+    measure: editor::Measure,
+    /// The Git repository around the open folder, when there is one.
+    git: Option<git::Status>,
     /// The top-level menu currently open in the in-app menu bar.
     open_menu: Option<menu::Menu>,
     /// The right-click menu in the file tree, when it is open.
@@ -273,6 +297,15 @@ impl App {
         {
             sidebar.reveal(path);
         }
+        let git = sidebar
+            .root()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                doc.path()
+                    .and_then(|path| path.parent().map(Path::to_path_buf))
+            })
+            .as_deref()
+            .and_then(git::status);
         let theme_mtime = theme_path.as_deref().and_then(file_mtime);
         let base_font_size = theme_spec.fonts.size;
         let mut app = Self {
@@ -290,6 +323,8 @@ impl App {
             find_cache: std::cell::RefCell::new(None),
             sidebar,
             sidebar_visible: true,
+            measure: editor::Measure::default(),
+            git,
             open_menu: None,
             context_menu: None,
             sidebar_cursor: iced::Point::ORIGIN,
@@ -322,6 +357,50 @@ impl App {
         self.session.file = self.doc.path().map(Path::to_path_buf);
         self.session.folder = self.sidebar.root().map(Path::to_path_buf);
         self.session.save(path);
+    }
+
+    /// Re-read the branch and the changed files of the surrounding repository.
+    fn refresh_git(&mut self) {
+        let base = self.sidebar.root().map(Path::to_path_buf).or_else(|| {
+            self.doc
+                .path()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        });
+        self.git = base.as_deref().and_then(git::status);
+    }
+
+    /// Stage every change in the repository shown by the Git tab.
+    fn stage_all(&mut self) {
+        let Some(root) = self.git.as_ref().map(|status| status.root.clone()) else {
+            return;
+        };
+        match git::stage_all(&root) {
+            Ok(()) => {
+                self.refresh_git();
+                self.notice = Some(Notice::Info("已暂存全部改动".to_owned()));
+            }
+            Err(error) => self.notice = Some(Notice::Error(format!("暂存失败：{error}"))),
+        }
+    }
+
+    /// Commit the staged changes with the message typed in the Git tab.
+    fn commit_git(&mut self) {
+        let Some(root) = self.git.as_ref().map(|status| status.root.clone()) else {
+            return;
+        };
+        let message = self.sidebar.git_message().trim().to_owned();
+        if message.is_empty() {
+            self.notice = Some(Notice::Info("请输入提交信息".to_owned()));
+            return;
+        }
+        match git::commit(&root, &message) {
+            Ok(()) => {
+                self.sidebar.clear_git_message();
+                self.refresh_git();
+                self.notice = Some(Notice::Info("已提交".to_owned()));
+            }
+            Err(error) => self.notice = Some(Notice::Error(format!("提交失败：{error}"))),
+        }
     }
 
     /// Open the settings dialog.
@@ -703,14 +782,33 @@ pub enum Message {
     /// Apply the inline rename.
     RenameSubmit,
     JumpTo(usize),
+    /// Fold or unfold the outline section that starts at this source byte.
+    ToggleOutline(usize),
     OpenFolderDialog,
     OpenFolder(Option<PathBuf>),
     ToggleDir(PathBuf),
     SelectTab(SidebarTab),
+    /// Order the file tree by name, modification time or size.
+    SetSort(SortMode),
+    /// The commit message in the Git tab changed.
+    GitMessageChanged(String),
+    /// Stage every change in the surrounding repository.
+    GitStageAll,
+    /// Commit the staged changes with the typed message.
+    GitCommit,
+    /// A press landed while the Git tab is open: ask whether its field still
+    /// holds the keyboard.
+    GitFocusCheck,
+    /// The focus state of the Git commit field.
+    GitFocus(bool),
     /// Re-read the sidebar tree from disk.
     RefreshFiles,
+    /// The window regained focus: pick up files changed outside the editor.
+    WindowFocused,
     /// Show or hide the sidebar.
     ToggleSidebar,
+    /// Switch the editor between the narrow and wide text column.
+    ToggleMeasure,
     /// Create a document in the workspace and start editing its name.
     NewDocument,
     /// Edit the name of the open file in the sidebar.
@@ -805,6 +903,12 @@ impl App {
                 | Message::CloseContextMenu
                 | Message::RenameBlurCheck
                 | Message::RenameFocus(_)
+                | Message::GitMessageChanged(_)
+                | Message::GitStageAll
+                | Message::GitCommit
+                | Message::GitFocusCheck
+                | Message::GitFocus(_)
+                | Message::WindowFocused
                 | Message::ThemeTick
                 | Message::LabTick
                 | Message::Blink
@@ -907,6 +1011,13 @@ impl App {
                     theme_ui::install(&self.theme_spec);
                 }
             }
+            Message::Editor(editor::Message::PasteImage) => {
+                if let Err(message) = paste_image(&mut self.doc) {
+                    self.notice = Some(Notice::Info(message));
+                } else {
+                    self.notice = None;
+                }
+            }
             Message::Editor(editor::Message::Enter) => {
                 insert_newline(&mut self.doc);
             }
@@ -928,6 +1039,7 @@ impl App {
                         Ok(_) => {
                             self.notice = None;
                             self.saved_at = Some(Instant::now());
+                            self.refresh_git();
                         }
                         Err(err) => {
                             eprintln!("rusk: save failed: {err}");
@@ -961,6 +1073,7 @@ impl App {
                 } else {
                     self.sidebar.reveal(&path);
                 }
+                self.refresh_git();
             }
             Message::SaveFile(Some(path)) => match self.doc.save_to(path) {
                 // The saved path feeds the projection's base directory for
@@ -969,6 +1082,7 @@ impl App {
                     self.projection_key = None;
                     self.notice = None;
                     self.saved_at = Some(Instant::now());
+                    self.refresh_git();
                     self.remember_session();
                     // A save chosen by the unsaved-changes dialog resumes the
                     // action that was waiting for it.
@@ -991,11 +1105,13 @@ impl App {
             Message::JumpTo(byte) => {
                 self.doc.set_selection(Selection::caret(byte));
             }
+            Message::ToggleOutline(byte) => self.sidebar.toggle_outline(byte),
             Message::OpenFolderDialog => {
                 return open_folder_dialog();
             }
             Message::OpenFolder(Some(path)) => {
                 self.sidebar.open_dir(path);
+                self.refresh_git();
                 self.remember_session();
             }
             Message::OpenFolder(None) => {}
@@ -1005,9 +1121,38 @@ impl App {
             Message::SelectTab(tab) => {
                 self.sidebar.set_tab(tab);
             }
-            Message::RefreshFiles => self.sidebar.refresh(),
+            Message::SetSort(sort) => self.sidebar.set_sort(sort),
+            Message::GitMessageChanged(value) => {
+                // Typing proves the commit field holds the keyboard, as the
+                // find query does.
+                self.find_keys.set(true);
+                self.sidebar.set_git_message(value);
+            }
+            Message::GitStageAll => self.stage_all(),
+            Message::GitCommit => self.commit_git(),
+            Message::GitFocusCheck => {
+                return iced::widget::operation::is_focused(sidebar::GIT_MESSAGE_ID)
+                    .map(Message::GitFocus);
+            }
+            Message::GitFocus(focused) => self.find_keys.set(focused),
+            Message::RefreshFiles => {
+                self.sidebar.refresh();
+                self.refresh_git();
+            }
+            Message::WindowFocused => {
+                // Files may have changed while the editor was in the
+                // background; refresh the tree and the repository markers.
+                self.sidebar.refresh();
+                self.refresh_git();
+            }
             Message::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
+            }
+            Message::ToggleMeasure => {
+                self.measure = match self.measure {
+                    editor::Measure::Narrow => editor::Measure::Wide,
+                    editor::Measure::Wide => editor::Measure::Narrow,
+                };
             }
             Message::NewDocument => {
                 return self.request_new_document();
@@ -1672,6 +1817,8 @@ impl App {
             iced::event::listen_with(dropped_file),
             // F5 re-reads the sidebar tree, for files changed outside the editor.
             iced::event::listen_with(refresh_key),
+            // Coming back from another window re-reads the tree and Git state.
+            iced::event::listen_with(window_focus),
             // F2 renames the open file in the sidebar tree.
             iced::event::listen_with(rename_key),
         ];
@@ -1679,6 +1826,11 @@ impl App {
         // from the field, which ends the rename.
         if self.sidebar.is_renaming() {
             subscriptions.push(iced::event::listen_with(rename_blur));
+        }
+        // The Git tab's commit field is the editor's keyboard rival: after
+        // every press, ask whether the field still holds the focus.
+        if self.sidebar_visible && self.git.is_some() && self.sidebar.tab() == SidebarTab::Git {
+            subscriptions.push(iced::event::listen_with(git_focus_check));
         }
         // While the lab is open its unsaved preview owns the theme; reloading
         // the file underneath it would revert the preview on every tick.
@@ -1735,6 +1887,7 @@ impl App {
             matches,
             &self.reveal,
             &self.find_keys,
+            self.measure,
             Message::Editor,
         ));
         let mut editor_column = column![].width(Length::Fill).height(Length::Fill);
@@ -1744,7 +1897,7 @@ impl App {
             // re-arms the bar without stealing focus from the field the
             // press just focused.
             editor_column = editor_column.push(
-                mouse_area(find::bar(state, &label).map(Message::Find))
+                mouse_area(find::bar(state, &label, self.measure).map(Message::Find))
                     .on_press(Message::Find(find::Message::Activate))
                     .on_release(Message::Find(find::Message::Arm)),
             );
@@ -1762,7 +1915,8 @@ impl App {
 
         let body: Element<'_, Message> = if self.sidebar_visible {
             row![
-                self.sidebar.view(&self.doc, &self.outline),
+                self.sidebar
+                    .view(&self.doc, &self.outline, self.git.as_ref()),
                 sidebar_divider(),
                 editor_area
             ]
@@ -1928,6 +2082,13 @@ impl App {
         if self.doc.dirty() {
             document = document.push(text("●").size(7).color(palette.accent));
         }
+        if let Some(repository) = &self.git {
+            document = document.push(
+                text(format!("· {}", repository.branch))
+                    .size(10)
+                    .color(palette.muted),
+            );
+        }
 
         let mut meta = row![
             text(format!("行 {line}, 列 {column}"))
@@ -2013,6 +2174,34 @@ fn rename_blur(
         iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
             Some(Message::RenameBlurCheck)
         }
+        _ => None,
+    }
+}
+
+/// While the Git tab is open, every left press asks whether its commit field
+/// still holds the keyboard; a press elsewhere releases it to the editor.
+fn git_focus_check(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+            Some(Message::GitFocusCheck)
+        }
+        _ => None,
+    }
+}
+
+/// Regaining the window focus picks up changes made while it was in the
+/// background.
+fn window_focus(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
         _ => None,
     }
 }
@@ -2540,6 +2729,62 @@ fn extend_block(doc: &mut Document) {
         EditKind::Structural,
     ));
     doc.set_typing_line(None);
+}
+
+/// Save the clipboard image next to the document and insert a link to it.
+///
+/// Images live in an `assets` folder beside the file, so the Markdown only
+/// carries a relative path and the note stays portable. The link goes on its
+/// own paragraph unless the caret already sits on a blank line.
+fn paste_image(doc: &mut Document) -> Result<(), String> {
+    let Some(path) = doc.path().map(Path::to_path_buf) else {
+        return Err("请先保存文档，再粘贴图片".to_owned());
+    };
+    let Some(image) = crate::clipboard_image::read() else {
+        return Err("剪贴板中没有图片".to_owned());
+    };
+    let directory = path.parent().unwrap_or(Path::new("")).join("assets");
+    std::fs::create_dir_all(&directory).map_err(|error| format!("无法创建图片目录：{error}"))?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let mut name = format!("image-{stamp}.png");
+    let mut file = directory.join(&name);
+    let mut suffix = 1;
+    while file.exists() {
+        name = format!("image-{stamp}-{suffix}.png");
+        file = directory.join(&name);
+        suffix += 1;
+    }
+    image
+        .save(&file)
+        .map_err(|error| format!("无法保存图片：{error}"))?;
+
+    let link = format!("![image](assets/{name})");
+    let range = doc.selection().range();
+    let text = doc.text();
+    let leading = if range.start == 0 || text[..range.start].ends_with("\n\n") {
+        ""
+    } else if text[..range.start].ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let rest = &text[range.end..];
+    let trailing = if rest.is_empty() || rest.starts_with('\n') {
+        ""
+    } else {
+        "\n\n"
+    };
+    let insertion = format!("{leading}{link}{trailing}");
+    let caret = range.start + leading.len() + link.len();
+    doc.apply_transaction(Transaction::new(
+        vec![Edit::replace(range, insertion)],
+        Selection::caret(caret),
+        EditKind::Structural,
+    ));
+    Ok(())
 }
 
 /// Insert a newline at the caret, continuing a list or blockquote line.

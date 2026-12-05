@@ -85,6 +85,31 @@ struct DocCache {
 /// readable line length on large displays.
 pub const MEASURE: f32 = 780.0;
 
+/// The text column used by wide mode: large displays get a wider measure, still
+/// centred with a gutter so it never runs edge to edge.
+pub const WIDE_MEASURE: f32 = 1100.0;
+
+/// The width of the text column, toggled from the View menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Measure {
+    /// The comfortable reading measure.
+    #[default]
+    Narrow,
+    /// Uses more of a wide window.
+    Wide,
+}
+
+impl Measure {
+    /// The column width in logical pixels.
+    #[must_use]
+    pub fn width(self) -> f32 {
+        match self {
+            Measure::Narrow => MEASURE,
+            Measure::Wide => WIDE_MEASURE,
+        }
+    }
+}
+
 /// Cap on how many find matches are resolved into rectangles per layout.
 pub const FIND_MAX: usize = 500;
 
@@ -100,14 +125,14 @@ fn quote_inset(depth: usize) -> f32 {
     (depth as f32 * 6.0).min(8.0)
 }
 
-fn content_padding(width: f32) -> f32 {
+fn content_padding(width: f32, measure: f32) -> f32 {
     let metrics = ui().metrics;
     let base = metrics.content_padding_x;
     let available = (width - base * 2.0 - metrics.scrollbar_gutter).max(1.0);
-    let padding = if available <= MEASURE {
+    let padding = if available <= measure {
         base
     } else {
-        base + (available - MEASURE) * 0.5
+        base + (available - measure) * 0.5
     };
     padding.round()
 }
@@ -259,8 +284,8 @@ fn caret_span(
 /// The window-space rectangle of the caret, so the input method can place its
 /// candidate window next to it. The engine's coordinates are shifted the same
 /// way [`Widget::draw`] shifts its text.
-fn caret_rect(bounds: Rectangle, state: &State) -> Rectangle {
-    let padding = content_padding(bounds.width);
+fn caret_rect(bounds: Rectangle, state: &State, measure: f32) -> Rectangle {
+    let padding = content_padding(bounds.width, measure);
     let origin = Point::new(
         bounds.x + padding,
         bounds.y + ui().metrics.content_padding_top - state.scroll,
@@ -315,6 +340,8 @@ pub enum Message {
     WrapInline(Inline),
     /// Change the editor font size by `step` points (Ctrl+wheel).
     AdjustFontSize(f32),
+    /// Paste the image on the clipboard as a file plus a Markdown link.
+    PasteImage,
 }
 
 /// A mapping from a display byte range to the source byte range it shows.
@@ -2569,6 +2596,8 @@ pub struct Editor<'a, AppMessage> {
     /// key events: every widget sees every event, so this flag is the only
     /// thing keeping typing out of the document.
     find_keys: &'a Cell<bool>,
+    /// The width of the text column.
+    measure: Measure,
     on_message: Box<dyn Fn(Message) -> AppMessage + 'a>,
 }
 
@@ -2580,6 +2609,7 @@ impl<'a, AppMessage> Editor<'a, AppMessage> {
         find: Vec<std::ops::Range<usize>>,
         reveal: &'a Cell<bool>,
         find_keys: &'a Cell<bool>,
+        measure: Measure,
         on_message: impl Fn(Message) -> AppMessage + 'a,
     ) -> Self {
         Self {
@@ -2588,6 +2618,7 @@ impl<'a, AppMessage> Editor<'a, AppMessage> {
             find,
             reveal,
             find_keys,
+            measure,
             on_message: Box::new(on_message),
         }
     }
@@ -2979,7 +3010,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         // Soft-wrap long lines so the text never spills past the viewport. The
         // engine is given a very tall box so it lays out (and shapes) every
         // line; scrolling stays under this widget's control.
-        let padding = content_padding(bounds.width);
+        let padding = content_padding(bounds.width, self.measure.width());
         let engine_size = Size::new(
             (bounds.width - padding * 2.0 - ui.metrics.scrollbar_gutter).max(1.0),
             LAYOUT_HEIGHT,
@@ -3398,7 +3429,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         let metrics = ui.metrics;
         let line_height = line_height_px();
         let scroll = state.scroll;
-        let padding = content_padding(bounds.width);
+        let padding = content_padding(bounds.width, self.measure.width());
         let text_origin = Point::new(
             bounds.x + padding,
             bounds.y + metrics.content_padding_top - scroll,
@@ -3749,6 +3780,34 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 );
             }
 
+            // Selection bands sit over block cards and inline chips but under
+            // the text, so selected glyphs keep their own colour.
+            if let editor::Selection::Range(rectangles) = state.engine.selection() {
+                for rectangle in rectangles {
+                    // Heading lines are painted wider than the engine's
+                    // base-size layout; stretch their highlight to match.
+                    let scale = heading_scale_at_y(&state.headings, rectangle.y);
+                    let highlight = Rectangle::new(
+                        Point::new(
+                            rectangle.x * scale + translation.x,
+                            rectangle.y + translation.y,
+                        ),
+                        Size::new(rectangle.width * scale, rectangle.height),
+                    );
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: highlight,
+                            border: Border {
+                                radius: Radius::from(2.0),
+                                ..Border::default()
+                            },
+                            ..renderer::Quad::default()
+                        },
+                        ui.editor.selection,
+                    );
+                }
+            }
+
             renderer.fill_editor(&state.engine, text_origin, ui.editor.text, *viewport);
 
             // Heading lines are painted here instead of by the engine: the text
@@ -3844,79 +3903,52 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 );
             }
 
-            match state.engine.selection() {
-                editor::Selection::Caret(position) => {
-                    // The caret blinks on a 1.06 s cycle, half on half off,
-                    // matching the cadence of desktop text fields. The
-                    // subscription only needs to repaint, so the phase lives
-                    // entirely here.
-                    let blink_on = (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.subsec_millis())
-                        % 1_060)
-                        < 530;
-                    if blink_on {
-                        // The engine's x uses base-size advances; a heading line
-                        // is painted larger, so scale the caret onto the glyphs.
-                        let scale = heading_scale_at_y(&state.headings, position.y);
-                        let caret_x = position.x * scale;
-                        // A soft glow behind the caret makes it easier to find.
-                        let glow = Rectangle::new(
-                            Point::new(caret_x + translation.x - 1.0, position.y + translation.y),
-                            Size::new(3.0, line_height),
-                        );
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: glow,
-                                border: Border {
-                                    radius: Radius::from(1.5),
-                                    ..Border::default()
-                                },
-                                ..renderer::Quad::default()
+            if let editor::Selection::Caret(position) = state.engine.selection() {
+                // The caret blinks on a 1.06 s cycle, half on half off,
+                // matching the cadence of desktop text fields. The
+                // subscription only needs to repaint, so the phase lives
+                // entirely here.
+                let blink_on = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_millis())
+                    % 1_060)
+                    < 530;
+                if blink_on {
+                    // The engine's x uses base-size advances; a heading line
+                    // is painted larger, so scale the caret onto the glyphs.
+                    let scale = heading_scale_at_y(&state.headings, position.y);
+                    let caret_x = position.x * scale;
+                    // A soft glow behind the caret makes it easier to find.
+                    let glow = Rectangle::new(
+                        Point::new(caret_x + translation.x - 1.0, position.y + translation.y),
+                        Size::new(3.0, line_height),
+                    );
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: glow,
+                            border: Border {
+                                radius: Radius::from(1.5),
+                                ..Border::default()
                             },
-                            ui.editor.caret_alpha(0.25),
-                        );
-                        let caret = Rectangle::new(
-                            Point::new(caret_x + translation.x, position.y + translation.y),
-                            Size::new(2.0, line_height),
-                        );
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: caret,
-                                border: Border {
-                                    radius: Radius::from(1.0),
-                                    ..Border::default()
-                                },
-                                ..renderer::Quad::default()
+                            ..renderer::Quad::default()
+                        },
+                        ui.editor.caret_alpha(0.25),
+                    );
+                    let caret = Rectangle::new(
+                        Point::new(caret_x + translation.x, position.y + translation.y),
+                        Size::new(2.0, line_height),
+                    );
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: caret,
+                            border: Border {
+                                radius: Radius::from(1.0),
+                                ..Border::default()
                             },
-                            ui.editor.caret,
-                        );
-                    }
-                }
-                editor::Selection::Range(rectangles) => {
-                    for rectangle in rectangles {
-                        // Heading lines are painted wider than the engine's
-                        // base-size layout; stretch their highlight to match.
-                        let scale = heading_scale_at_y(&state.headings, rectangle.y);
-                        let highlight = Rectangle::new(
-                            Point::new(
-                                rectangle.x * scale + translation.x,
-                                rectangle.y + translation.y,
-                            ),
-                            Size::new(rectangle.width * scale, rectangle.height),
-                        );
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: highlight,
-                                border: Border {
-                                    radius: Radius::from(2.0),
-                                    ..Border::default()
-                                },
-                                ..renderer::Quad::default()
-                            },
-                            ui.editor.selection,
-                        );
-                    }
+                            ..renderer::Quad::default()
+                        },
+                        ui.editor.caret,
+                    );
                 }
             }
 
@@ -3977,7 +4009,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 // The find bar owns the keyboard and drives the IME itself.
             } else if state.focused {
                 shell.request_input_method(&InputMethod::<String>::Enabled {
-                    cursor: caret_rect(bounds, state),
+                    cursor: caret_rect(bounds, state, self.measure.width()),
                     purpose: Purpose::Normal,
                     preedit: state.preedit.as_ref().map(|(content, selection)| {
                         input_method::Preedit {
@@ -4064,7 +4096,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
 
                     // A click on a code card's language tag edits the fence info
                     // in place, exactly like clicking the label used to.
-                    let padding = content_padding(bounds.width);
+                    let padding = content_padding(bounds.width, self.measure.width());
                     let content_point = Point::new(
                         point.x - padding,
                         point.y - ui().metrics.content_padding_top + state.scroll,
@@ -4311,7 +4343,12 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             return;
                         }
                         Key::Character(c) if c.eq_ignore_ascii_case("v") => {
-                            if let Some(text) = clipboard.read(ClipboardKind::Standard)
+                            // An image on the clipboard wins over whatever text
+                            // accompanies it, so a copied picture pastes as a
+                            // file instead of its URL or alt text.
+                            if crate::clipboard_image::has_image() {
+                                self.publish(shell, Message::PasteImage);
+                            } else if let Some(text) = clipboard.read(ClipboardKind::Standard)
                                 && !text.is_empty()
                             {
                                 state.follow_caret = true;
@@ -4357,6 +4394,14 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             Event::Window(window::Event::Unfocused) => {
                 state.focused = false;
                 state.preedit = None;
+            }
+            Event::Window(window::Event::Focused) => {
+                // Switching to another application clears the keyboard focus;
+                // take it back when the window returns so typing works without
+                // an extra click. The find bar and rename field still win
+                // through their own gate.
+                state.focused = true;
+                shell.request_redraw();
             }
             Event::InputMethod(input_method::Event::Preedit(content, selection)) => {
                 if state.focused && !self.find_keys.get() {
@@ -4423,7 +4468,7 @@ impl<AppMessage> Editor<'_, AppMessage> {
         // and the scroll offset.
         let metrics = ui().metrics;
         let mut inner = Point::new(
-            point.x - content_padding(width),
+            point.x - content_padding(width, self.measure.width()),
             point.y - metrics.content_padding_top + state.scroll,
         );
         // A heading is painted wider than its engine layout, so undo the same
@@ -4687,9 +4732,10 @@ pub fn editor<'a, AppMessage>(
     find: Vec<std::ops::Range<usize>>,
     reveal: &'a Cell<bool>,
     find_keys: &'a Cell<bool>,
+    measure: Measure,
     on_message: impl Fn(Message) -> AppMessage + 'a,
 ) -> Editor<'a, AppMessage> {
-    Editor::new(doc, projected, find, reveal, find_keys, on_message)
+    Editor::new(doc, projected, find, reveal, find_keys, measure, on_message)
 }
 
 #[cfg(test)]
@@ -5238,24 +5284,32 @@ mod tests {
         for source in cases {
             let parsed = parse(source);
             let caret = source.find("one").expect("bold text") + 1;
-            for selection in [
-                Selection::caret(caret),
+            // A caret inside the construct reveals the markers, and the bold
+            // face must not be painted over them.
+            let projection = Projected::new(source, &parsed, Selection::caret(caret));
+            assert!(
+                projection.text().contains("**"),
+                "markers should be visible for {source:?}"
+            );
+            assert!(
+                projection.runs.iter().all(|(_, run)| !run.style.bold),
+                "source {source:?}: bold leaked into echoed source; runs={:?}",
+                projection.runs
+            );
+            // A range selection keeps the rendered view; revealing every
+            // overlapped construct would flip the line back to source mid-drag.
+            let projection = Projected::new(
+                source,
+                &parsed,
                 Selection {
                     anchor: caret,
                     head: caret + 4,
                 },
-            ] {
-                let projection = Projected::new(source, &parsed, selection);
-                assert!(
-                    projection.text().contains("**"),
-                    "markers should be visible for {source:?}"
-                );
-                assert!(
-                    projection.runs.iter().all(|(_, run)| !run.style.bold),
-                    "source {source:?}: bold leaked into echoed source; runs={:?}",
-                    projection.runs
-                );
-            }
+            );
+            assert!(
+                !projection.text().contains("**"),
+                "a range selection should keep {source:?} rendered"
+            );
         }
 
         // A heading is different on purpose: its whole line is bold *because it

@@ -4,24 +4,32 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use iced::border::Radius;
-use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::font::Weight;
+use iced::widget::{
+    button, column, container, mouse_area, row, scrollable, space, text, text_input,
+};
+use iced::{Alignment, Border, Color, Element, Font, Length, Padding};
 
 use core::Document;
 use core::markdown::OutlineItem;
 
 use crate::app::Message;
+use crate::git;
 use crate::studio;
 use crate::theme_ui::{self, ui};
 
 /// The inline rename field in the file tree.
 pub const RENAME_INPUT_ID: &str = "rusk-rename-input";
 
+/// The commit message field in the Git tab.
+pub const GIT_MESSAGE_ID: &str = "rusk-git-message";
+
 /// Which list the sidebar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
     Files,
     Outline,
+    Git,
 }
 
 /// Sidebar state: the selected tab and the file tree.
@@ -29,6 +37,10 @@ pub struct Sidebar {
     tab: SidebarTab,
     explorer: Explorer,
     rename: Option<Rename>,
+    /// Outline headings (by source byte) whose sub-headings are folded away.
+    collapsed: HashSet<usize>,
+    /// The commit message typed in the Git tab.
+    git_message: String,
 }
 
 impl Default for Sidebar {
@@ -37,6 +49,8 @@ impl Default for Sidebar {
             tab: SidebarTab::Files,
             explorer: Explorer::default(),
             rename: None,
+            collapsed: HashSet::new(),
+            git_message: String::new(),
         }
     }
 }
@@ -50,6 +64,24 @@ struct Rename {
 impl Sidebar {
     pub fn set_tab(&mut self, tab: SidebarTab) {
         self.tab = tab;
+    }
+
+    /// The visible tab, so the app can wire keyboard handling to the Git field.
+    pub fn tab(&self) -> SidebarTab {
+        self.tab
+    }
+
+    /// The commit message typed in the Git tab.
+    pub fn git_message(&self) -> &str {
+        &self.git_message
+    }
+
+    pub fn set_git_message(&mut self, value: String) {
+        self.git_message = value;
+    }
+
+    pub fn clear_git_message(&mut self) {
+        self.git_message.clear();
     }
 
     pub fn open_dir(&mut self, root: PathBuf) {
@@ -68,6 +100,18 @@ impl Sidebar {
 
     pub fn toggle_dir(&mut self, dir: &Path) {
         self.explorer.toggle(dir);
+    }
+
+    /// Fold or unfold the outline section that starts at `byte`.
+    pub fn toggle_outline(&mut self, byte: usize) {
+        if !self.collapsed.remove(&byte) {
+            self.collapsed.insert(byte);
+        }
+    }
+
+    /// Order the entries of every folder in the tree.
+    pub fn set_sort(&mut self, sort: SortMode) {
+        self.explorer.set_sort(sort);
     }
 
     /// Start editing the name of `path` in the tree.
@@ -109,35 +153,42 @@ impl Sidebar {
         self.explorer.refresh();
     }
 
-    pub fn view(&self, doc: &Document, outline: &[OutlineItem]) -> Element<'static, Message> {
+    pub fn view(
+        &self,
+        doc: &Document,
+        outline: &[OutlineItem],
+        git: Option<&git::Status>,
+    ) -> Element<'static, Message> {
         let mut body = column![tab_strip(self.tab)]
             .spacing(10)
             .width(Length::Fill)
             .height(Length::Fill);
 
         body = body.push(match self.tab {
-            SidebarTab::Files => row![section_label("工作区"), refresh_button()]
-                .align_y(Alignment::Center)
-                .into(),
+            SidebarTab::Files => row![
+                section_label("工作区"),
+                sort_picker(self.explorer.sort),
+                refresh_button(),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
             SidebarTab::Outline => section_label("工作区"),
+            SidebarTab::Git => section_label("版本控制"),
         });
 
-        let content = match self.tab {
-            SidebarTab::Files => self.files_panel(doc),
-            SidebarTab::Outline => outline_items(doc, outline),
+        let tree: Element<'static, Message> = match self.tab {
+            // The Git tab keeps its commit box pinned below the change list.
+            SidebarTab::Git => self.git_panel(git),
+            SidebarTab::Files => {
+                let content = self.files_panel(doc, git);
+                tree_container(scrollable(content).into())
+            }
+            SidebarTab::Outline => {
+                let content = outline_items(doc, outline, &self.collapsed);
+                tree_container(scrollable(content).into())
+            }
         };
-        let tree = container(
-            scrollable(content)
-                .height(Length::Fill)
-                .direction(theme_ui::thin_scrollbar())
-                .style(theme_ui::scrollbar_style),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(ui().tree.background.into()),
-            ..Default::default()
-        });
         body = body.push(tree);
 
         let sidebar = ui().sidebar;
@@ -165,8 +216,137 @@ impl Sidebar {
         .into()
     }
 
+    /// The Git tab: the branch, the changed files and the commit box.
+    fn git_panel(&self, git: Option<&git::Status>) -> Element<'static, Message> {
+        let tree = ui().tree;
+        let Some(status) = git else {
+            return container(text("当前工作区不在 Git 仓库中").size(11).color(tree.muted))
+                .padding(Padding {
+                    top: 10.0,
+                    right: 8.0,
+                    bottom: 10.0,
+                    left: 8.0,
+                })
+                .width(Length::Fill)
+                .into();
+        };
+
+        let mut list = column![].spacing(1).width(Length::Fill);
+        if status.changes.is_empty() {
+            list = list.push(
+                container(text("没有未提交的改动").size(11).color(tree.muted)).padding(Padding {
+                    top: 10.0,
+                    right: 8.0,
+                    bottom: 10.0,
+                    left: 8.0,
+                }),
+            );
+        }
+        for change in &status.changes {
+            list = list.push(self.git_change_row(status, change));
+        }
+
+        let list = scrollable(list)
+            .height(Length::Fill)
+            .direction(theme_ui::thin_scrollbar())
+            .style(theme_ui::scrollbar_style);
+
+        let composer = column![
+            text_input("提交信息", &self.git_message)
+                .id(GIT_MESSAGE_ID)
+                .on_input(Message::GitMessageChanged)
+                .on_submit(Message::GitCommit)
+                .size(12)
+                .padding(Padding {
+                    top: 5.0,
+                    right: 6.0,
+                    bottom: 5.0,
+                    left: 6.0,
+                })
+                .width(Length::Fill)
+                .style(|_theme, status| studio::input_style(status, false)),
+            row![
+                action_button("暂存全部", Message::GitStageAll),
+                action_button("提交", Message::GitCommit),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
+        column![
+            row![
+                text("分支").size(10).color(tree.muted),
+                text(status.branch.clone()).size(11).color(tree.text),
+                space::horizontal(),
+                text(format!("{} 个改动", status.changes.len()))
+                    .size(10)
+                    .color(tree.muted),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            list,
+            composer,
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// One changed file in the Git tab; Markdown files open on click.
+    fn git_change_row(
+        &self,
+        status: &git::Status,
+        change: &git::Change,
+    ) -> Element<'static, Message> {
+        let tree = ui().tree;
+        let relative = change
+            .path
+            .strip_prefix(&status.root)
+            .unwrap_or(&change.path);
+        let name = relative.to_string_lossy().replace('\\', "/");
+        let code = change
+            .code
+            .chars()
+            .find(|character| *character != ' ')
+            .unwrap_or('?');
+
+        let label = container(
+            row![
+                text(code.to_string())
+                    .size(10)
+                    .color(ui().status_bar.accent)
+                    .width(Length::Fixed(14.0)),
+                text(name.clone()).size(11).color(tree.text),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding(Padding {
+            top: 5.0,
+            right: 8.0,
+            bottom: 5.0,
+            left: 4.0,
+        })
+        .width(Length::Fill);
+
+        if is_markdown(&name) {
+            button(label)
+                .on_press(Message::OpenFile(Some(change.path.clone())))
+                .width(Length::Fill)
+                .padding(0)
+                .style(|_theme, status| row_style(status, false))
+                .into()
+        } else {
+            label.into()
+        }
+    }
+
     /// The file tree shown in the "Files" tab.
-    fn files_panel(&self, doc: &Document) -> Element<'static, Message> {
+    fn files_panel(&self, doc: &Document, git: Option<&git::Status>) -> Element<'static, Message> {
         let mut tree = column![].spacing(1).width(Length::Fill);
         if self.explorer.entries.is_empty() {
             let hint = if self.explorer.root.is_some() {
@@ -186,13 +366,18 @@ impl Sidebar {
             );
         }
         for entry in &self.explorer.entries {
-            tree = tree.push(self.explorer_row(doc, entry));
+            tree = tree.push(self.explorer_row(doc, entry, git));
         }
         tree.into()
     }
 
     /// One row of the file tree: a folder that toggles, or a file that opens.
-    fn explorer_row(&self, doc: &Document, entry: &ExplorerEntry) -> Element<'static, Message> {
+    fn explorer_row(
+        &self,
+        doc: &Document,
+        entry: &ExplorerEntry,
+        git: Option<&git::Status>,
+    ) -> Element<'static, Message> {
         let indent = 4.0 + 12.0 * entry.depth as f32;
         if !entry.is_dir
             && let Some(rename) = &self.rename
@@ -223,14 +408,14 @@ impl Sidebar {
             .into();
         }
         let selected = !entry.is_dir && doc.path() == Some(entry.path.as_path());
-        let icon = if entry.is_dir {
+        let (glyph, glyph_size) = if entry.is_dir {
             if self.explorer.expanded.contains(&entry.path) {
-                "▾"
+                ('\u{E70D}', 10.0)
             } else {
-                "▸"
+                ('\u{E76C}', 10.0)
             }
         } else {
-            "▤"
+            ('\u{E8A5}', 13.0)
         };
         let tree = ui().tree;
         let color = if selected {
@@ -239,24 +424,28 @@ impl Sidebar {
             tree.text
         };
 
-        let label = container(
-            row![
-                text(icon)
-                    .size(10)
-                    .color(tree.muted)
-                    .width(Length::Fixed(14.0)),
-                text(entry.name.clone()).size(12).color(color),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding(Padding {
-            top: 6.0,
-            right: 8.0,
-            bottom: 6.0,
-            left: indent,
-        })
+        let changed =
+            !entry.is_dir && git.is_some_and(|status| status.modified.contains(&entry.path));
+        let mut content = row![
+            row_icon(glyph, glyph_size, tree.muted, 14.0),
+            text(entry.name.clone()).size(12).color(color),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
         .width(Length::Fill);
+        if changed {
+            content = content.push(space::horizontal());
+            content = content.push(text("●").size(7).color(ui().status_bar.accent));
+        }
+
+        let label = container(content)
+            .padding(Padding {
+                top: 6.0,
+                right: 8.0,
+                bottom: 6.0,
+                left: indent,
+            })
+            .width(Length::Fill);
 
         let message = if entry.is_dir {
             Message::ToggleDir(entry.path.clone())
@@ -281,8 +470,13 @@ impl Sidebar {
     }
 }
 
-/// The heading outline, which jumps the caret to a section.
-fn outline_items(doc: &Document, outline: &[OutlineItem]) -> Element<'static, Message> {
+/// The heading outline, which jumps the caret to a section. A heading with
+/// sub-headings carries a chevron that folds its section away.
+fn outline_items(
+    doc: &Document,
+    outline: &[OutlineItem],
+    collapsed: &HashSet<usize>,
+) -> Element<'static, Message> {
     let current = current_outline(doc, outline);
     let mut items = column![].spacing(2).width(Length::Fill);
 
@@ -298,34 +492,108 @@ fn outline_items(doc: &Document, outline: &[OutlineItem]) -> Element<'static, Me
                 .width(Length::Fill),
         );
     } else {
-        for (index, item) in outline.iter().enumerate() {
+        let tree = ui().tree;
+        for index in visible_outline(outline, collapsed) {
+            let item = &outline[index];
             let selected = current == Some(index);
-            let tree = ui().tree;
             let color = if selected {
                 tree.selected_text
             } else {
                 tree.text
             };
-            let indent = 8.0 + 14.0 * f32::from(item.level.saturating_sub(1));
+            // The chevron and the label shift together, so each level reads as
+            // a step in a tree rather than as a differently padded label.
+            let indent = 6.0 + 14.0 * f32::from(item.level.saturating_sub(1));
+            let (size, weight) = match item.level {
+                1 => (13.0, Weight::Bold),
+                2 => (12.0, Weight::Normal),
+                _ => (11.5, Weight::Normal),
+            };
+            let font = Font {
+                weight,
+                ..ui().ui_font
+            };
+            let has_children = outline
+                .get(index + 1)
+                .is_some_and(|next| next.level > item.level);
+            let folded = collapsed.contains(&item.byte);
 
-            let label = container(text(item.text.clone()).size(12).color(color)).padding(Padding {
-                top: 6.0,
-                right: 10.0,
-                bottom: 6.0,
-                left: indent,
-            });
+            let toggle: Element<'static, Message> = if has_children {
+                button(row_icon(
+                    if folded { '\u{E76C}' } else { '\u{E70D}' },
+                    10.0,
+                    tree.muted,
+                    16.0,
+                ))
+                .on_press(Message::ToggleOutline(item.byte))
+                .width(Length::Fixed(16.0))
+                .padding(0)
+                .style(|_theme, _status| button::Style::default())
+                .into()
+            } else {
+                container(text("")).width(Length::Fixed(16.0)).into()
+            };
+
+            let label = container(text(item.text.clone()).size(size).font(font).color(color)).padding(
+                Padding {
+                    top: 6.0,
+                    right: 10.0,
+                    bottom: 6.0,
+                    left: 4.0,
+                },
+            );
 
             items = items.push(
-                button(label)
-                    .on_press(Message::JumpTo(item.byte))
-                    .width(Length::Fill)
-                    .padding(0)
-                    .style(move |_theme, status| row_style(status, selected)),
+                container(
+                    row![
+                        toggle,
+                        button(label)
+                            .on_press(Message::JumpTo(item.byte))
+                            .width(Length::Fill)
+                            .padding(0)
+                            .style(move |_theme, status| row_style(status, selected)),
+                    ]
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: indent,
+                }),
             );
         }
     }
 
     items.into()
+}
+
+/// Indices of the outline items visible with `collapsed` headings folded.
+///
+/// A folded heading hides every following heading deeper than it, up to the
+/// next heading at its own level or above.
+fn visible_outline(outline: &[OutlineItem], collapsed: &HashSet<usize>) -> Vec<usize> {
+    let mut visible = Vec::new();
+    // Levels of the folded headings whose sections we are inside.
+    let mut folded_levels: Vec<u8> = Vec::new();
+    for (index, item) in outline.iter().enumerate() {
+        while folded_levels
+            .last()
+            .is_some_and(|level| item.level <= *level)
+        {
+            folded_levels.pop();
+        }
+        if !folded_levels.is_empty() {
+            continue;
+        }
+        visible.push(index);
+        if collapsed.contains(&item.byte) {
+            folded_levels.push(item.level);
+        }
+    }
+    visible
 }
 
 /// The outline entry whose section contains the caret.
@@ -342,12 +610,30 @@ fn current_outline(doc: &Document, outline: &[OutlineItem]) -> Option<usize> {
     current
 }
 
-/// The Files / Outline switch, drawn as one rounded segment track.
+/// The scrolling card shared by the file tree and the outline.
+fn tree_container(content: Element<'static, Message>) -> Element<'static, Message> {
+    container(
+        scrollable(content)
+            .height(Length::Fill)
+            .direction(theme_ui::thin_scrollbar())
+            .style(theme_ui::scrollbar_style),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(ui().tree.background.into()),
+        ..Default::default()
+    })
+    .into()
+}
+
+/// The Files / Outline / Git switch, drawn as one rounded segment track.
 fn tab_strip(current: SidebarTab) -> Element<'static, Message> {
     container(
         row![
             tab_button("文件", SidebarTab::Files, current == SidebarTab::Files),
             tab_button("大纲", SidebarTab::Outline, current == SidebarTab::Outline),
+            tab_button("Git", SidebarTab::Git, current == SidebarTab::Git),
         ]
         .spacing(2),
     )
@@ -420,9 +706,59 @@ fn tab_button(label: &'static str, tab: SidebarTab, selected: bool) -> Element<'
         .into()
 }
 
+/// A bordered action button for the Git tab.
+fn action_button(label: &'static str, message: Message) -> Element<'static, Message> {
+    button(text(label).size(11))
+        .on_press(message)
+        .padding(Padding {
+            top: 4.0,
+            right: 10.0,
+            bottom: 4.0,
+            left: 10.0,
+        })
+        .style(|_theme, status| {
+            let palette = ui().button;
+            let background = match status {
+                button::Status::Hovered => Some(palette.hover_bg.into()),
+                button::Status::Pressed => Some(palette.pressed_bg.into()),
+                _ => Some(palette.background.into()),
+            };
+            button::Style {
+                background,
+                text_color: palette.text,
+                border: Border {
+                    color: palette.border,
+                    width: 1.0,
+                    radius: Radius::from(ui().metrics.radius),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+/// The icon font Windows ships for its own UI glyphs.
+fn icon_font() -> Font {
+    Font::with_name("Segoe MDL2 Assets")
+}
+
+/// A glyph from the icon font, centred in a fixed-width cell so tree rows
+/// keep their indent.
+fn row_icon(glyph: char, size: f32, color: Color, width: f32) -> Element<'static, Message> {
+    container(
+        text(glyph.to_string())
+            .font(icon_font())
+            .size(size)
+            .color(color),
+    )
+    .width(Length::Fixed(width))
+    .align_x(Alignment::Center)
+    .into()
+}
+
 /// Re-read the tree from disk; F5 and the header button share this action.
 fn refresh_button() -> Element<'static, Message> {
-    button(text("↻").size(11))
+    button(row_icon('\u{E72C}', 12.0, ui().tree.muted, 13.0))
         .on_press(Message::RefreshFiles)
         .padding(Padding {
             top: 1.0,
@@ -448,6 +784,74 @@ fn refresh_button() -> Element<'static, Message> {
             }
         })
         .into()
+}
+
+/// The three-way sort switch for the file tree.
+fn sort_picker(current: SortMode) -> Element<'static, Message> {
+    container(
+        row![
+            sort_button("名称", SortMode::Name, current),
+            sort_button("时间", SortMode::Modified, current),
+            sort_button("大小", SortMode::Size, current),
+        ]
+        .spacing(1),
+    )
+    .padding(1)
+    .style(|_| {
+        let tabs = ui().tabs;
+        container::Style {
+            background: Some(tabs.background.into()),
+            border: Border {
+                color: tabs.border,
+                width: 1.0,
+                radius: Radius::from(ui().metrics.radius),
+            },
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
+fn sort_button(
+    label: &'static str,
+    mode: SortMode,
+    current: SortMode,
+) -> Element<'static, Message> {
+    let active = mode == current;
+    let tabs = ui().tabs;
+    button(
+        text(label)
+            .size(10)
+            .color(if active { tabs.active_text } else { tabs.text }),
+    )
+    .on_press(Message::SetSort(mode))
+    .padding(Padding {
+        top: 2.0,
+        right: 4.0,
+        bottom: 2.0,
+        left: 4.0,
+    })
+    .style(move |_theme, status| {
+        let tabs = ui().tabs;
+        let background = if active {
+            Some(tabs.active_bg.into())
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            Some(tabs.hover_bg.into())
+        } else {
+            None
+        };
+        button::Style {
+            background,
+            text_color: if active { tabs.active_text } else { tabs.text },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(ui().metrics.radius),
+            },
+            ..Default::default()
+        }
+    })
+    .into()
 }
 
 /// Rounded row background shared by tree and outline entries.
@@ -484,12 +888,51 @@ struct ExplorerEntry {
     is_dir: bool,
 }
 
+/// How the tree orders the files of a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortMode {
+    /// A→Z by name.
+    #[default]
+    Name,
+    /// Newest first.
+    Modified,
+    /// Largest first.
+    Size,
+}
+
+/// A Markdown file plus the metadata the tree can sort it by.
+struct FileEntry {
+    name: String,
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+}
+
+/// Order one folder's files. The metadata orders put the newest/largest first
+/// and fall back to the name, so equal keys keep a predictable order.
+fn sort_files(files: &mut [FileEntry], mode: SortMode) {
+    match mode {
+        SortMode::Name => files.sort_by_key(|file| file.name.to_lowercase()),
+        SortMode::Modified => files.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        SortMode::Size => files.sort_by(|a, b| {
+            b.size
+                .cmp(&a.size)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+    }
+}
+
 /// The file tree: a folder to browse, or a single file.
 #[derive(Default)]
 struct Explorer {
     root: Option<PathBuf>,
     entries: Vec<ExplorerEntry>,
     expanded: HashSet<PathBuf>,
+    sort: SortMode,
 }
 
 impl Explorer {
@@ -541,6 +984,13 @@ impl Explorer {
         self.rebuild();
     }
 
+    fn set_sort(&mut self, sort: SortMode) {
+        if self.sort != sort {
+            self.sort = sort;
+            self.rebuild();
+        }
+    }
+
     /// Re-read the folders currently expanded, picking up files added or
     /// removed outside the editor.
     fn refresh(&mut self) {
@@ -587,14 +1037,23 @@ impl Explorer {
                 continue;
             };
             if kind.is_dir() {
-                folders.push((name, path));
+                // The repository metadata is never part of the document tree.
+                if name != ".git" {
+                    folders.push((name, path));
+                }
             } else if kind.is_file() && is_markdown(&name) {
-                files.push((name, path));
+                let metadata = entry.metadata().ok();
+                files.push(FileEntry {
+                    name,
+                    path,
+                    modified: metadata.as_ref().and_then(|meta| meta.modified().ok()),
+                    size: metadata.map_or(0, |meta| meta.len()),
+                });
             }
         }
 
         folders.sort_by_key(|(name, _)| name.to_lowercase());
-        files.sort_by_key(|(name, _)| name.to_lowercase());
+        sort_files(&mut files, self.sort);
 
         for (name, path) in folders {
             let expanded = self.expanded.contains(&path);
@@ -608,10 +1067,10 @@ impl Explorer {
                 self.push_dir(&path, depth + 1);
             }
         }
-        for (name, path) in files {
+        for file in files {
             self.entries.push(ExplorerEntry {
-                path,
-                name,
+                path: file.path,
+                name: file.name,
                 depth,
                 is_dir: false,
             });
@@ -631,7 +1090,9 @@ fn is_markdown(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Explorer, Sidebar, is_markdown};
+    use super::{Explorer, FileEntry, Sidebar, SortMode, is_markdown, sort_files, visible_outline};
+    use core::markdown::OutlineItem;
+    use std::collections::HashSet;
 
     #[test]
     fn rename_starts_with_the_current_file_name() {
@@ -668,11 +1129,112 @@ mod tests {
     }
 
     #[test]
+    fn the_git_directory_stays_out_of_the_tree() {
+        let dir = std::env::temp_dir().join(format!("rusk_sidebar_git_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).expect("create git dir");
+        std::fs::create_dir_all(dir.join("notes")).expect("create notes");
+        std::fs::write(dir.join("a.md"), "# a").expect("write a");
+
+        let mut explorer = Explorer::default();
+        explorer.open_dir(dir.clone());
+
+        let names: Vec<&str> = explorer
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(!names.contains(&".git"), "git metadata stays hidden");
+        assert!(names.contains(&"notes"));
+        assert!(names.contains(&"a.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn markdown_file_filter() {
         assert!(is_markdown("README.md"));
         assert!(is_markdown("notes.MARKDOWN"));
         assert!(is_markdown("todo.txt"));
         assert!(!is_markdown("image.png"));
         assert!(!is_markdown("no-extension"));
+    }
+
+    /// A heading at `byte` with the given level; the text and line do not
+    /// matter for folding.
+    fn heading(level: u8, byte: usize) -> OutlineItem {
+        OutlineItem {
+            level,
+            text: format!("h{level}"),
+            byte,
+            line: 0,
+        }
+    }
+
+    #[test]
+    fn a_folded_heading_hides_only_its_section() {
+        let outline = vec![
+            heading(1, 0),
+            heading(2, 10),
+            heading(3, 20),
+            heading(2, 30),
+            heading(1, 40),
+        ];
+
+        let open = HashSet::new();
+        assert_eq!(visible_outline(&outline, &open), vec![0, 1, 2, 3, 4]);
+
+        // Folding the first H1 hides everything up to the next H1.
+        let mut folded = HashSet::new();
+        folded.insert(0);
+        assert_eq!(visible_outline(&outline, &folded), vec![0, 4]);
+
+        // Folding an inner H2 keeps its parent and siblings visible.
+        let mut folded = HashSet::new();
+        folded.insert(10);
+        assert_eq!(visible_outline(&outline, &folded), vec![0, 1, 3, 4]);
+
+        // Folding a heading without children changes nothing.
+        let mut folded = HashSet::new();
+        folded.insert(20);
+        assert_eq!(visible_outline(&outline, &folded), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// A file entry with just the metadata the sort orders read.
+    fn file(name: &str, age: u64, size: u64) -> FileEntry {
+        FileEntry {
+            name: name.to_owned(),
+            path: name.into(),
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)),
+            size,
+        }
+    }
+
+    fn names(files: &[FileEntry]) -> Vec<&str> {
+        files.iter().map(|file| file.name.as_str()).collect()
+    }
+
+    #[test]
+    fn file_sort_orders_by_name_time_and_size() {
+        let mut files = vec![
+            file("b.md", 20, 10),
+            file("a.md", 10, 30),
+            file("c.md", 30, 20),
+        ];
+        // A file whose metadata is unavailable still sorts consistently.
+        files.push(FileEntry {
+            name: "z.md".into(),
+            path: "z.md".into(),
+            modified: None,
+            size: 0,
+        });
+
+        sort_files(&mut files, SortMode::Name);
+        assert_eq!(names(&files), vec!["a.md", "b.md", "c.md", "z.md"]);
+
+        sort_files(&mut files, SortMode::Modified);
+        assert_eq!(names(&files), vec!["c.md", "b.md", "a.md", "z.md"]);
+
+        sort_files(&mut files, SortMode::Size);
+        assert_eq!(names(&files), vec!["a.md", "c.md", "b.md", "z.md"]);
     }
 }
