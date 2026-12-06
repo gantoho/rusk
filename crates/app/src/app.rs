@@ -202,6 +202,8 @@ struct App {
     open_menu: Option<menu::Menu>,
     /// The right-click menu in the file tree, when it is open.
     context_menu: Option<ContextMenu>,
+    /// Window coordinates where the sort menu is anchored, when it is open.
+    sort_menu: Option<iced::Point>,
     /// The last pointer position over the sidebar, in window coordinates.
     sidebar_cursor: iced::Point,
     /// The editor font size captured at startup, the target of "重置字号".
@@ -330,6 +332,7 @@ impl App {
             git,
             open_menu: None,
             context_menu: None,
+            sort_menu: None,
             sidebar_cursor: iced::Point::ORIGIN,
             base_font_size,
             theme_path,
@@ -793,6 +796,10 @@ pub enum Message {
     SelectTab(SidebarTab),
     /// Order the file tree by name, modification time or size.
     SetSort(SortMode),
+    /// Open the sort menu under the current order.
+    SortMenuRequest,
+    /// Dismiss the sort menu.
+    CloseSortMenu,
     /// The commit message in the Git tab changed.
     GitMessageChanged(String),
     /// Stage every change in the surrounding repository.
@@ -878,6 +885,11 @@ impl App {
         // inline rename, then closes an open menu even when no find bar owns
         // the key.
         if matches!(&message, Message::Find(find::Message::Close)) {
+            if self.sort_menu.is_some() {
+                self.sort_menu = None;
+                self.find_keys.set(false);
+                return Task::none();
+            }
             if self.context_menu.is_some() {
                 self.context_menu = None;
                 self.find_keys.set(false);
@@ -906,6 +918,8 @@ impl App {
                 | Message::SidebarCursor(_)
                 | Message::ContextMenuRequest(_)
                 | Message::CloseContextMenu
+                | Message::SortMenuRequest
+                | Message::CloseSortMenu
                 | Message::RenameBlurCheck
                 | Message::RenameFocus(_)
                 | Message::GitMessageChanged(_)
@@ -926,6 +940,7 @@ impl App {
                 self.sidebar.cancel_rename();
             }
             self.context_menu = None;
+            self.sort_menu = None;
             self.find_keys.set(false);
         }
         // The settings dialog is modal: while it is open, editor messages are
@@ -1183,6 +1198,7 @@ impl App {
             Message::ContextMenuRequest(path) => {
                 // A menu is an operation outside the document, so the caret
                 // lets go of the keyboard while it is open.
+                self.sort_menu = None;
                 self.context_menu = Some(ContextMenu {
                     path,
                     anchor: self.sidebar_cursor,
@@ -1192,6 +1208,16 @@ impl App {
             }
             Message::CloseContextMenu => {
                 self.context_menu = None;
+                self.find_keys.set(false);
+            }
+            Message::SortMenuRequest => {
+                self.context_menu = None;
+                self.sort_menu = Some(self.sidebar_cursor);
+                self.editor_focus.set(Some(editor::FocusRequest::Blur));
+                self.find_keys.set(true);
+            }
+            Message::CloseSortMenu => {
+                self.sort_menu = None;
                 self.find_keys.set(false);
             }
             Message::SidebarCursor(position) => {
@@ -1937,8 +1963,12 @@ impl App {
 
         let body: Element<'_, Message> = if self.sidebar_visible {
             row![
-                self.sidebar
-                    .view(&self.doc, &self.outline, self.git.as_ref()),
+                self.sidebar.view(
+                    &self.doc,
+                    &self.outline,
+                    self.git.as_ref(),
+                    self.sort_menu.is_some(),
+                ),
                 sidebar_divider(),
                 editor_area
             ]
@@ -2023,6 +2053,32 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
+        }
+
+        if let Some(anchor) = self.sort_menu {
+            let (sort, reverse) = self.sidebar.sort();
+            let layer = responsive(move |size| {
+                let card = sort_menu_card(sort, reverse);
+                // Open below the button, with its right edge near the button.
+                let x = (anchor.x - 120.0).clamp(8.0, (size.width - 148.0).max(8.0));
+                let y = (anchor.y + 18.0).clamp(8.0, (size.height - 116.0).max(8.0));
+                container(card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Start)
+                    .align_y(Alignment::Start)
+                    .padding(Padding {
+                        top: y,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: x,
+                    })
+                    .into()
+            });
+            content = stack![content, mouse_area(layer).on_press(Message::CloseSortMenu)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
         }
 
         if let Some(panel) = &self.panel {
@@ -2315,6 +2371,86 @@ fn context_menu_card(path: PathBuf) -> Element<'static, Message> {
         ..Default::default()
     })
     .into()
+}
+
+/// The sort menu for the file tree: pick a mode, or reverse the active one.
+fn sort_menu_card(current: SortMode, reverse: bool) -> Element<'static, Message> {
+    let shell = ui().shell;
+    let modes = [
+        (SortMode::Name, "名称"),
+        (SortMode::Modified, "时间"),
+        (SortMode::Size, "大小"),
+    ];
+
+    let mut list = column![].spacing(1).width(Length::Fill);
+    for (mode, label) in modes {
+        let active = mode == current;
+        let row = row![
+            text(label)
+                .size(11.5)
+                .color(if active { shell.text } else { shell.muted }),
+            space::horizontal(),
+            text(if active {
+                sidebar::sort_glyph(mode, reverse)
+            } else {
+                ""
+            })
+            .size(10)
+            .color(shell.accent),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        list = list.push(
+            button(row)
+                .on_press(Message::SetSort(mode))
+                .width(Length::Fill)
+                .padding(Padding {
+                    top: 6.0,
+                    right: 10.0,
+                    bottom: 6.0,
+                    left: 10.0,
+                })
+                .style(move |_theme, status| {
+                    let shell = ui().shell;
+                    let background = match status {
+                        button::Status::Hovered => Some(shell.hover.into()),
+                        button::Status::Pressed => Some(shell.pressed.into()),
+                        _ if active => Some(shell.current.into()),
+                        _ => None,
+                    };
+                    button::Style {
+                        background,
+                        text_color: if active { shell.text } else { shell.muted },
+                        border: Border {
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
+                            radius: Radius::from(6.0),
+                        },
+                        ..Default::default()
+                    }
+                }),
+        );
+    }
+
+    container(list)
+        .width(Length::Fixed(140.0))
+        .padding(4)
+        .style(|_| container::Style {
+            background: Some(ui().editor.card_bg.into()),
+            border: Border {
+                color: ui().editor.card_border,
+                width: 1.0,
+                radius: Radius::from(8.0),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
+            },
+            ..Default::default()
+        })
+        .into()
 }
 
 /// The card of the unsaved-changes dialog: save, discard, or cancel.

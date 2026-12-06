@@ -114,6 +114,11 @@ impl Sidebar {
         self.explorer.set_sort(sort);
     }
 
+    /// The current tree order: the sort mode and whether it is reversed.
+    pub fn sort(&self) -> (SortMode, bool) {
+        (self.explorer.sort, self.explorer.reverse)
+    }
+
     /// Start editing the name of `path` in the tree.
     pub fn start_rename(&mut self, path: &Path) {
         let value = path
@@ -158,24 +163,37 @@ impl Sidebar {
         doc: &Document,
         outline: &[OutlineItem],
         git: Option<&git::Status>,
+        sort_menu_open: bool,
     ) -> Element<'static, Message> {
         let mut body = column![tab_strip(self.tab)]
             .spacing(10)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        body = body.push(match self.tab {
-            SidebarTab::Files => row![
-                section_label("工作区"),
-                sort_picker(self.explorer.sort, self.explorer.reverse),
-                refresh_button(),
+        let header: Element<'static, Message> = match self.tab {
+            SidebarTab::Files => column![
+                header_row(
+                    row![
+                        section_label("工作区"),
+                        sort_menu_button(self.explorer.sort, self.explorer.reverse, sort_menu_open),
+                        refresh_button(),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into(),
+                ),
+                section_rule(),
             ]
-            .spacing(4)
-            .align_y(Alignment::Center)
+            .spacing(6)
             .into(),
-            SidebarTab::Outline => section_label("工作区"),
-            SidebarTab::Git => section_label("版本控制"),
-        });
+            SidebarTab::Outline => column![header_row(section_label("工作区")), section_rule(),]
+                .spacing(6)
+                .into(),
+            SidebarTab::Git => column![header_row(section_label("版本控制")), section_rule(),]
+                .spacing(6)
+                .into(),
+        };
+        body = body.push(header);
 
         let tree: Element<'static, Message> = match self.tab {
             // The Git tab keeps its commit box pinned below the change list.
@@ -626,38 +644,32 @@ fn tree_container(content: Element<'static, Message>) -> Element<'static, Messag
     .into()
 }
 
-/// The Files / Outline / Git switch, drawn as one rounded segment track.
+/// The Files / Outline / Git switch, closed by a hairline that divides it from
+/// the workspace controls below.
 fn tab_strip(current: SidebarTab) -> Element<'static, Message> {
-    container(
+    column![
         row![
             tab_button("文件", SidebarTab::Files, current == SidebarTab::Files),
             tab_button("大纲", SidebarTab::Outline, current == SidebarTab::Outline),
             tab_button("Git", SidebarTab::Git, current == SidebarTab::Git),
         ]
-        .spacing(2),
-    )
+        .spacing(4)
+        .width(Length::Fill),
+        section_rule(),
+    ]
     .width(Length::Fill)
-    .padding(2)
-    .style(|_| {
-        let tabs = ui().tabs;
-        container::Style {
-            background: Some(tabs.background.into()),
-            border: Border {
-                color: tabs.border,
-                width: 1.0,
-                radius: Radius::from(ui().metrics.radius),
-            },
-            ..Default::default()
-        }
-    })
     .into()
 }
 
 fn section_label(label: &'static str) -> Element<'static, Message> {
-    container(text(label).size(10).color(ui().sidebar.muted))
+    let font = Font {
+        weight: Weight::Medium,
+        ..ui().ui_font
+    };
+    container(text(label).size(11).font(font).color(ui().shell.subtle))
         .width(Length::Fill)
         .padding(Padding {
-            top: 2.0,
+            top: 0.0,
             right: 2.0,
             bottom: 0.0,
             left: 2.0,
@@ -665,44 +677,93 @@ fn section_label(label: &'static str) -> Element<'static, Message> {
         .into()
 }
 
-/// A sidebar tab ("Files" / "Outline").
-fn tab_button(label: &'static str, tab: SidebarTab, selected: bool) -> Element<'static, Message> {
-    button(text(label).size(11))
-        .on_press(Message::SelectTab(tab))
+/// A header row of fixed height, so the rule below it does not move when the
+/// tab changes the controls it holds.
+fn header_row(content: Element<'static, Message>) -> Element<'static, Message> {
+    container(content)
         .width(Length::Fill)
-        .padding(Padding {
-            top: 4.0,
-            right: 8.0,
-            bottom: 4.0,
-            left: 8.0,
-        })
-        .style(move |_theme, status| {
-            let tabs = ui().tabs;
-            let background = if selected {
-                Some(tabs.active_bg.into())
-            } else {
-                match status {
-                    button::Status::Hovered => Some(tabs.hover_bg.into()),
-                    button::Status::Pressed => Some(tabs.active_bg.into()),
-                    _ => None,
-                }
-            };
-            button::Style {
-                background,
-                text_color: if selected {
-                    tabs.active_text
-                } else {
-                    tabs.text
-                },
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: Radius::from((ui().metrics.radius - 2.0).max(1.0)),
-                },
-                ..Default::default()
-            }
+        .height(Length::Fixed(23.0))
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// A hairline under a section heading, separating the controls from the list.
+fn section_rule() -> Element<'static, Message> {
+    container(space::horizontal())
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(|_| container::Style {
+            background: Some(ui().tabs.border.into()),
+            ..Default::default()
         })
         .into()
+}
+
+/// The short line under the active tab, sitting on the section rule.
+fn tab_indicator(selected: bool) -> Element<'static, Message> {
+    container(space::horizontal())
+        .width(Length::Fixed(22.0))
+        .height(Length::Fixed(2.0))
+        .style(move |_| container::Style {
+            background: if selected {
+                Some(ui().tabs.active_text.into())
+            } else {
+                None
+            },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(1.0),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// A sidebar tab ("Files" / "Outline").
+fn tab_button(label: &'static str, tab: SidebarTab, selected: bool) -> Element<'static, Message> {
+    let font = Font {
+        weight: if selected {
+            Weight::Medium
+        } else {
+            Weight::Normal
+        },
+        ..ui().ui_font
+    };
+    button(
+        column![text(label).size(12).font(font), tab_indicator(selected)]
+            .spacing(3)
+            .align_x(Alignment::Center)
+            .width(Length::Fill),
+    )
+    .on_press(Message::SelectTab(tab))
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 5.0,
+        right: 8.0,
+        bottom: 0.0,
+        left: 8.0,
+    })
+    .style(move |_theme, status| {
+        let shell = ui().shell;
+        let tabs = ui().tabs;
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: None,
+            text_color: if selected || hovered {
+                tabs.active_text
+            } else {
+                shell.muted
+            },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(0.0),
+            },
+            ..Default::default()
+        }
+    })
+    .into()
 }
 
 /// A bordered action button for the Git tab.
@@ -757,13 +818,13 @@ fn row_icon(glyph: char, size: f32, color: Color, width: f32) -> Element<'static
 
 /// Re-read the tree from disk; F5 and the header button share this action.
 fn refresh_button() -> Element<'static, Message> {
-    button(row_icon('\u{E72C}', 12.0, ui().tree.muted, 13.0))
+    button(row_icon('\u{E72C}', 13.0, ui().tree.muted, 15.0))
         .on_press(Message::RefreshFiles)
         .padding(Padding {
-            top: 1.0,
-            right: 5.0,
-            bottom: 1.0,
-            left: 5.0,
+            top: 4.0,
+            right: 6.0,
+            bottom: 4.0,
+            left: 6.0,
         })
         .style(|_theme, status| {
             let tree = ui().tree;
@@ -777,7 +838,7 @@ fn refresh_button() -> Element<'static, Message> {
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 0.0,
-                    radius: Radius::from(ui().metrics.radius),
+                    radius: Radius::from((ui().metrics.radius - 2.0).max(1.0)),
                 },
                 ..Default::default()
             }
@@ -785,80 +846,56 @@ fn refresh_button() -> Element<'static, Message> {
         .into()
 }
 
-/// The sort switch for the file tree. The active mode carries an arrow showing
-/// the order, and pressing it again reverses that order.
-fn sort_picker(current: SortMode, reverse: bool) -> Element<'static, Message> {
-    container(
-        row![
-            sort_button("名称", SortMode::Name, current, reverse),
-            sort_button("时间", SortMode::Modified, current, reverse),
-            sort_button("大小", SortMode::Size, current, reverse),
-        ]
-        .spacing(1),
-    )
-    .padding(1)
-    .style(|_| {
-        let tabs = ui().tabs;
-        container::Style {
-            background: Some(tabs.background.into()),
-            border: Border {
-                color: tabs.border,
-                width: 1.0,
-                radius: Radius::from(ui().metrics.radius),
-            },
-            ..Default::default()
-        }
-    })
-    .into()
-}
-
-fn sort_button(
-    label: &'static str,
-    mode: SortMode,
+/// The current order as a small select; pressing it opens the sort menu.
+fn sort_menu_button(
     current: SortMode,
     reverse: bool,
+    menu_open: bool,
 ) -> Element<'static, Message> {
-    let active = mode == current;
-    // "time" and "size" read best newest/largest first, so their natural order
-    // is the descending one.
-    let descending = match mode {
-        SortMode::Name => reverse,
-        SortMode::Modified | SortMode::Size => !reverse,
+    let label = match current {
+        SortMode::Name => "名称",
+        SortMode::Modified => "时间",
+        SortMode::Size => "大小",
     };
-    let label = if active {
-        format!("{label} {}", if descending { "↓" } else { "↑" })
-    } else {
-        label.to_owned()
+    let font = Font {
+        weight: Weight::Medium,
+        ..ui().ui_font
     };
-    let tabs = ui().tabs;
     button(
-        text(label)
-            .size(10)
-            .color(if active { tabs.active_text } else { tabs.text }),
+        row![
+            text(format!("{label} {}", sort_glyph(current, reverse)))
+                .size(11)
+                .font(font),
+            text('\u{E70D}')
+                .font(icon_font())
+                .size(10.0)
+                .color(ui().tree.muted),
+        ]
+        .spacing(3)
+        .align_y(Alignment::Center),
     )
-    .on_press(Message::SetSort(mode))
+    .on_press(Message::SortMenuRequest)
     .padding(Padding {
-        top: 2.0,
-        right: 4.0,
-        bottom: 2.0,
-        left: 4.0,
+        top: 4.0,
+        right: 6.0,
+        bottom: 4.0,
+        left: 8.0,
     })
     .style(move |_theme, status| {
+        let shell = ui().shell;
         let tabs = ui().tabs;
-        let background = if active {
-            Some(tabs.active_bg.into())
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            Some(tabs.hover_bg.into())
-        } else {
-            None
+        let background = match status {
+            button::Status::Hovered | button::Status::Pressed => tabs.active_bg,
+            _ if menu_open => tabs.active_bg,
+            _ => tabs.hover_bg,
         };
         button::Style {
-            background,
-            text_color: if active { tabs.active_text } else { tabs.text },
+            background: Some(background.into()),
+            text_color: tabs.active_text,
             border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: Radius::from(ui().metrics.radius),
+                color: if menu_open { shell.subtle } else { tabs.border },
+                width: 1.0,
+                radius: Radius::from((ui().metrics.radius - 2.0).max(1.0)),
             },
             ..Default::default()
         }
@@ -910,6 +947,17 @@ pub enum SortMode {
     Modified,
     /// Largest first.
     Size,
+}
+
+/// The arrow that matches `mode` under the current reverse flag.
+pub fn sort_glyph(mode: SortMode, reverse: bool) -> &'static str {
+    // "time" and "size" read best newest/largest first, so their natural order
+    // is the descending one.
+    let descending = match mode {
+        SortMode::Name => reverse,
+        SortMode::Modified | SortMode::Size => !reverse,
+    };
+    if descending { "↓" } else { "↑" }
 }
 
 /// A Markdown file plus the metadata the tree can sort it by.
