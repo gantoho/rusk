@@ -16,12 +16,14 @@ use crate::app::Message;
 use crate::command::{self, Command};
 use crate::theme_ui::ui;
 
-/// The height of the menu bar strip, in logical pixels.
+/// The height of the window's title bar, in logical pixels.
 pub const BAR_HEIGHT: f32 = 28.0;
+
+/// The width taken by the app mark and title before the menu entries.
+pub const TITLE_WIDTH: f32 = 74.0;
 
 const ITEM_WIDTH: f32 = 48.0;
 const ITEM_GAP: f32 = 2.0;
-const BAR_LEFT: f32 = 8.0;
 const CARD_WIDTH: f32 = 240.0;
 
 /// A click in an open menu.
@@ -124,36 +126,16 @@ fn rows(menu: Menu) -> &'static [Row] {
 
 /// The horizontal position of a menu's drop-down card.
 pub fn offset(menu: Menu) -> f32 {
-    BAR_LEFT + menu.index() as f32 * (ITEM_WIDTH + ITEM_GAP)
+    TITLE_WIDTH + menu.index() as f32 * (ITEM_WIDTH + ITEM_GAP)
 }
 
-/// Build the menu bar itself.
-pub fn bar(open: Option<Menu>) -> Element<'static, Message> {
+/// The menu entries, placed after the title in the window's title bar.
+pub fn entries(open: Option<Menu>) -> Element<'static, Message> {
     let mut entries = row![].spacing(ITEM_GAP).align_y(Alignment::Center);
     for menu in Menu::ALL {
         entries = entries.push(menu_button(menu, open == Some(menu)));
     }
-
-    container(entries)
-        .width(Length::Fill)
-        .height(Length::Fixed(BAR_HEIGHT))
-        .align_y(Alignment::Center)
-        .padding(Padding {
-            top: 0.0,
-            right: 10.0,
-            bottom: 0.0,
-            left: BAR_LEFT,
-        })
-        .style(|_| container::Style {
-            background: Some(ui().toolbar.background.into()),
-            border: Border {
-                color: ui().toolbar.border,
-                width: 1.0,
-                radius: Radius::from(0.0),
-            },
-            ..Default::default()
-        })
-        .into()
+    entries.into()
 }
 
 fn menu_button(menu: Menu, open: bool) -> Element<'static, Message> {

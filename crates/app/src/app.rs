@@ -1,13 +1,15 @@
 //! Iced application: a source-first Markdown editor.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use iced::border::Radius;
 use iced::widget::space;
 use iced::widget::{button, column, container, mouse_area, responsive, row, stack, text};
 use iced::{
-    Alignment, Border, Color, Element, Length, Padding, Shadow, Subscription, Task, Theme, Vector,
+    Alignment, Border, Color, Element, Font, Length, Padding, Shadow, Subscription, Task, Theme,
+    Vector,
 };
 
 use core::markdown::{Block, BlockKind, OutlineItem, ParsedDocument, PrefixKind};
@@ -82,13 +84,15 @@ pub fn run(
     .run()
 }
 
-/// The initial window geometry and the icon shown in the title bar and
-/// taskbar.
+/// The initial window geometry and the icon shown in the taskbar.
+///
+/// The window is undecorated: the title bar is drawn by the app itself.
 fn window_settings() -> iced::window::Settings {
     iced::window::Settings {
         size: iced::Size::new(1240.0, 860.0),
         position: iced::window::Position::Centered,
         icon: window_icon(),
+        decorations: false,
         ..iced::window::Settings::default()
     }
 }
@@ -100,6 +104,151 @@ fn window_icon() -> Option<iced::window::icon::Icon> {
         .to_rgba8();
     let (width, height) = image.dimensions();
     iced::window::icon::from_rgba(image.into_raw(), width, height).ok()
+}
+
+/// The same icon, decoded once, for the in-app title bar.
+fn title_icon() -> Option<&'static iced::widget::image::Handle> {
+    static ICON: OnceLock<Option<iced::widget::image::Handle>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let image = image::load_from_memory(include_bytes!("../assets/rusk.png"))
+            .ok()?
+            .to_rgba8();
+        let (width, height) = image.dimensions();
+        Some(iced::widget::image::Handle::from_rgba(
+            width,
+            height,
+            image.into_raw(),
+        ))
+    })
+    .as_ref()
+}
+
+/// The app mark in the title bar, matching the window icon.
+fn app_mark() -> Element<'static, Message> {
+    if let Some(icon) = title_icon() {
+        return iced::widget::image(icon.clone())
+            .width(Length::Fixed(16.0))
+            .height(Length::Fixed(16.0))
+            .into();
+    }
+    container(
+        text("R")
+            .size(10)
+            .font(Font {
+                weight: iced::font::Weight::Bold,
+                ..ui().ui_font
+            })
+            .color(Color::WHITE),
+    )
+    .width(Length::Fixed(16.0))
+    .height(Length::Fixed(16.0))
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(|_| container::Style {
+        background: Some(Color::from_rgb(0.24, 0.36, 1.0).into()),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius::from(999.0),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+/// Invisible strips along the window edges and corners that start a resize.
+fn resize_layer() -> Element<'static, Message> {
+    let edge = 5.0;
+    let corner = 7.0;
+    column![
+        row![
+            resize_handle(iced::window::Direction::NorthWest, Length::Fixed(corner)),
+            resize_handle(iced::window::Direction::North, Length::Fill),
+            resize_handle(iced::window::Direction::NorthEast, Length::Fixed(corner)),
+        ]
+        .height(Length::Fixed(edge)),
+        row![
+            resize_handle(iced::window::Direction::West, Length::Fixed(edge)),
+            space::horizontal(),
+            resize_handle(iced::window::Direction::East, Length::Fixed(edge)),
+        ]
+        .height(Length::Fill),
+        row![
+            resize_handle(iced::window::Direction::SouthWest, Length::Fixed(corner)),
+            resize_handle(iced::window::Direction::South, Length::Fill),
+            resize_handle(iced::window::Direction::SouthEast, Length::Fixed(corner)),
+        ]
+        .height(Length::Fixed(edge)),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn resize_handle(direction: iced::window::Direction, width: Length) -> Element<'static, Message> {
+    let area = container(space::horizontal())
+        .width(width)
+        .height(Length::Fill);
+    mouse_area(area)
+        .on_press(Message::ResizeWindow(direction))
+        .interaction(resize_cursor(direction))
+        .into()
+}
+
+fn resize_cursor(direction: iced::window::Direction) -> iced::mouse::Interaction {
+    use iced::mouse::Interaction;
+    use iced::window::Direction;
+    match direction {
+        Direction::North | Direction::South => Interaction::ResizingVertically,
+        Direction::East | Direction::West => Interaction::ResizingHorizontally,
+        Direction::NorthEast | Direction::SouthWest => Interaction::ResizingDiagonallyUp,
+        Direction::NorthWest | Direction::SouthEast => Interaction::ResizingDiagonallyDown,
+    }
+}
+
+/// One of the minimize / maximize / close buttons at the right of the title bar.
+fn window_control(glyph: char, message: Message, close: bool) -> Element<'static, Message> {
+    let icon = container(
+        text(glyph)
+            .font(Font::with_name("Segoe MDL2 Assets"))
+            .size(10.0),
+    )
+    .width(Length::Fixed(46.0))
+    .height(Length::Fixed(menu::BAR_HEIGHT))
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
+
+    button(icon)
+        .on_press(message)
+        .padding(Padding::ZERO)
+        .style(move |_theme, status| {
+            let shell = ui().shell;
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let background = if close && hovered {
+                Some(Color::from_rgb(0.769, 0.169, 0.110).into())
+            } else if matches!(status, button::Status::Pressed) {
+                Some(shell.pressed.into())
+            } else if hovered {
+                Some(shell.hover.into())
+            } else {
+                None
+            };
+            button::Style {
+                background,
+                text_color: if close && hovered {
+                    Color::WHITE
+                } else {
+                    shell.subtle
+                },
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: Radius::from(0.0),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
 }
 
 /// How long "已保存" stays in the status bar after a successful save.
@@ -200,6 +349,10 @@ struct App {
     git: Option<git::Status>,
     /// The top-level menu currently open in the in-app menu bar.
     open_menu: Option<menu::Menu>,
+    /// Whether the window is maximized, for the title bar's restore control.
+    maximized: bool,
+    /// When the maximize state was last queried after a resize.
+    last_maximize_sync: Option<Instant>,
     /// The right-click menu in the file tree, when it is open.
     context_menu: Option<ContextMenu>,
     /// Window coordinates where the sort menu is anchored, when it is open.
@@ -331,6 +484,8 @@ impl App {
             measure: editor::Measure::default(),
             git,
             open_menu: None,
+            maximized: false,
+            last_maximize_sync: None,
             context_menu: None,
             sort_menu: None,
             sidebar_cursor: iced::Point::ORIGIN,
@@ -815,6 +970,18 @@ pub enum Message {
     RefreshFiles,
     /// The window regained focus: pick up files changed outside the editor.
     WindowFocused,
+    /// A press on the title bar: hand the move to the window manager.
+    DragWindow,
+    /// Minimize the window from the title bar.
+    MinimizeWindow,
+    /// Toggle the window between maximized and restored.
+    ToggleMaximizeWindow,
+    /// The window's real maximize state, after a toggle.
+    WindowMaximized(bool),
+    /// The window was resized; maximizing and restoring go through here.
+    WindowResized,
+    /// Start resizing the window from one of its edges or corners.
+    ResizeWindow(iced::window::Direction),
     /// Show or hide the sidebar.
     ToggleSidebar,
     /// Switch the editor between the narrow and wide text column.
@@ -1164,6 +1331,42 @@ impl App {
                 // background; refresh the tree and the repository markers.
                 self.sidebar.refresh();
                 self.refresh_git();
+            }
+            Message::DragWindow => {
+                return iced::window::latest().and_then(iced::window::drag::<Message>);
+            }
+            Message::MinimizeWindow => {
+                return iced::window::latest()
+                    .and_then(|id| iced::window::minimize::<Message>(id, true));
+            }
+            Message::ToggleMaximizeWindow => {
+                return iced::window::latest().and_then(|id| {
+                    iced::window::toggle_maximize::<()>(id)
+                        .then(move |_| iced::window::is_maximized(id))
+                        .map(Message::WindowMaximized)
+                });
+            }
+            Message::WindowMaximized(maximized) => {
+                self.maximized = maximized;
+            }
+            Message::WindowResized => {
+                // Maximizing, or dragging a maximized window back to its
+                // floating size, only shows up as a resize; keep the title
+                // bar's restore control in sync, at most a few times a second.
+                let now = Instant::now();
+                let due = self
+                    .last_maximize_sync
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(200));
+                if due {
+                    self.last_maximize_sync = Some(now);
+                    return iced::window::latest()
+                        .and_then(iced::window::is_maximized)
+                        .map(Message::WindowMaximized);
+                }
+            }
+            Message::ResizeWindow(direction) => {
+                return iced::window::latest()
+                    .and_then(move |id| iced::window::drag_resize::<Message>(id, direction));
             }
             Message::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
@@ -1856,6 +2059,8 @@ impl App {
             // Closing the window goes through the app so unsaved edits can be
             // intercepted before the last window disappears.
             iced::window::close_requests().map(Message::CloseRequested),
+            // A resize can mean maximize or restore; refresh the title bar.
+            iced::window::resize_events().map(|_| Message::WindowResized),
             // The find bar listens globally: Ctrl+F / Ctrl+H open it, F3 steps
             // through matches and Esc closes it, wherever the focus is.
             iced::event::listen_with(find::key_event),
@@ -1979,15 +2184,20 @@ impl App {
             editor_area
         };
 
-        let mut content: Element<'_, Message> = column![
-            menu::bar(self.open_menu),
-            body,
-            divider(),
-            self.status_bar(),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        let mut content: Element<'_, Message> =
+            column![self.title_bar(), body, divider(), self.status_bar(),]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+
+        // The frameless window has no native resize border, so invisible edge
+        // strips hand the drag to the window manager.
+        if !self.maximized {
+            content = stack![content, resize_layer()]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
 
         if self.panel.is_none()
             && let Some(menu) = self.open_menu
@@ -2143,6 +2353,72 @@ impl App {
             .and_then(|name| name.to_str())
             .unwrap_or("未命名")
             .to_owned()
+    }
+
+    /// The window's title bar: app mark, menu entries and window controls in
+    /// one strip that doubles as the drag handle.
+    fn title_bar(&self) -> Element<'static, Message> {
+        let title = container(
+            mouse_area(
+                row![app_mark(), text("Rusk").size(12).color(ui().shell.text)]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Message::DragWindow)
+            .on_double_click(Message::ToggleMaximizeWindow)
+            .interaction(iced::mouse::Interaction::Grab),
+        )
+        .width(Length::Fixed(menu::TITLE_WIDTH))
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .padding(Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 8.0,
+        });
+
+        // Any unused part of the strip moves the window, as a title bar should.
+        let drag = mouse_area(space::horizontal().height(Length::Fill))
+            .on_press(Message::DragWindow)
+            .on_double_click(Message::ToggleMaximizeWindow)
+            .interaction(iced::mouse::Interaction::Grab);
+
+        container(
+            row![
+                title,
+                menu::entries(self.open_menu),
+                drag,
+                window_control('\u{E921}', Message::MinimizeWindow, false),
+                window_control(
+                    if self.maximized {
+                        '\u{E923}'
+                    } else {
+                        '\u{E922}'
+                    },
+                    Message::ToggleMaximizeWindow,
+                    false,
+                ),
+                window_control('\u{E8BB}', Message::Quit, true),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(menu::BAR_HEIGHT))
+        .style(|_| container::Style {
+            background: Some(ui().toolbar.background.into()),
+            border: Border {
+                color: ui().toolbar.border,
+                width: 1.0,
+                radius: Radius::from(0.0),
+            },
+            ..Default::default()
+        })
+        .into()
     }
 
     /// A slim status bar: document, caret position and the view mode.
