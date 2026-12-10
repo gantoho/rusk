@@ -75,7 +75,6 @@ fn frame(caret: usize) -> Frame {
         palette: &palette,
         content: Rect::new(40.0, 80.0, 600.0, 900.0),
         editor: Rect::new(0.0, 60.0, 800.0, 940.0),
-        gutter: 14.0,
         top: 92.0,
         base: 15.0,
         line_height: 24.0,

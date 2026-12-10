@@ -629,7 +629,14 @@ impl Projected {
                 // line. The renderer crops the blank closing row (see
                 // `card_fences`); the opener row stays as header padding.
                 let start = line_map[node.start_line];
-                let end = line_map[node.end_line];
+                let mut end = line_map[node.end_line];
+                // A setext underline row is marks, not heading text: the accent
+                // bar stops above it instead of running alongside the marks.
+                if matches!(visual, BlockVisual::Heading(_))
+                    && setext_underline(block, source_line_starts) == Some(node.end_line)
+                {
+                    end = end.saturating_sub(1).max(start);
+                }
                 blocks.push((start, end, visual));
                 if visual == BlockVisual::Code
                     && let BlockKind::CodeBlock(info) = &block.kind
@@ -668,9 +675,11 @@ impl Projected {
                     blocks.push((start + 1, start + 1, BlockVisual::TableRule));
                 }
                 // A setext underline is a second source line that renders as a
-                // blank row. Draw it as a hairline in its own row so the gap
-                // reads as part of the heading instead of as an empty line.
+                // blank row. Idle, draw it as a hairline in its own row so the
+                // gap reads as part of the heading; while the block is edited
+                // the marks themselves are shown and the rule yields.
                 if let BlockKind::Heading(level) = &block.kind
+                    && active_node != Some(index)
                     && let Some(line) = setext_underline(block, source_line_starts)
                 {
                     let display = line_map[line];
@@ -1141,6 +1150,14 @@ fn code_label_info(
     (language.to_owned(), false, start..end)
 }
 
+/// Whether the block's display text is painted inside a card.
+fn card_contains_text(block: &Block, source: &str) -> bool {
+    matches!(
+        block.kind,
+        BlockKind::CodeBlock(_) | BlockKind::Html | BlockKind::FrontMatter
+    ) || is_math_block(block, source)
+}
+
 /// Whether a paragraph is really a display-math block (`$$` on its own lines).
 /// pulldown reports display math as an inline event, so the paragraph around it
 /// must be recognized by its single math token and its `$$` delimiters.
@@ -1277,6 +1294,18 @@ struct Piece {
 struct Line {
     pieces: Vec<Piece>,
     runs: Vec<(std::ops::Range<usize>, Run)>,
+}
+
+/// Move a line's raw run ranges right by a display-only prefix spliced in
+/// front of the pieces.
+fn shift_runs(line: &mut Line, by: usize) {
+    if by == 0 {
+        return;
+    }
+    for (range, _) in &mut line.runs {
+        range.start += by;
+        range.end += by;
+    }
 }
 
 fn syntax_style() -> InlineStyle {
@@ -1622,7 +1651,15 @@ fn block_display_lines(
     let mut lines = match &block.kind {
         BlockKind::CodeBlock(_) => code_lines(block, source, starts, start, end, active),
         BlockKind::Table if block.table.is_some() => table_lines(block, count),
-        BlockKind::Heading(_) => heading_lines(block, source, count, text_reveal),
+        BlockKind::Heading(_) => {
+            let mut lines = heading_lines(block, source, count, text_reveal);
+            // The underline's marks only show while the block is being edited;
+            // idle rows draw a thin rule under the heading instead.
+            if active.is_some() {
+                show_setext_underline(block, source, starts, start, &mut lines);
+            }
+            lines
+        }
         // HTML is shown verbatim in a code card.
         BlockKind::Html => (start..=end)
             .map(|line| {
@@ -1665,10 +1702,12 @@ fn block_display_lines(
             let (line_start, line_end, _) = line_bounds(source, starts, start);
             let item_start = (line_start + quote_prefix_len(&source[line_start..line_end]))
                 .min(marker.source.start);
+            let prefix = list_prefix(marker, block.list_depth);
+            shift_runs(first, prefix.len());
             first.pieces.insert(
                 0,
                 Piece {
-                    display: list_prefix(marker, block.list_depth),
+                    display: prefix,
                     source: item_start..marker.source.end,
                     style: InlineStyle::default(),
                     tone: if marker.checked.is_some() {
@@ -1691,6 +1730,7 @@ fn block_display_lines(
                 .get(start + offset)
                 .copied()
                 .unwrap_or(block.range.start);
+            shift_runs(line, indent.len());
             line.pieces.insert(
                 0,
                 Piece {
@@ -1706,9 +1746,11 @@ fn block_display_lines(
         && (matches!(block.kind, BlockKind::Paragraph | BlockKind::Heading(_))
             || block.quote_depth > 0)
     {
-        // A continuation block inside a list keeps the list's indentation.
-        let indent = "  ".repeat(block.list_depth.saturating_sub(1));
+        // A continuation block inside a list keeps the list's indentation: it
+        // sits at the item's content column, one marker per open list.
+        let indent = "  ".repeat(block.list_depth);
         if let Some(first) = lines.first_mut() {
+            shift_runs(first, indent.len());
             first.pieces.insert(
                 0,
                 Piece {
@@ -1722,23 +1764,49 @@ fn block_display_lines(
         }
     }
 
-    // A nested blockquote steps its text in one space per extra level, the
-    // same measure the nesting rules step by. The extra rule already marks
-    // the depth, but without the indent a depth-2 quote sits at the same
-    // margin as the depth-1 quote above it and reads as a second block rather
-    // than as a nested one. Cards (code, tables, images) keep their own quote
-    // inset and are left alone.
-    if block.quote_depth > 1 && matches!(block.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
-        let indent = " ".repeat(block.quote_depth - 1);
+    // Quote text steps in past the nesting rules, which are drawn inside the
+    // band rather than in the page margin. Two spaces per level clear a rule
+    // and its pitch; the depth marker keeps nested quotes readable. The blank
+    // stand-in covers the hidden `>` markers, so a caret on them lands on the
+    // content, never before the band.
+    if block.quote_depth > 0 && matches!(block.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
+        let indent = " ".repeat(block.quote_depth * 2);
         for (offset, line) in lines.iter_mut().enumerate() {
-            let anchor = starts
-                .get(start + offset)
-                .copied()
-                .unwrap_or(block.range.start);
+            let (line_start, line_end, _) = line_bounds(source, starts, start + offset);
+            let markers =
+                (line_start + quote_prefix_len(&source[line_start..line_end])).min(line_end);
+            shift_runs(line, indent.len());
             line.pieces.insert(
                 0,
                 Piece {
                     display: indent.clone(),
+                    source: line_start..markers,
+                    style: InlineStyle::default(),
+                    tone: Tone::QuoteMark,
+                    atomic: true,
+                },
+            );
+        }
+    }
+
+    // A card hugs the prose column now, so its contents move in from the
+    // card's edge: one cell of padding keeps glyphs off the rounded fill, and
+    // a block nested in a quote also clears the rules drawn inside its band.
+    if card_contains_text(block, source) {
+        let pad = " ".repeat(block.quote_depth + 1);
+        for (offset, line) in lines.iter_mut().enumerate() {
+            if line.pieces.iter().all(|piece| piece.display.is_empty()) {
+                continue;
+            }
+            let anchor = starts
+                .get(start + offset)
+                .copied()
+                .unwrap_or(block.range.start);
+            shift_runs(line, pad.len());
+            line.pieces.insert(
+                0,
+                Piece {
+                    display: pad.clone(),
                     source: anchor..anchor,
                     style: InlineStyle::default(),
                     tone: Tone::Plain,
@@ -1819,6 +1887,40 @@ fn heading_lines(block: &Block, source: &str, count: usize, reveal: Selection) -
         }
     }
     fit_lines(lines, count)
+}
+
+/// Replace the fitted row holding a setext underline with the marks as they
+/// were written (`===`, `---`), toned like syntax.
+///
+/// The underline lives on its own source line, so hiding it would leave an
+/// empty row that cannot be edited; the heading keeps its rendered face above
+/// the marks, the way Typora shows a setext heading.
+fn show_setext_underline(
+    block: &Block,
+    source: &str,
+    starts: &[usize],
+    start: usize,
+    lines: &mut [Line],
+) {
+    let Some(line) = setext_underline(block, starts) else {
+        return;
+    };
+    let Some(slot) = line
+        .checked_sub(start)
+        .and_then(|offset| lines.get_mut(offset))
+    else {
+        return;
+    };
+    let (line_start, content_end, _) = line_bounds(source, starts, line);
+    let mut marks = Line::default();
+    marks.pieces.push(Piece {
+        display: source[line_start..content_end].to_owned(),
+        source: line_start..content_end,
+        style: syntax_style(),
+        tone: Tone::Plain,
+        atomic: false,
+    });
+    *slot = marks;
 }
 
 fn quote_lines(block: &Block, source: &str, count: usize, reveal: Selection) -> Vec<Line> {
@@ -2923,6 +3025,8 @@ struct State {
     strikes: Vec<Rectangle>,
     /// Pre-resolved backgrounds behind inline code.
     code_chips: Vec<Rectangle>,
+    /// Pre-resolved backgrounds behind `==highlighted==` text.
+    highlights: Vec<Rectangle>,
     /// Pre-resolved underlines below link text.
     underlines: Vec<Rectangle>,
     /// Pre-resolved language tags of fenced code blocks, drawn at the card's
@@ -2984,6 +3088,7 @@ impl State {
             headings: Vec::new(),
             strikes: Vec::new(),
             code_chips: Vec::new(),
+            highlights: Vec::new(),
             underlines: Vec::new(),
             lang_hits: Vec::new(),
             find_hits: Vec::new(),
@@ -3270,8 +3375,8 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             let font_size = (ui.font_size * 0.78).round();
             let chip_h = (lh - 8.0).max(15.0);
             let chip_w = label_width(&text, font_size) + 12.0;
-            // Text-origin coordinates: the card starts 12px left of the text.
-            let x = -12.0 + inset + 7.0;
+            // Text-origin coordinates: the card now starts at the text column.
+            let x = inset + 7.0;
             let y = top + 4.0;
             state.lang_hits.push(LangHit {
                 rect: Rectangle::new(Point::new(x, y), Size::new(chip_w, chip_h)),
@@ -3286,6 +3391,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         // strike lines over it. Language tags were resolved above as chrome.
         state.strikes.clear();
         state.code_chips.clear();
+        state.highlights.clear();
         state.underlines.clear();
         let code_visuals: Vec<(usize, usize)> = self
             .projected
@@ -3309,6 +3415,24 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     *start <= line && line <= *end
                 })
             };
+            if run.style.highlight && !in_code_card() {
+                let start = self.projected.position(range.start);
+                let end = self.projected.position(range.end);
+                if start.line != end.line || start.column != end.column {
+                    state.engine.move_to(Cursor {
+                        position: end,
+                        selection: Some(start),
+                    });
+                    if let editor::Selection::Range(rectangles) = state.engine.selection() {
+                        for rect in rectangles {
+                            state.highlights.push(Rectangle::new(
+                                Point::new(rect.x - 1.0, rect.y + 1.0),
+                                Size::new(rect.width + 2.0, (rect.height - 2.0).max(1.0)),
+                            ));
+                        }
+                    }
+                }
+            }
             if (run.style.code || run.style.math) && !in_code_card() {
                 let start = self.projected.position(range.start);
                 let end = self.projected.position(range.end);
@@ -3476,9 +3600,10 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
 
             // Block visuals: rounded cards, quote bands and rules. Their
             // positions come from the wrapped layout, so they stay glued to
-            // the text even when lines wrap.
-            let base_x = bounds.x + padding - 12.0;
-            let base_width = (bounds.width - 2.0 * (padding - 12.0)).max(0.0);
+            // the text even when lines wrap. Every decoration stays inside the
+            // prose column; only a heading's accent bar may spill past it.
+            let base_x = bounds.x + padding;
+            let base_width = (bounds.width - 2.0 * padding - metrics.scrollbar_gutter).max(0.0);
             for &(visual, top, height) in &state.visuals {
                 let y = bounds.y + metrics.content_padding_top + top - scroll;
                 if height <= 0.0 || y + height < bounds.y || y > bounds.y + bounds.height {
@@ -3631,13 +3756,14 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                     BlockVisual::Heading(level) => {
                         // The level is carried by the glyph size (painted as an
                         // overlay) and reinforced by a left accent bar whose
-                        // width and colour both step down from H1 to H6.
+                        // width and colour both step down from H1 to H6. The
+                        // bar is the one decoration allowed outside the column.
                         let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
                         let width = (5.0 - index as f32 * 0.6).max(2.0);
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: Rectangle::new(
-                                    Point::new(card_x, y + 3.0),
+                                    Point::new(base_x - 12.0 + inset, y + 3.0),
                                     Size::new(width, (height - 6.0).max(1.0)),
                                 ),
                                 border: Border {
@@ -3650,6 +3776,8 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         );
                     }
                     BlockVisual::HeadingUnderline(level) => {
+                        // Idle only: the marks are hidden, so the underline
+                        // reads as a thin rule under the heading text.
                         let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
                         let mut color = ui.heading[index];
                         color.a *= 0.55;
@@ -3726,9 +3854,11 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 }
             }
 
-            // Current-line band: a full-width tint behind the caret's own
-            // line, drawn over the block cards but under the text. It belongs
-            // to the focused editor, like the caret.
+            // Current-line band: a tint behind the caret's own line. Unlike the
+            // block cards it spans the whole editor row, since it marks the
+            // active line rather than an object. It sits over the cards but
+            // under the text, and belongs to the focused editor, like the
+            // caret.
             if state.focused
                 && let editor::Selection::Caret(position) = state.engine.selection()
             {
@@ -3743,6 +3873,21 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                         ..renderer::Quad::default()
                     },
                     band_color,
+                );
+            }
+
+            // Highlighted `==text==` runs sit under the text like code chips.
+            for highlight in &state.highlights {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: *highlight + translation,
+                        border: Border {
+                            radius: Radius::from(2.0),
+                            ..Border::default()
+                        },
+                        ..renderer::Quad::default()
+                    },
+                    ui.editor.highlight,
                 );
             }
 
@@ -4804,12 +4949,12 @@ mod tests {
     }
 
     #[test]
-    fn setext_heading_keeps_source_echo_and_draws_underline() {
+    fn setext_heading_hides_the_marks_until_edited() {
         let source = "Setext H1\n=========\n\nbody\n";
         let parsed = parse(source);
 
-        // Idle: the heading face stays, and the blank underline row is drawn as
-        // a hairline instead of reading as an empty line.
+        // Idle: the heading keeps its rendered face; the underline's marks are
+        // hidden and only its hairline visual remains.
         let idle = Projected::new(source, &parsed, Selection::caret(source.len()));
         assert!(!idle.text().contains("========="), "{:?}", idle.text());
         assert!(
@@ -4826,9 +4971,25 @@ mod tests {
             idle.blocks
         );
 
-        // Active: the underline row stays raw source so it remains editable.
+        // Active: the heading face stays and the marks row becomes editable
+        // source, so the caret never turns the heading back into plain text.
         let active = Projected::new(source, &parsed, Selection::caret(3));
-        assert!(active.text().contains("========="), "{:?}", active.text());
+        let marks = active.text().find("=========").expect("marks row");
+        assert!(
+            active
+                .blocks
+                .iter()
+                .any(|(_, _, visual)| *visual == BlockVisual::Heading(1)),
+            "heading face dropped while editing"
+        );
+        assert!(
+            active
+                .runs
+                .iter()
+                .any(|(range, run)| range.start <= marks && marks < range.end && run.style.syntax),
+            "marks not syntax-toned: {:?}",
+            active.runs
+        );
     }
 
     #[test]
@@ -5222,7 +5383,7 @@ mod tests {
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
         let text = projection.text();
-        assert_eq!(text, "one\ntwo\n", "{text:?}");
+        assert_eq!(text, "  one\n  two\n", "{text:?}");
         assert!(!text.contains('>'), "{text:?}");
         assert!(
             projection
@@ -5308,7 +5469,7 @@ mod tests {
         // it edits like ordinary text; the card itself stays.
         let opener = Projected::new(source, &parsed, Selection::caret(3));
         assert!(
-            opener.text().starts_with("rust\nfn main() {}"),
+            opener.text().starts_with(" rust\n fn main() {}"),
             "{:?}",
             opener.text()
         );
@@ -5710,7 +5871,7 @@ mod tests {
         let source = "> - item\n";
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
-        assert_eq!(projection.text(), "• item\n", "{:?}", projection.text());
+        assert_eq!(projection.text(), "  • item\n", "{:?}", projection.text());
         assert!(
             projection
                 .blocks
@@ -5755,7 +5916,7 @@ mod tests {
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let text = projection.text();
-        assert_eq!(text, "intro\n\nquoted line\n", "{text:?}");
+        assert_eq!(text, "intro\n\n  quoted line\n", "{text:?}");
         assert!(!text.contains('│'), "bar glyph leaked: {text:?}");
         assert!(
             projection
@@ -5888,11 +6049,11 @@ mod tests {
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let display = projection.text();
-        assert_eq!(display, "hi\n");
+        assert_eq!(display, "  hi\n");
         // The hidden `> ` bytes snap to the content start in both directions,
         // so typing or clicking never lands before the quote marker.
         assert_eq!(projection.display_to_source(0), 2, "{display:?}");
-        assert_eq!(projection.source_to_display(2), 0, "{display:?}");
+        assert_eq!(projection.source_to_display(2), 2, "{display:?}");
     }
 
     #[test]
@@ -5901,9 +6062,9 @@ mod tests {
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(0));
         let display = projection.text();
-        assert_eq!(display, "A quiet page.\n", "{display:?}");
+        assert_eq!(display, "  A quiet page.\n", "{display:?}");
         assert_eq!(projection.display_to_source(0), 2, "{display:?}");
-        assert_eq!(projection.source_to_display(2), 0, "{display:?}");
+        assert_eq!(projection.source_to_display(2), 2, "{display:?}");
     }
 
     #[test]
@@ -5912,12 +6073,12 @@ mod tests {
         // structure. A caret anywhere in their source markers, and a click
         // anywhere on their glyphs, must resolve to the content after them.
         let cases: &[(&str, usize, usize)] = &[
-            ("> quote\n", 2, 0),
+            ("> quote\n", 2, 2),
             ("- item\n", 2, "• ".len()),
             ("1. item\n", 3, "1. ".len()),
             ("- [ ] todo\n", 6, "☐ ".len()),
             ("- [x] done\n", 6, "☑ ".len()),
-            ("> - item\n", 4, 0),
+            ("> - item\n", 4, 2 + "• ".len()),
         ];
         for &(source, content, display) in cases {
             let parsed = parse(source);
@@ -5985,8 +6146,8 @@ mod tests {
         let parsed = parse(source);
         let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
         let lines: Vec<&str> = projection.text().lines().collect();
-        // One space per level, matching the spacing of the nesting rules.
-        assert_eq!(lines, ["outer", " inner", "  deepest"]);
+        // Two spaces per level, clearing each nesting rule and its pitch.
+        assert_eq!(lines, ["  outer", "    inner", "      deepest"]);
     }
 
     #[test]
@@ -6089,7 +6250,7 @@ mod tests {
             "Setext Two\n",
             "----------\n",
             "\n",
-            "para **bold** *italic* ~~strike~~ `code` [link](https://x.y) ![img](a.png) <https://auto.z>\n",
+            "para **bold** *italic* ~~strike~~ ==hi== `code` [link](https://x.y) ![img](a.png) <https://auto.z>\n",
             "\n",
             "> quote one\n",
             "> quote two\n",
@@ -6185,6 +6346,7 @@ mod tests {
             find("Setext One", 4),
             find("**bold**", 3),
             find("~~strike~~", 3),
+            find("==hi==", 3),
             find("`code`", 2),
             find("> quote one", 3),
             find("- bullet", 3),
@@ -6508,6 +6670,7 @@ mod tests {
             style.bold,
             style.italic,
             style.strikethrough,
+            style.highlight,
             style.code,
             style.link,
             style.image,

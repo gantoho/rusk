@@ -5,13 +5,15 @@ use std::ops::Range;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 
-use super::inline::{InlineCollector, handle_inline};
+use super::inline::{InlineCollector, handle_inline, next_delimiter};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InlineStyle {
     pub bold: bool,
     pub italic: bool,
     pub strikethrough: bool,
+    /// `==text==`: drawn over a highlight background.
+    pub highlight: bool,
     pub code: bool,
     pub link: bool,
     pub image: bool,
@@ -58,6 +60,7 @@ pub enum MarkerKind {
     Strong,
     Emphasis,
     Strikethrough,
+    Highlight,
     Code,
     Link,
     Image,
@@ -93,9 +96,8 @@ pub struct ListMarker {
 pub enum PrefixKind {
     Heading,
     /// The underline row (`===` / `---`) of a setext heading. It lives on its
-    /// own source line, so it cannot be revealed together with the text
-    /// without merging the two lines; the editor keeps setext headings in
-    /// source-echo mode while the caret is on them instead.
+    /// own source line, so the renderer shows it as a compact row of muted
+    /// marks under the heading instead of merging it into the text line.
     HeadingUnderline,
     ListMarker,
     Task,
@@ -121,6 +123,8 @@ pub struct ImageInfo {
     pub alt: String,
     pub url: String,
     pub source: Range<usize>,
+    /// Written as a standalone HTML `<img>` tag rather than Markdown.
+    pub html: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -360,6 +364,106 @@ fn trim_cell_spans(spans: &mut Vec<CellSpan>) {
             last.atomic = true;
         }
     }
+}
+
+/// Pair `==` delimiters inside a table cell. Cells only render their text, so
+/// the delimiters are dropped instead of kept as revealable markers.
+fn highlight_cell(spans: &mut Vec<CellSpan>, source: &str, range: &Range<usize>) {
+    if range.is_empty()
+        || !source
+            .get(range.clone())
+            .is_some_and(|text| text.contains("=="))
+    {
+        return;
+    }
+    let splittable = |span: &CellSpan| {
+        !span.atomic
+            && !span.style.code
+            && !span.style.math
+            && !span.style.footnote
+            && !span.style.image
+    };
+    let mut blocked: Vec<Range<usize>> = spans
+        .iter()
+        .filter(|span| !splittable(span))
+        .map(|span| span.source.clone())
+        .collect();
+    blocked.sort_by_key(|blocked| blocked.start);
+
+    let mut pairs: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    let mut from = range.start;
+    while let Some(open) = next_delimiter(source, from, range.end, &blocked) {
+        let Some(close) = next_delimiter(source, open.end, range.end, &blocked) else {
+            break;
+        };
+        let has_text = spans.iter().any(|span| {
+            splittable(span) && span.source.start < close.start && open.end < span.source.end
+        });
+        if has_text {
+            pairs.push((open.clone(), close.clone()));
+        }
+        from = close.end;
+    }
+    if pairs.is_empty() {
+        return;
+    }
+
+    let mut delimiters: Vec<Range<usize>> = pairs
+        .iter()
+        .flat_map(|(open, close)| [open.clone(), close.clone()])
+        .collect();
+    delimiters.sort_by_key(|delimiter| delimiter.start);
+    let mut boundaries: Vec<usize> = delimiters
+        .iter()
+        .flat_map(|delimiter| [delimiter.start, delimiter.end])
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut split = Vec::with_capacity(spans.len());
+    for span in std::mem::take(spans) {
+        if !splittable(&span) {
+            split.push(span);
+            continue;
+        }
+        let mut piece_start = span.source.start;
+        let mut offset = 0;
+        let mut pieces = Vec::new();
+        for boundary in boundaries
+            .iter()
+            .copied()
+            .filter(|boundary| span.source.start < *boundary && *boundary < span.source.end)
+        {
+            let relative = boundary - span.source.start;
+            if !span.text.is_char_boundary(relative) {
+                continue;
+            }
+            let mut piece = span.clone();
+            piece.source = piece_start..boundary;
+            piece.text = span.text[offset..relative].to_owned();
+            pieces.push(piece);
+            piece_start = boundary;
+            offset = relative;
+        }
+        let mut tail = span;
+        tail.source = piece_start..tail.source.end;
+        tail.text = tail.text[offset..].to_owned();
+        pieces.push(tail);
+        split.extend(
+            pieces
+                .into_iter()
+                .filter(|piece| !delimiters.contains(&piece.source)),
+        );
+    }
+
+    for (open, close) in &pairs {
+        for span in &mut split {
+            if splittable(span) && open.end <= span.source.start && span.source.end <= close.start {
+                span.style.highlight = true;
+            }
+        }
+    }
+    *spans = split;
 }
 
 struct Builder {
@@ -891,6 +995,7 @@ fn parse_committed(source: &str) -> Vec<Block> {
                     let trimmed = trim_range(source, &cell.range);
                     let mut spans = cell.spans;
                     trim_cell_spans(&mut spans);
+                    highlight_cell(&mut spans, source, &trimmed);
                     let text = spans.iter().map(|span| span.text.as_str()).collect();
                     row.cells.push(TableCell {
                         range: trimmed,
@@ -1006,6 +1111,10 @@ fn parse_committed(source: &str) -> Vec<Block> {
                     | Event::Code(_)
                     | Event::SoftBreak
                     | Event::HardBreak
+                    | Event::InlineHtml(_)
+                    | Event::InlineMath(_)
+                    | Event::DisplayMath(_)
+                    | Event::FootnoteReference(_)
                     | Event::Start(_)
             )
         {
@@ -1104,13 +1213,55 @@ fn finish_builder(builder: Builder, source: &str, line_index: &LineIndex, blocks
         ..
     } = builder;
 
-    let (tokens, markers, image) = inline.into_parts();
+    // The highlight extension (`==text==`) is recovered from the source, so it
+    // needs the block's own bytes. A setext heading's underline sits on its
+    // second line and would otherwise pair across the heading text, so the
+    // scan of a heading stops at the end of its first line.
+    let scan = if matches!(kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
+        let start = content_start.min(source.len());
+        let end = if matches!(kind, BlockKind::Heading(_)) {
+            source
+                .get(start..)
+                .and_then(|rest| rest.find('\n'))
+                .map_or(range.end, |offset| start + offset)
+        } else {
+            range.end
+        };
+        start..end.min(source.len())
+    } else {
+        content_start..content_start
+    };
+    let (tokens, markers, image) = inline.into_parts(source, scan);
     let mut content_end = content_end.max(content_start);
     for token in &tokens {
         content_end = content_end.max(token.source.end);
     }
     for marker in &markers {
         content_end = content_end.max(marker.range.end);
+    }
+    // pulldown's last text event stops before a line's trailing blanks, and a
+    // tight list item starts its implicit paragraph at that event, so those
+    // bytes never join the content. The caret can still sit past them, and the
+    // projection paints content gaps as spaces; without this a space typed at
+    // the end of a list item only shows once another character follows it.
+    if matches!(kind, BlockKind::Paragraph) {
+        let end = range.end.min(source.len());
+        let line_start = source[..end].rfind('\n').map_or(0, |newline| newline + 1);
+        let line_end = source[line_start..]
+            .find('\n')
+            .map_or(source.len(), |offset| line_start + offset);
+        let line_end = if line_end > line_start && source.as_bytes()[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        if content_end < line_end
+            && source[content_end..line_end]
+                .bytes()
+                .all(|byte| byte == b' ' || byte == b'\t')
+        {
+            content_end = line_end;
+        }
     }
     let content = content_start.min(source.len())..content_end.min(source.len());
 
@@ -1127,9 +1278,20 @@ fn finish_builder(builder: Builder, source: &str, line_index: &LineIndex, blocks
                 alt: alt.clone(),
                 url: url.clone(),
                 source: image_range.clone(),
+                html: false,
             });
             kind = BlockKind::Image(image_info.clone().unwrap());
         }
+    }
+
+    // A standalone HTML `<img>` tag is the tag form of the same picture, so it
+    // joins the image pipeline and renders as a bitmap. When the source cannot
+    // be loaded, its whole tag is shown as the fallback.
+    if image_info.is_none()
+        && let Some(info) = html_image_block(source, &content, &kind, &tokens)
+    {
+        image_info = Some(info.clone());
+        kind = BlockKind::Image(info);
     }
 
     // Fenced code content is derived from the source because pulldown's text
@@ -1175,6 +1337,119 @@ fn finish_builder(builder: Builder, source: &str, line_index: &LineIndex, blocks
         table: table.take(),
         image: image_info,
     });
+}
+
+/// Image info when the block's whole content is a single HTML `<img>` tag.
+fn html_image_block(
+    source: &str,
+    content: &Range<usize>,
+    kind: &BlockKind,
+    tokens: &[InlineToken],
+) -> Option<ImageInfo> {
+    let (range, tag) = match kind {
+        BlockKind::Paragraph => {
+            let mut tag = None;
+            for token in tokens {
+                if token.kind == TokenKind::Html {
+                    if tag.is_some() {
+                        return None;
+                    }
+                    tag = Some((token.source.clone(), token.text.clone()));
+                } else if token.kind != TokenKind::Text || !token.text.trim().is_empty() {
+                    return None;
+                }
+            }
+            tag?
+        }
+        BlockKind::Html => {
+            let raw = source.get(content.clone())?;
+            let trimmed = raw.trim();
+            let lead = raw.len() - raw.trim_start().len();
+            (
+                content.start + lead..content.start + lead + trimmed.len(),
+                trimmed.to_owned(),
+            )
+        }
+        _ => return None,
+    };
+    let (url, alt) = html_image_tag(&tag)?;
+    (range.start < range.end).then_some(ImageInfo {
+        alt,
+        url,
+        source: range,
+        html: true,
+    })
+}
+
+/// Read `src` and `alt` from a string that is exactly one `<img>` tag.
+///
+/// Attributes may be quoted either way or bare, and names are matched
+/// case-insensitively. Anything after the tag's `>` must be whitespace, so a
+/// run of several tags is not mistaken for a single image.
+fn html_image_tag(tag: &str) -> Option<(String, String)> {
+    let tag = tag.trim();
+    let body = tag.strip_prefix('<')?;
+    if !body.get(..3)?.eq_ignore_ascii_case("img") {
+        return None;
+    }
+    let mut rest = &body[3..];
+    let mut src = None;
+    let mut alt = String::new();
+    let mut closed = false;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        let Some(next) = rest.chars().next() else {
+            break;
+        };
+        if next == '>' {
+            closed = rest[1..].trim().is_empty();
+            break;
+        }
+        if next == '/' {
+            rest = &rest[1..];
+            continue;
+        }
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')))
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            return None;
+        }
+        let name = &rest[..name_end];
+        rest = rest[name_end..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let (value, tail) = tag_attribute(after_eq)?;
+        if name.eq_ignore_ascii_case("src") {
+            src = Some(value);
+        } else if name.eq_ignore_ascii_case("alt") {
+            alt = value;
+        }
+        rest = tail;
+    }
+    let src = src.filter(|src| !src.is_empty())?;
+    closed.then_some((src, alt))
+}
+
+/// One attribute value, quoted or bare, plus the rest of the tag.
+fn tag_attribute(rest: &str) -> Option<(String, &str)> {
+    let text = rest.trim_start();
+    if let Some(inner) = text.strip_prefix('"') {
+        let end = inner.find('"')?;
+        return Some((inner[..end].to_owned(), &inner[end + 1..]));
+    }
+    if let Some(inner) = text.strip_prefix('\'') {
+        let end = inner.find('\'')?;
+        return Some((inner[..end].to_owned(), &inner[end + 1..]));
+    }
+    let end = text
+        .find(|c: char| c.is_whitespace() || c == '>')
+        .unwrap_or(text.len());
+    if end == 0 {
+        return None;
+    }
+    Some((text[..end].to_owned(), &text[end..]))
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
@@ -1542,6 +1817,60 @@ mod tests {
     }
 
     #[test]
+    fn highlight_spans_keep_their_delimiters_as_markers() {
+        let md = "a ==b== c\n";
+        let doc = parse(md);
+        let block = &doc.blocks[0];
+        assert_eq!(block.plain_text(), "a b c");
+        let marked: Vec<&InlineToken> = block.tokens.iter().filter(|t| t.style.highlight).collect();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].text, "b");
+        assert_eq!(&md[marked[0].source.clone()], "b");
+        let markers: Vec<&InlineMarker> = block
+            .markers
+            .iter()
+            .filter(|m| m.kind == MarkerKind::Highlight)
+            .collect();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(&md[markers[0].range.clone()], "==");
+        assert_eq!(&md[markers[1].range.clone()], "==");
+        assert_eq!(markers[0].outer, markers[1].outer);
+        assert_eq!(&md[markers[0].outer.clone()], "==b==");
+    }
+
+    #[test]
+    fn highlight_spans_can_wrap_other_inline_markup() {
+        let md = "==a **b** c==\n";
+        let doc = parse(md);
+        let block = &doc.blocks[0];
+        assert_eq!(block.plain_text(), "a b c");
+        assert!(block.tokens.iter().all(|t| t.style.highlight));
+        assert!(block.tokens.iter().any(|t| t.style.bold && t.text == "b"));
+    }
+
+    #[test]
+    fn highlight_delimiters_must_be_exact_unescaped_pairs() {
+        for md in ["a === b === c\n", "\\==x==\n", "==  ==\n", "==open\n"] {
+            let doc = parse(md);
+            assert!(
+                !doc.blocks[0]
+                    .markers
+                    .iter()
+                    .any(|m| m.kind == MarkerKind::Highlight),
+                "{md:?} must not highlight"
+            );
+        }
+        let doc = parse("`==b==`\n");
+        assert!(
+            !doc.blocks[0]
+                .markers
+                .iter()
+                .any(|m| m.kind == MarkerKind::Highlight),
+            "code spans never highlight"
+        );
+    }
+
+    #[test]
     fn list_items_and_tasks() {
         let md = "- one\n- [x] done\n\n1. first\n";
         let doc = parse(md);
@@ -1582,6 +1911,74 @@ mod tests {
                 .markers
                 .iter()
                 .any(|m| m.kind == MarkerKind::Strong)
+        );
+    }
+
+    #[test]
+    fn tight_list_item_starting_with_inline_only_content_keeps_it() {
+        let md = "- [ ] <img src=\"a.png\" />\n";
+        let doc = parse(md);
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].plain_text(), "<img src=\"a.png\" />");
+        assert_eq!(doc.blocks[0].content, 6..25);
+
+        let doc = parse("- [ ] $x$\n");
+        assert_eq!(doc.blocks[0].plain_text(), "x");
+    }
+
+    #[test]
+    fn standalone_html_img_tags_become_image_blocks() {
+        let md = "<img src=\"images/a.png\" alt=\"A\">\n";
+        let doc = parse(md);
+        let BlockKind::Image(info) = &doc.blocks[0].kind else {
+            panic!("expected an image block, got {:?}", doc.blocks[0].kind);
+        };
+        assert_eq!(info.url, "images/a.png");
+        assert_eq!(info.alt, "A");
+        assert_eq!(info.source, 0..md.trim_end().len());
+
+        // Inside a tight list item the tag is inline HTML, but still the item's
+        // whole content, so it becomes the picture and keeps its bullet.
+        let md = "- <img src='b.png' />\n";
+        let doc = parse(md);
+        let block = &doc.blocks[0];
+        assert!(block.list_marker.is_some());
+        let BlockKind::Image(info) = &block.kind else {
+            panic!("expected an image block, got {:?}", block.kind);
+        };
+        assert_eq!(info.url, "b.png");
+        assert_eq!(info.alt, "");
+        assert_eq!(info.source, 2..md.trim_end().len());
+
+        let md = "- [ ] <img SRC=\"c.png\" ALT=\"C\">\n";
+        let doc = parse(md);
+        let BlockKind::Image(info) = &doc.blocks[0].kind else {
+            panic!("expected an image block, got {:?}", doc.blocks[0].kind);
+        };
+        assert_eq!(info.url, "c.png");
+        assert_eq!(info.alt, "C");
+
+        let md = "> <img src=\"d.png\">\n";
+        let doc = parse(md);
+        let BlockKind::Image(info) = &doc.blocks[0].kind else {
+            panic!("expected an image block, got {:?}", doc.blocks[0].kind);
+        };
+        assert_eq!(info.url, "d.png");
+        assert_eq!(doc.blocks[0].quote_depth, 1);
+    }
+
+    #[test]
+    fn broken_or_compound_html_img_tags_stay_html() {
+        let doc = parse("<img src=\"a.png\" alt=\"image-test style=\"zoom:25%;\" />\n");
+        assert!(
+            !matches!(doc.blocks[0].kind, BlockKind::Image(_)),
+            "a malformed tag must not be treated as a picture"
+        );
+
+        let doc = parse("<img src=\"a.png\"><img src=\"b.png\">\n");
+        assert!(
+            !matches!(doc.blocks[0].kind, BlockKind::Image(_)),
+            "several tags are not one picture"
         );
     }
 
@@ -1677,6 +2074,19 @@ mod tests {
         assert_eq!(table.rows.len(), 2);
         assert_eq!(table.rows[0].cells[0].text, "a");
         assert_eq!(table.rows[1].cells[1].text, "2");
+    }
+
+    #[test]
+    fn table_cells_highlight_without_showing_the_delimiters() {
+        let md = "| a | b |\n|---|---|\n| ==hot== | `==cold==` |\n";
+        let doc = parse(md);
+        let table = doc.blocks[0].table.as_ref().unwrap();
+        let cell = &table.rows[1].cells[0];
+        assert_eq!(cell.text, "hot");
+        assert!(cell.spans.iter().any(|span| span.style.highlight));
+        let code = &table.rows[1].cells[1];
+        assert_eq!(code.text, "==cold==");
+        assert!(code.spans.iter().all(|span| !span.style.highlight));
     }
 
     #[test]

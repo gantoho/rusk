@@ -395,6 +395,7 @@ pub fn marker_kind_name(kind: MarkerKind) -> &'static str {
         MarkerKind::Strong => "strong",
         MarkerKind::Emphasis => "emphasis",
         MarkerKind::Strikethrough => "strikethrough",
+        MarkerKind::Highlight => "highlight",
         MarkerKind::Code => "code",
         MarkerKind::Link => "link",
         MarkerKind::Image => "image",
@@ -416,6 +417,17 @@ mod tests {
         assert_eq!(p.display_to_source(2), 4);
         assert_eq!(p.display_to_source(6), 10);
         assert_eq!(p.source_to_display(2, true), 2);
+    }
+
+    #[test]
+    fn highlight_markers_hide_until_the_caret_enters() {
+        let md = "a ==b== c";
+        let doc = parse(md);
+        let idle = project(&doc.blocks[0], md, Selection::caret(0));
+        assert_eq!(idle.text, "a b c");
+        assert_eq!(idle.display_to_source(2), 4);
+        let editing = project(&doc.blocks[0], md, Selection::caret(5));
+        assert_eq!(editing.text, "a ==b== c");
     }
 
     #[test]
@@ -443,6 +455,18 @@ mod tests {
         // line is shown; the trailing space has to survive as well.
         let p = project(&doc.blocks[0], md, Selection::caret(md.len()));
         assert_eq!(p.text, "## abc ");
+    }
+
+    #[test]
+    fn trailing_space_in_a_list_item_stays_in_the_display() {
+        // A tight item's implicit paragraph starts at its first inline event,
+        // so the trailing blanks it ends before have to be added back.
+        for md in ["- abc ", "* [ ] abc "] {
+            let doc = parse(md);
+            let p = project(&doc.blocks[0], md, Selection::caret(md.len()));
+            assert_eq!(p.text, "abc ", "{md:?}");
+            assert_eq!(p.source_to_display(md.len(), true), 4, "{md:?}");
+        }
     }
 
     #[test]

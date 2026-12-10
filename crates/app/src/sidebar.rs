@@ -114,6 +114,11 @@ impl Sidebar {
         self.explorer.set_sort(sort);
     }
 
+    /// Reverse (or restore) the current order, keeping the sort key.
+    pub fn set_sort_reverse(&mut self, reverse: bool) {
+        self.explorer.set_reverse(reverse);
+    }
+
     /// The current tree order: the sort mode and whether it is reversed.
     pub fn sort(&self) -> (SortMode, bool) {
         (self.explorer.sort, self.explorer.reverse)
@@ -1044,13 +1049,18 @@ impl Explorer {
     }
 
     fn set_sort(&mut self, sort: SortMode) {
-        if self.sort == sort {
-            self.reverse = !self.reverse;
-        } else {
+        if self.sort != sort {
             self.sort = sort;
-            self.reverse = false;
+            self.rebuild();
         }
-        self.rebuild();
+    }
+
+    /// Flip or restore the chosen order without touching the key.
+    fn set_reverse(&mut self, reverse: bool) {
+        if self.reverse != reverse {
+            self.reverse = reverse;
+            self.rebuild();
+        }
     }
 
     /// Re-read the folders currently expanded, picking up files added or
@@ -1313,17 +1323,27 @@ mod tests {
     }
 
     #[test]
-    fn pressing_the_active_sort_reverses_it() {
+    fn the_panel_picks_mode_and_direction_separately() {
         let mut explorer = Explorer::default();
 
         explorer.set_sort(SortMode::Size);
         assert_eq!((explorer.sort, explorer.reverse), (SortMode::Size, false));
 
         explorer.set_sort(SortMode::Size);
-        assert!(explorer.reverse, "pressing the active mode flips the order");
+        assert_eq!(
+            (explorer.sort, explorer.reverse),
+            (SortMode::Size, false),
+            "picking the active mode keeps the direction"
+        );
 
-        // A different mode starts from its own natural order.
+        explorer.set_reverse(true);
+        assert_eq!((explorer.sort, explorer.reverse), (SortMode::Size, true));
+
         explorer.set_sort(SortMode::Name);
-        assert_eq!((explorer.sort, explorer.reverse), (SortMode::Name, false));
+        assert_eq!(
+            (explorer.sort, explorer.reverse),
+            (SortMode::Name, true),
+            "a new mode keeps the chosen direction"
+        );
     }
 }

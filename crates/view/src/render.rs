@@ -79,13 +79,13 @@ pub struct Run {
 impl Run {
     /// Whether the run is drawn on the italic face.
     ///
-    /// The iced renderer never slants italic emphasis: `format_style` leaves the
-    /// font upright and marks the run with the emphasis colour instead, and
-    /// only math switches `font.style` to `Italic`. Measuring and painting must
-    /// agree on that, or the caret drifts away from the glyphs it belongs to.
+    /// Emphasis and math both slant now that the native shell measures and
+    /// paints through DirectWrite; the iced-era colour-only treatment is gone.
+    /// Measuring and painting must agree on this, or the caret drifts away
+    /// from the glyphs it belongs to.
     #[must_use]
     pub fn italic_face(&self) -> bool {
-        self.style.math
+        self.style.italic || self.style.math
     }
 }
 
@@ -114,6 +114,9 @@ pub enum Kind {
     Table,
     Meta,
     Image,
+    /// A standalone HTML `<img>` tag; rendered as a picture when its source
+    /// resolves, otherwise shown verbatim.
+    ImageTag,
 }
 
 impl Kind {
@@ -213,7 +216,9 @@ pub struct Line {
     /// A fenced block with no language whose opener row is blank padding, so
     /// the card trims that row instead of drawing a dead header line.
     pub fence_headerless: bool,
-    /// A setext heading underline row; the renderer draws a hairline.
+    /// A setext heading underline row. Idle, the renderer draws a thin rule
+    /// under the heading text; while the block is edited the row shows the
+    /// marks themselves (`====`, `----`).
     pub underline: Option<u8>,
     /// Blockquote nesting depth; the band and rules are drawn as visuals.
     pub quote_depth: usize,
@@ -499,10 +504,11 @@ fn marker_tag(kind: &MarkerKind) -> u8 {
         MarkerKind::Strong => 0,
         MarkerKind::Emphasis => 1,
         MarkerKind::Strikethrough => 2,
-        MarkerKind::Code => 3,
-        MarkerKind::Link => 4,
-        MarkerKind::Image => 5,
-        MarkerKind::Math => 6,
+        MarkerKind::Highlight => 3,
+        MarkerKind::Code => 4,
+        MarkerKind::Link => 5,
+        MarkerKind::Image => 6,
+        MarkerKind::Math => 7,
     }
 }
 
@@ -516,9 +522,9 @@ fn alignment_tag(alignment: Alignment) -> u8 {
     }
 }
 
-/// Pack an inline style into a byte so it can join a block fingerprint.
-fn style_bits(style: InlineStyle) -> u8 {
-    let mut bits = 0u8;
+/// Pack an inline style into a mask so it can join a block fingerprint.
+fn style_bits(style: InlineStyle) -> u16 {
+    let mut bits = 0u16;
     if style.bold {
         bits |= 1 << 0;
     }
@@ -542,6 +548,9 @@ fn style_bits(style: InlineStyle) -> u8 {
     }
     if style.footnote {
         bits |= 1 << 7;
+    }
+    if style.highlight {
+        bits |= 1 << 8;
     }
     bits
 }
@@ -572,6 +581,7 @@ fn block_fingerprint(block: &Block) -> u64 {
             6u8.hash(&mut hasher);
             info.alt.hash(&mut hasher);
             info.url.hash(&mut hasher);
+            info.html.hash(&mut hasher);
         }
         BlockKind::FrontMatter => 7u8.hash(&mut hasher),
     }
@@ -1298,7 +1308,18 @@ impl Assembler<'_> {
             Some(index) => {
                 let node = &self.map.nodes[index];
                 let offset = line.saturating_sub(node.start_line);
-                let raw = self.active_node == Some(index) && node.strategy == EchoStrategy::Source;
+                let mut raw =
+                    self.active_node == Some(index) && node.strategy == EchoStrategy::Source;
+                // A picture only turns back into markup while the caret is
+                // editing that markup. Sitting at either edge of it — the end
+                // of a line holding nothing but the image, as after typing it —
+                // keeps the picture, so an image-only document still shows it.
+                if raw
+                    && let BlockKind::Image(info) = &self.parsed.blocks[node.block].kind
+                    && let Some(reveal) = self.reveal
+                {
+                    raw = info.source.start < reveal.head && reveal.head < info.source.end;
+                }
                 let display = block_lines
                     .get(index)
                     .and_then(|lines| lines.as_ref())
@@ -1392,7 +1413,14 @@ fn build_visuals(
         let Some(kind) = kind else {
             continue;
         };
-        let (start, end) = (node.start_line, node.end_line);
+        let (start, mut end) = (node.start_line, node.end_line);
+        // A setext underline row is marks, not heading text: the accent bar
+        // must stop above it instead of running alongside the marks.
+        if matches!(kind, VisualKind::Heading(_))
+            && setext_underline(block, &map.line_starts) == Some(end)
+        {
+            end = end.saturating_sub(1).max(start);
+        }
         visuals.push(Visual {
             from: start,
             to: end,
@@ -1874,6 +1902,14 @@ fn visual_for(block: &Block) -> Option<VisualKind> {
     }
 }
 
+/// Whether the block's display text is painted inside a card.
+fn card_contains_text(block: &Block, source: &str) -> bool {
+    matches!(
+        block.kind,
+        BlockKind::CodeBlock(_) | BlockKind::Html | BlockKind::FrontMatter
+    ) || is_math_block(block, source)
+}
+
 /// Whether a paragraph is really a display-math block (`$$` on its own lines).
 fn is_math_block(block: &Block, source: &str) -> bool {
     matches!(block.kind, BlockKind::Paragraph)
@@ -1940,7 +1976,7 @@ fn meta(
     let mut quote_depth = 0;
     // Rounded to whole DIPs, like the iced editor: a fractional row height
     // puts every other baseline on a half pixel and blurs the glyphs.
-    let text_h = (base * line_height).round();
+    let mut text_h = (base * line_height).round();
 
     if let Some(block) = block {
         quote_depth = if raw { 0 } else { block.quote_depth };
@@ -1962,7 +1998,11 @@ fn meta(
             BlockKind::Rule => kind = Kind::Rule,
             BlockKind::FrontMatter | BlockKind::Html => kind = Kind::Meta,
             BlockKind::Image(info) => {
-                kind = Kind::Image;
+                kind = if info.html {
+                    Kind::ImageTag
+                } else {
+                    Kind::Image
+                };
                 if !raw && info.source.start >= starts[line] {
                     let (start, end, _) = line_bounds(source, starts, line);
                     if info.source.start < end.max(start + 1) {
@@ -2020,6 +2060,19 @@ fn meta(
             && let Some(found) = setext_underline(block, starts)
             && found == line
         {
+            // A setext underline is the author's mark that made the line a
+            // heading. Idle, the row carries only the thin rule drawn under the
+            // heading text, so it collapses to a narrow strip; while the block
+            // is edited the marks themselves are shown, small and muted, and the
+            // same bytes stay reachable by the caret.
+            kind = Kind::Body;
+            if active.is_some() {
+                size = (base * 0.72).round();
+                text_h = (size * 1.4).round();
+            } else {
+                size = base;
+                text_h = (base * 0.55).round();
+            }
             underline = Some(*level);
         }
     }
@@ -2148,6 +2201,18 @@ struct Piece {
 struct DisplayLine {
     pieces: Vec<Piece>,
     runs: Vec<(Range<usize>, RunTone)>,
+}
+
+/// Move a line's raw run ranges right by a display-only prefix spliced in
+/// front of the pieces.
+fn shift_runs(line: &mut DisplayLine, by: usize) {
+    if by == 0 {
+        return;
+    }
+    for (range, _) in &mut line.runs {
+        range.start += by;
+        range.end += by;
+    }
 }
 
 fn syntax_style() -> InlineStyle {
@@ -2405,21 +2470,25 @@ fn block_display_lines(
     let mut lines = match &block.kind {
         BlockKind::CodeBlock(_) => code_lines(block, source, starts, start, end, active),
         BlockKind::Table if block.table.is_some() => table_lines(block, count),
-        BlockKind::Heading(_) => heading_lines(block, source, count, text_reveal),
+        BlockKind::Heading(_) => {
+            let mut lines = heading_lines(block, source, count, text_reveal);
+            // The underline's marks only show while the block is being edited;
+            // idle rows draw a thin rule under the heading instead.
+            if active.is_some() {
+                show_setext_underline(block, source, starts, start, &mut lines);
+            }
+            lines
+        }
         BlockKind::Html => (start..=end)
             .map(|line| {
                 let (line_start, content_end, _) = line_bounds(source, starts, line);
-                // Inside a blockquote pulldown's range keeps the `> ` markers on
-                // every HTML line; the projection hides them like any other
-                // quoted content.
-                let anchor = (line_start
-                    + quote_prefix_bytes(&source[line_start..content_end], block.quote_depth))
-                .min(content_end);
+                let anchor =
+                    block_line_anchor(block, source, line_start, content_end, line == start);
                 raw_line(source, anchor, content_end, code_style(), false)
             })
             .collect(),
         BlockKind::FrontMatter => front_matter_lines(source, starts, start, end),
-        BlockKind::Image(info) => image_lines(info, count),
+        BlockKind::Image(info) => image_lines(info, source, count),
         BlockKind::Rule => Vec::new(),
         _ if block.quote_depth > 0 => quote_lines(block, source, count, text_reveal),
         _ => paragraph_lines(block, source, count, text_reveal),
@@ -2445,10 +2514,12 @@ fn block_display_lines(
             let (line_start, line_end, _) = line_bounds(source, starts, start);
             let item_start = (line_start + quote_prefix_len(&source[line_start..line_end]))
                 .min(marker.source.start);
+            let prefix = list_prefix(marker, block.list_depth);
+            shift_runs(first, prefix.len());
             first.pieces.insert(
                 0,
                 Piece {
-                    display: list_prefix(marker, block.list_depth),
+                    display: prefix,
                     source: item_start..marker.source.end,
                     style: InlineStyle::default(),
                     tone: Tone::Bullet,
@@ -2465,6 +2536,7 @@ fn block_display_lines(
                 .get(start + offset)
                 .copied()
                 .unwrap_or(block.range.start);
+            shift_runs(line, indent.len());
             line.pieces.insert(
                 0,
                 Piece {
@@ -2483,8 +2555,11 @@ fn block_display_lines(
         && (matches!(block.kind, BlockKind::Paragraph | BlockKind::Heading(_))
             || block.quote_depth > 0)
     {
-        let indent = "  ".repeat(block.list_depth.saturating_sub(1));
+        // A continuation block sits at its item's content column: one marker
+        // per open list, two columns each, not one level less.
+        let indent = "  ".repeat(block.list_depth);
         if let Some(first) = lines.first_mut() {
+            shift_runs(first, indent.len());
             first.pieces.insert(
                 0,
                 Piece {
@@ -2501,17 +2576,52 @@ fn block_display_lines(
         }
     }
 
-    if block.quote_depth > 1 && matches!(block.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
-        let indent = " ".repeat(block.quote_depth - 1);
+    // Quote text steps in past the nesting rules, which are drawn inside the
+    // band rather than in the page margin. Two spaces per level clear a rule
+    // and its pitch; the depth marker keeps nested quotes readable. The blank
+    // stand-in covers the hidden `>` markers, so a caret on them lands on the
+    // content, never before the band.
+    if block.quote_depth > 0 && matches!(block.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
+        let indent = " ".repeat(block.quote_depth * 2);
         for (offset, line) in lines.iter_mut().enumerate() {
-            let anchor = starts
-                .get(start + offset)
-                .copied()
-                .unwrap_or(block.range.start);
+            let (line_start, line_end, _) = line_bounds(source, starts, start + offset);
+            let markers =
+                (line_start + quote_prefix_len(&source[line_start..line_end])).min(line_end);
+            shift_runs(line, indent.len());
             line.pieces.insert(
                 0,
                 Piece {
                     display: indent.clone(),
+                    source: line_start..markers,
+                    style: InlineStyle::default(),
+                    tone: Tone::QuoteMark,
+                    atomic: true,
+                    prefix: true,
+                    echo_tail: false,
+                    code: None,
+                },
+            );
+        }
+    }
+
+    // A card hugs the prose column now, so its contents move in from the
+    // card's edge: one cell of padding keeps glyphs off the rounded fill, and
+    // a block nested in a quote also clears the rules drawn inside its band.
+    if card_contains_text(block, source) {
+        let pad = " ".repeat(block.quote_depth + 1);
+        for (offset, line) in lines.iter_mut().enumerate() {
+            if line.pieces.iter().all(|piece| piece.display.is_empty()) {
+                continue;
+            }
+            let anchor = starts
+                .get(start + offset)
+                .copied()
+                .unwrap_or(block.range.start);
+            shift_runs(line, pad.len());
+            line.pieces.insert(
+                0,
+                Piece {
+                    display: pad.clone(),
                     source: anchor..anchor,
                     style: InlineStyle::default(),
                     tone: Tone::Plain,
@@ -2553,22 +2663,69 @@ fn heading_lines(block: &Block, source: &str, count: usize, reveal: Selection) -
     fit_lines(lines, count)
 }
 
+/// Put a setext heading's underline back into its display row while edited.
+///
+/// The heading text keeps its rendered face, and the underline row shows the
+/// `====` run the author typed: the caret can sit in it and rewrite the marks,
+/// which is how a setext heading is edited. Idle rows stay blank and the
+/// renderer draws a thin rule instead.
+fn show_setext_underline(
+    block: &Block,
+    source: &str,
+    starts: &[usize],
+    start: usize,
+    lines: &mut [DisplayLine],
+) {
+    let Some(prefix) = block
+        .prefix
+        .iter()
+        .find(|prefix| prefix.kind == PrefixKind::HeadingUnderline)
+    else {
+        return;
+    };
+    let line = line_of(starts, prefix.range.start);
+    let Some(slot) = line
+        .checked_sub(start)
+        .and_then(|offset| lines.get_mut(offset))
+    else {
+        return;
+    };
+    let (line_start, content_end, _) = line_bounds(source, starts, line);
+    let mut display = DisplayLine::default();
+    display.pieces.push(Piece {
+        display: source[line_start..content_end].to_owned(),
+        source: line_start..content_end,
+        style: syntax_style(),
+        tone: Tone::Plain,
+        atomic: false,
+        prefix: false,
+        echo_tail: false,
+        code: None,
+    });
+    *slot = display;
+}
+
 fn quote_lines(block: &Block, source: &str, count: usize, reveal: Selection) -> Vec<DisplayLine> {
     let projection = project(block, source, reveal);
     fit_lines(split_projection(&projection), count)
 }
 
-fn image_lines(info: &ImageInfo, count: usize) -> Vec<DisplayLine> {
-    let label = if info.alt.trim().is_empty() {
-        info.url.clone()
+fn image_lines(info: &ImageInfo, source: &str, count: usize) -> Vec<DisplayLine> {
+    // A rendered HTML tag hides this text; it only surfaces when the picture
+    // cannot be loaded, and then the whole tag is the honest fallback.
+    let (label, style) = if info.html {
+        let tag = source.get(info.source.clone()).unwrap_or(&info.url);
+        (tag.to_owned(), code_style())
+    } else if info.alt.trim().is_empty() {
+        (info.url.clone(), image_style())
     } else {
-        info.alt.clone()
+        (info.alt.clone(), image_style())
     };
     let mut line = DisplayLine::default();
     line.pieces.push(Piece {
         display: label,
         source: info.source.clone(),
-        style: image_style(),
+        style,
         tone: Tone::Plain,
         atomic: true,
         prefix: false,
@@ -2691,6 +2848,33 @@ fn raw_block_line(block: &Block, source: &str, starts: &[usize], line: usize) ->
         );
     }
     out
+}
+
+/// Where a block's line starts showing content: past this line's quote markers
+/// and, on the block's first line, past the list marker that pulldown leaves
+/// inside the line bounds.
+///
+/// Block events start after the marker (`- <div>` yields a range beginning at
+/// `<div>`), but the line itself still carries `- `; without this skip the
+/// projected bullet would be drawn in front of a literal `- `.
+fn block_line_anchor(
+    block: &Block,
+    source: &str,
+    line_start: usize,
+    line_end: usize,
+    first: bool,
+) -> usize {
+    let mut anchor = (line_start
+        + quote_prefix_bytes(&source[line_start..line_end], block.quote_depth))
+    .min(line_end);
+    if first
+        && let Some(marker) = &block.list_marker
+        && marker.source.start >= anchor
+        && marker.source.end <= line_end
+    {
+        anchor = marker.source.end;
+    }
+    anchor
 }
 
 fn add_run(
@@ -2862,12 +3046,8 @@ fn code_lines(
                             });
                             return rendered;
                         }
-                        let anchor = (line_start
-                            + quote_prefix_bytes(
-                                &source[line_start..content_end],
-                                block.quote_depth,
-                            ))
-                        .min(content_end);
+                        let anchor =
+                            block_line_anchor(block, source, line_start, content_end, true);
                         return raw_line(source, anchor, content_end, code_style(), false);
                     }
                     return DisplayLine::default();
@@ -3191,8 +3371,13 @@ fn preview(
     })
 }
 
-/// Resolve a Markdown image URL against the document folder. Remote URLs and
-/// `data:` payloads have no local preview.
+/// The path prefix that marks a remote image. The shell maps these pseudo
+/// paths to downloaded files; this crate never touches the network.
+pub const REMOTE_PREFIX: &str = "rusk-remote:";
+
+/// Resolve a Markdown image URL against the document folder. Plain local paths
+/// are canonicalised; `http(s)` URLs become [`REMOTE_PREFIX`] pseudo paths the
+/// shell can fetch, and `data:` payloads have no preview.
 #[must_use]
 pub fn resolve_image_url(base_dir: Option<&Path>, url: &str) -> Option<PathBuf> {
     let url = url.trim();
@@ -3204,6 +3389,9 @@ pub fn resolve_image_url(base_dir: Option<&Path>, url: &str) -> Option<PathBuf> 
         return None;
     }
     let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(PathBuf::from(format!("{REMOTE_PREFIX}{url}")));
+    }
     if lower.contains("://") || lower.starts_with("data:") {
         return None;
     }
@@ -3258,6 +3446,29 @@ mod tests {
         rendered_at(text, caret).lines
     }
 
+    #[test]
+    fn trailing_space_in_a_list_item_reaches_the_display() {
+        let lines = lines_at("- abc ", 6);
+        assert_eq!(lines[0].text, "• abc ");
+        let line = &lines[0];
+        assert_eq!(line.source_to_display(6), line.text.len());
+
+        let lines = lines_at("- [ ] abc ", 10);
+        assert_eq!(lines[0].text, "☐ abc ");
+        let line = &lines[0];
+        assert_eq!(line.source_to_display(10), line.text.len());
+    }
+
+    #[test]
+    fn loose_list_continuation_paragraph_keeps_the_list_indent() {
+        let source = "- first\n\n  continued\n\n- second\n";
+        let lines = lines_for(source);
+        assert_eq!(lines[0].text, "• first");
+        assert_eq!(lines[1].text, "");
+        assert_eq!(lines[2].text, "  continued");
+        assert_eq!(lines[4].text, "• second");
+    }
+
     fn rendered_at(text: &str, caret: usize) -> Rendered {
         let mut doc = Document::default();
         doc.insert_text(text, EditKind::Insert);
@@ -3286,15 +3497,179 @@ mod tests {
             .map(|line| line.text.as_str())
             .filter(|text| text.contains("div") || text.contains("span"))
             .collect();
-        assert_eq!(html, vec!["<div>", "  <span>x</span>", "</div>"]);
+        assert_eq!(html, vec!["  <div>", "    <span>x</span>", "  </div>"]);
         let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-        assert_eq!(texts[0], "intro");
+        assert_eq!(texts[0], "  intro");
         assert!(!texts.iter().any(|text| text.starts_with('>')));
 
         let nested = "> > <div>\n> > </div>\n";
         let lines = lines_for(nested);
         let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-        assert_eq!(texts, vec!["<div>", "</div>", ""]);
+        assert_eq!(texts, vec!["   <div>", "   </div>", ""]);
+    }
+
+    #[test]
+    fn html_in_a_list_item_renders_without_the_list_marker() {
+        let lines = lines_for("- <div>\n  <span>x</span>\n  </div>\n");
+        let texts: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        assert_eq!(texts[0], " • <div>");
+        assert_eq!(texts[1], "     <span>x</span>");
+        assert_eq!(texts[2], "     </div>");
+        assert!(!texts.iter().any(|text| text.contains("- <div>")));
+
+        let lines = lines_for("1. <img src=\"a.png\" />\n");
+        assert_eq!(lines[0].text, "1. <img src=\"a.png\" />");
+
+        let source = "- <img src=\"./images/test.png\" alt=\"image-test style=\"zoom:25%;\" />\n";
+        let lines = lines_for(source);
+        assert!(lines[0].text.starts_with("• <img"));
+        assert!(!lines[0].text.contains("- <img"));
+
+        // 列表项内的 Html 节点按 Content 策略回显，源码行里的列表标记被
+        // 剥掉，只保留投影前缀。
+        let source = "- <div>\n  </div>\n";
+        let lines = lines_at(source, source.find("div").unwrap());
+        assert_eq!(lines[0].text, " • <div>");
+    }
+
+    #[test]
+    fn html_inside_a_quoted_list_drops_both_container_markers() {
+        let lines = lines_for("> - <div>\n>   </div>\n");
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts[0], "  • <div>");
+        assert_eq!(texts[1], "      </div>");
+    }
+
+    #[test]
+    fn italics_render_on_the_italic_face() {
+        let source = "before *emphasis* after\n";
+        let lines = lines_for(source);
+        let line = &lines[0];
+        assert_eq!(line.text, "before emphasis after");
+        let italic = line
+            .runs
+            .iter()
+            .find(|run| &line.text[run.start..run.end] == "emphasis")
+            .expect("emphasis run");
+        assert!(italic.style.italic && italic.italic_face());
+    }
+
+    #[test]
+    fn html_img_tags_render_as_pictures_with_a_text_fallback() {
+        // NoImages never resolves a path, so the picture falls back to the
+        // whole tag — the honest form of what could not be shown.
+        let source = "<img src=\"a.png\">\n";
+        let lines = lines_at(source, source.len());
+        assert_eq!(lines[0].text, "<img src=\"a.png\">");
+
+        let source = "- <img src=\"a.png\" alt=\"A\" />\n";
+        let lines = lines_for(source);
+        assert_eq!(lines[0].text, "• <img src=\"a.png\" alt=\"A\" />");
+    }
+
+    #[test]
+    fn remote_images_resolve_to_download_paths() {
+        let path = resolve_image_url(None, "https://baidu.com/favicon.ico").expect("remote path");
+        assert_eq!(
+            path.to_str(),
+            Some("rusk-remote:https://baidu.com/favicon.ico")
+        );
+        assert!(resolve_image_url(None, "data:image/png;base64,AAAA").is_none());
+        assert!(resolve_image_url(None, "ftp://example.com/a.png").is_none());
+    }
+
+    struct RemoteSized;
+
+    impl ImageSizing for RemoteSized {
+        fn size(&self, _path: &Path) -> Option<(u32, u32)> {
+            Some((64, 64))
+        }
+    }
+
+    #[test]
+    fn a_remote_html_img_tag_turns_into_a_picture_row() {
+        let source = "<img src='https://baidu.com/favicon.ico' />\n\ntail\n";
+        let mut doc = Document::default();
+        doc.insert_text(source, EditKind::Insert);
+        // The caret on another block, so the tag is not revealed as source.
+        doc.set_selection(Selection::caret(source.len()));
+        let theme = theme::LoadedTheme::builtin().theme;
+        let rendered = build(&mut doc, &theme, &RemoteSized);
+
+        let line = &rendered.lines[0];
+        assert_eq!(line.kind, Kind::ImageTag);
+        let preview = line.image.as_ref().expect("resolved picture");
+        assert_eq!(
+            preview.path.to_str(),
+            Some("rusk-remote:https://baidu.com/favicon.ico")
+        );
+        assert!(
+            line.text_offset > 0.0,
+            "picture reserves rows above the tag"
+        );
+        assert!(
+            rendered
+                .visuals
+                .iter()
+                .any(|visual| visual.kind == VisualKind::Image),
+            "the picture visual is what the shell paints"
+        );
+    }
+
+    #[test]
+    fn an_image_keeps_its_picture_until_the_caret_edits_its_markup() {
+        let theme = theme::LoadedTheme::builtin().theme;
+
+        // Typed and left alone, the caret sits at the tag's end: show the
+        // picture rather than echo the markup.
+        let source = "<img src='https://baidu.com/favicon.ico' />";
+        let mut doc = Document::default();
+        doc.insert_text(source, EditKind::Insert);
+        doc.set_selection(Selection::caret(source.len()));
+        let rendered = build(&mut doc, &theme, &RemoteSized);
+        assert!(rendered.lines[0].image.is_some(), "picture at the edge");
+
+        // A caret inside the tag means the markup is being edited.
+        doc.set_selection(Selection::caret(source.find("https").unwrap()));
+        let rendered = build(&mut doc, &theme, &RemoteSized);
+        assert!(rendered.lines[0].image.is_none());
+        assert_eq!(rendered.lines[0].text, source);
+
+        // The Markdown form behaves the same way.
+        let source = "![cover](https://baidu.com/favicon.ico)";
+        let mut doc = Document::default();
+        doc.insert_text(source, EditKind::Insert);
+        doc.set_selection(Selection::caret(source.len()));
+        let rendered = build(&mut doc, &theme, &RemoteSized);
+        assert!(rendered.lines[0].image.is_some(), "picture at the edge");
+        doc.set_selection(Selection::caret(source.find("https").unwrap()));
+        let rendered = build(&mut doc, &theme, &RemoteSized);
+        assert!(rendered.lines[0].image.is_none());
+    }
+
+    #[test]
+    fn task_list_item_with_inline_html_keeps_its_content() {
+        let lines = lines_for("- [ ] <img src=\"a.png\" />\n");
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts[0], "☐ <img src=\"a.png\" />");
+    }
+
+    #[test]
+    fn fenced_code_in_a_list_reveals_its_fence_without_duplicating_the_marker() {
+        let source = "- ```\n  code\n  ```\n";
+        let caret = source.find("```").unwrap() + 3;
+        let lines = lines_at(source, caret);
+        assert_eq!(lines[0].text, " • ```");
+
+        let source = "1. ```\n   code\n   ```\n";
+        let caret = source.find("```").unwrap() + 3;
+        let lines = lines_at(source, caret);
+        assert_eq!(lines[0].text, " 1. ```");
+
+        let source = "> - ```\n>   code\n>   ```\n";
+        let caret = source.find("```").unwrap() + 3;
+        let lines = lines_at(source, caret);
+        assert_eq!(lines[0].text, "  • ```");
     }
 
     #[test]
@@ -3459,14 +3834,33 @@ mod tests {
     }
 
     #[test]
-    fn setext_heading_hides_its_underline_rules() {
+    fn setext_heading_keeps_its_face_and_hides_the_marks_while_idle() {
         let source = "Title\n=====\n\nbody\n";
         let lines = lines_at(source, source.len());
+        // The heading text renders as a heading whether or not it is edited.
         assert_eq!(lines[0].text, "Title");
         assert_eq!(lines[0].kind, Kind::Heading(1));
         assert!(lines[0].underline.is_none());
+        // Idle, the underline row is blank and collapses to a narrow strip:
+        // the renderer draws a thin rule under the heading instead.
         assert_eq!(lines[1].text, "");
+        assert_eq!(lines[1].kind, Kind::Body);
         assert_eq!(lines[1].underline, Some(1));
+        assert!(lines[1].text_h < lines[0].text_h);
+        assert!(lines[1].runs.is_empty());
+
+        // Editing the heading does not collapse it back to source: the marks
+        // appear as their own compact row so the underline stays editable.
+        let active = lines_at(source, 2);
+        assert_eq!(active[0].text, "Title");
+        assert_eq!(active[0].kind, Kind::Heading(1));
+        assert_eq!(active[1].text, "=====");
+        assert_eq!(active[1].underline, Some(1));
+        assert!(active[1].size < active[0].size);
+        assert!(active[1].runs.iter().all(|run| run.style.syntax));
+        // Those marks map onto the underline source bytes.
+        assert_eq!(active[1].segs[0].source, 6..11);
+        assert_eq!(active[1].display_to_source(2), 8);
     }
 
     #[test]
@@ -3505,6 +3899,24 @@ mod tests {
             .expect("code run");
         assert_eq!(&line.text[code.start..code.end], "c");
         assert!(!line.text.contains('*'));
+    }
+
+    #[test]
+    fn highlight_spans_render_with_their_marks_hidden_until_edited() {
+        let source = "a ==b== c";
+        let idle = lines_at(source, 0);
+        assert_eq!(idle[0].text, "a b c");
+        let run = idle[0]
+            .runs
+            .iter()
+            .find(|run| run.style.highlight)
+            .expect("highlight run");
+        assert_eq!(&idle[0].text[run.start..run.end], "b");
+
+        let editing = lines_at(source, 5);
+        assert_eq!(editing[0].text, "a ==b== c");
+        assert!(editing[0].runs.iter().any(|run| run.style.highlight));
+        assert!(editing[0].runs.iter().any(|run| run.style.syntax));
     }
 
     #[test]
@@ -3630,7 +4042,7 @@ mod tests {
         let lines = lines_for("```rust\nfn main() {}\n```");
         assert_eq!(lines[0].text, "");
         assert_eq!(lines[0].fence_lang.as_deref(), Some("rust"));
-        assert_eq!(lines[1].text, "fn main() {}");
+        assert_eq!(lines[1].text, " fn main() {}");
         let keyword = lines[1]
             .runs
             .iter()
@@ -3678,7 +4090,7 @@ mod tests {
         assert_eq!(idle[0].display_to_source(0), idle[0].end);
         assert_eq!(idle[0].display_to_source(0), 3);
         let clicked = lines_at(source, idle[0].display_to_source(0));
-        assert_eq!(clicked[0].text, "```");
+        assert_eq!(clicked[0].text, " ```");
 
         let tagged = lines_at("```rust\ncode\n```", 9);
         assert!(tagged[0].text.is_empty());
@@ -3686,7 +4098,7 @@ mod tests {
         // The tagged opener edits as its language alone, so its caret is valid
         // anywhere inside the name up to its end.
         let opened = lines_at("```rust\ncode\n```", tagged[0].display_to_source(0));
-        assert_eq!(opened[0].text, "rust");
+        assert_eq!(opened[0].text, " rust");
     }
 
     #[test]

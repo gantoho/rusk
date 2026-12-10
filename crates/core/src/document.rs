@@ -171,7 +171,7 @@ impl Document {
             bytes.extend_from_slice(b"\xef\xbb\xbf");
         }
         bytes.extend_from_slice(text.as_bytes());
-        write_atomic(&path, &bytes)?;
+        write_file(&path, &bytes)?;
         self.path = Some(path);
         self.saved_text = text.to_owned();
         self.dirty = false;
@@ -641,65 +641,23 @@ Start writing. Everything you type is Markdown, byte for byte.
     .to_owned()
 }
 
-/// Replace `path` with `bytes` without ever leaving a half-written file
-/// behind: the bytes go to a sibling temporary file first, which then
-/// replaces the target in one rename. `std::fs::rename` cannot replace an
-/// existing file on Windows, so the swap goes through `MoveFileExW`.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write `bytes` straight into `path`, truncating what was there.
+///
+/// Replacing the file through a temporary sibling needs delete access to the
+/// target, which Windows refuses while another program keeps it open even
+/// though that program allows ordinary writes. Writing through the existing
+/// handle is what the rest of the desktop does, so Rusk saves a file that
+/// other editors can save too.
+fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let temp = dir.join(format!(".{name}.{}.{serial}.rusk-tmp", std::process::id()));
-
-    let result = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        replace_file(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
-}
-
-#[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt as _;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::rename(from, to)
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -870,6 +828,33 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.text(), "a");
         assert!(!doc.dirty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saving_through_a_shared_lock_still_lands() {
+        // Another program holding the file open for read/write without delete
+        // access blocks a replace, but the save writes through the handle, so
+        // it lands exactly like Notepad or VS Code saving the same file.
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        let dir = temp_dir("shared-lock");
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "old").unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+
+        let mut doc = Document::from_text("new text");
+        doc.save_to(&path).expect("save through the open handle");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new text");
+        drop(guard);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

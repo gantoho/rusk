@@ -14,7 +14,7 @@
 
 use std::ops::Range;
 
-use crate::markdown::{Block, BlockKind, ParsedDocument, PrefixKind};
+use crate::markdown::{Block, BlockKind, ParsedDocument};
 
 /// How a node presents itself while the caret is inside it.
 ///
@@ -27,7 +27,9 @@ pub enum EchoStrategy {
     ///
     /// Used when the block *is* the markdown node: HTML blocks, thematic
     /// breaks and images. The whole line is the node, so it is shown as source
-    /// while the caret is on it.
+    /// while the caret is on it. Images are the one exception the renderer
+    /// makes: the caret only counts as "on" the markup once it is inside the
+    /// image source, so a picture left alone keeps its bitmap.
     Source,
     /// Keep the rendered view and reveal only the inline node under the caret.
     ///
@@ -160,16 +162,6 @@ pub fn segment(source: &str, parsed: &ParsedDocument) -> NodeMap {
 /// even when their leaf kind is a paragraph or a heading.
 #[must_use]
 pub fn strategy_for(block: &Block) -> EchoStrategy {
-    // A setext heading is the one heading that must echo: its underline lives
-    // on a separate source line, so revealing it alongside the text would merge
-    // the lines, while hiding it would make the underline row unreachable.
-    if block
-        .prefix
-        .iter()
-        .any(|prefix| prefix.kind == PrefixKind::HeadingUnderline)
-    {
-        return EchoStrategy::Source;
-    }
     if block.list_marker.is_some() || block.quote_depth > 0 {
         return EchoStrategy::Content;
     }
@@ -188,7 +180,9 @@ pub fn strategy_for(block: &Block) -> EchoStrategy {
         // Headings follow the same rule instead of echoing their line: keeping
         // the heading face, colour and accent bar while editing means the line
         // never collapses into plain text, and only the `#` run appears next to
-        // the caret. HTML blocks, rules and images are themselves the markdown
+        // the caret. A setext heading is no different: its underline stays its
+        // own compact row of marks, so the heading never turns back into plain
+        // source. HTML blocks, rules and images are themselves the markdown
         // node, so they echo their line.
         BlockKind::Paragraph | BlockKind::Heading(_) => EchoStrategy::Content,
         BlockKind::Html | BlockKind::Rule | BlockKind::Image(_) => EchoStrategy::Source,
@@ -242,12 +236,12 @@ mod tests {
     }
 
     #[test]
-    fn setext_headings_keep_the_source_echo() {
-        // The underline is its own source line, so the whole node echoes while
-        // edited; otherwise the underline row would be unreachable.
+    fn setext_and_atx_headings_share_the_content_strategy() {
+        // A setext heading keeps its rendered face while edited; the renderer
+        // shows its underline as a compact row of marks instead of echoing the
+        // whole node back to source.
         let setext = map("Title\n=====\n");
-        assert_eq!(setext.nodes[0].strategy, EchoStrategy::Source);
-        // ATX headings keep the rendered face instead.
+        assert_eq!(setext.nodes[0].strategy, EchoStrategy::Content);
         let atx = map("# Title\n");
         assert_eq!(atx.nodes[0].strategy, EchoStrategy::Content);
     }

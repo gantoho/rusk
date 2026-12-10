@@ -122,6 +122,7 @@ quote_bg = "#668ce00d"
 table_header_bg = "#272a31"
 table_rule = "#404449"
 strike = "#b3b8c2"
+highlight = "#e3b34140"          # ==高亮== 文本的背景色
 scroll_track = "#ffffff09"
 scroll_thumb = "#ffffff21"
 scroll_thumb_active = "#7aa2f7bf" # 其余透明度含义与 #RRGGBBAA 一致

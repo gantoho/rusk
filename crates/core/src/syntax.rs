@@ -44,6 +44,7 @@ pub enum SyntaxKind {
     Strong,
     Emphasis,
     Strikethrough,
+    Highlight,
     Link {
         url: Option<String>,
     },
@@ -74,6 +75,7 @@ impl SyntaxKind {
             Self::Strong => "strong",
             Self::Emphasis => "emphasis",
             Self::Strikethrough => "strikethrough",
+            Self::Highlight => "highlight",
             Self::Link { .. } => "link",
             Self::InlineImage { .. } => "image",
             Self::Code => "code",
@@ -89,6 +91,7 @@ impl SyntaxKind {
             Self::Strong
                 | Self::Emphasis
                 | Self::Strikethrough
+                | Self::Highlight
                 | Self::Link { .. }
                 | Self::InlineImage { .. }
                 | Self::Code
@@ -399,6 +402,7 @@ fn inline_kind(construct: &Construct, block: &Block, source: &str) -> SyntaxKind
         MarkerKind::Strong => SyntaxKind::Strong,
         MarkerKind::Emphasis => SyntaxKind::Emphasis,
         MarkerKind::Strikethrough => SyntaxKind::Strikethrough,
+        MarkerKind::Highlight => SyntaxKind::Highlight,
         MarkerKind::Code => SyntaxKind::Code,
         MarkerKind::Math => SyntaxKind::Math {
             display: source
@@ -490,10 +494,11 @@ fn rank(kind: MarkerKind) -> u8 {
         MarkerKind::Strong => 0,
         MarkerKind::Emphasis => 1,
         MarkerKind::Strikethrough => 2,
-        MarkerKind::Code => 3,
-        MarkerKind::Math => 4,
-        MarkerKind::Link => 5,
-        MarkerKind::Image => 6,
+        MarkerKind::Highlight => 3,
+        MarkerKind::Code => 4,
+        MarkerKind::Math => 5,
+        MarkerKind::Link => 6,
+        MarkerKind::Image => 7,
     }
 }
 
@@ -593,6 +598,18 @@ mod tests {
         let math = tree.node(math).unwrap();
         assert_eq!(math.kind, SyntaxKind::Math { display: false });
         assert_eq!(&source[math.content.clone()], "math");
+    }
+
+    #[test]
+    fn highlight_nodes_keep_their_delimiters() {
+        let source = "a ==marked== b\n";
+        let tree = tree(source);
+        let index = tree.path_at(source.find("marked").unwrap())[0];
+        let node = tree.node(index).unwrap();
+        assert_eq!(node.kind, SyntaxKind::Highlight);
+        assert_eq!(&source[node.content.clone()], "marked");
+        assert_eq!(node.markers.len(), 2);
+        assert_eq!(&source[node.markers[0].clone()], "==");
     }
 
     #[test]

@@ -667,6 +667,34 @@ mod tests {
     }
 
     #[test]
+    fn a_trailing_space_advances_the_caret_at_the_end_of_a_line() {
+        for mode in [ViewMode::Projection, ViewMode::Source] {
+            let mut doc = Document::default();
+            doc.insert_text("abc ", EditKind::Insert);
+            doc.set_mode(mode);
+            doc.set_selection(core::Selection::caret(4));
+            let theme = theme::LoadedTheme::builtin().theme;
+            let rendered = build(&mut doc, &theme, &NoImages);
+            let line = &rendered.lines[0];
+            let lay = crate::render::rows(&rendered.lines, crate::render::Wrap::none());
+            let (x, _) = caret_point(
+                &mut Mono,
+                mode,
+                &rendered.lines,
+                &lay,
+                4,
+                0.0,
+                0.0,
+                100.0,
+                0.0,
+                16.0,
+            );
+            assert_eq!(line.text, "abc ", "{mode:?} display text");
+            assert_eq!(x, 40.0, "{mode:?} caret x");
+        }
+    }
+
+    #[test]
     fn a_click_on_the_right_half_steps_over_the_whole_character() {
         let mut doc = Document::default();
         doc.insert_text("éé", EditKind::Insert);

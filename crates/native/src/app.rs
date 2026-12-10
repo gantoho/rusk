@@ -79,6 +79,25 @@ fn order_label(mode: SortMode) -> &'static str {
     }
 }
 
+/// The arrow that matches `mode` under the current reverse flag. "time" and
+/// "size" read best newest/largest first, so their natural order descends.
+fn sort_glyph(mode: SortMode, reverse: bool) -> &'static str {
+    let descending = match mode {
+        SortMode::Name => reverse,
+        SortMode::Modified | SortMode::Size => !reverse,
+    };
+    if descending { "↓" } else { "↑" }
+}
+
+/// What a sort-panel row does when pressed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortAction {
+    /// Pick the natural (false) or flipped (true) direction.
+    Direction(bool),
+    /// Order by this key, keeping the chosen direction.
+    Mode(SortMode),
+}
+
 /// The label of one sidebar tab, in the iced strip's order and wording.
 fn tab_label(tab: SidebarTab) -> &'static str {
     match tab {
@@ -161,7 +180,8 @@ pub enum Hover {
     StatusPill,
     Refresh,
     Sort,
-    SortDir,
+    /// One row of the sort panel: the direction chips, then the modes.
+    SortItem(usize),
     Outline(usize),
     File(usize),
     GitRow(usize),
@@ -206,6 +226,107 @@ struct Rename {
     value: String,
     /// Caret position as a character index into `value`.
     caret: usize,
+    /// The fixed end of the selected range, also a character index.
+    ///
+    /// Equal to `caret` when nothing is selected. Dragging from a press keeps
+    /// the press position fixed and moves only the caret.
+    anchor: usize,
+}
+
+impl Rename {
+    /// The selected character range, smaller end first.
+    fn selection(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+
+    /// Byte offset of a character index, clamped to the string's end.
+    fn byte_at(&self, chars: usize) -> usize {
+        self.value
+            .char_indices()
+            .nth(chars)
+            .map_or(self.value.len(), |(byte, _)| byte)
+    }
+
+    /// Replace the selected characters (the caret when the range is empty)
+    /// and leave the caret after the inserted text.
+    fn replace_selection(&mut self, text: &str) {
+        let start = self.selection().start;
+        let range = self.byte_at(start)..self.byte_at(start + self.selection().len());
+        self.value.replace_range(range, text);
+        self.caret = start + text.chars().count();
+        self.anchor = self.caret;
+    }
+
+    /// Move the caret and, without `extend`, collapse the selection to it.
+    fn move_caret(&mut self, to: usize, extend: bool) {
+        self.caret = to;
+        if !extend {
+            self.anchor = to;
+        }
+    }
+
+    /// Remove the selected characters, or the one before the caret.
+    fn delete_backward(&mut self) {
+        if !self.selection().is_empty() {
+            self.replace_selection("");
+        } else if self.caret > 0 {
+            let range = self.byte_at(self.caret - 1)..self.byte_at(self.caret);
+            self.value.replace_range(range, "");
+            self.move_caret(self.caret - 1, false);
+        }
+    }
+
+    /// Remove the selected characters, or the one after the caret.
+    fn delete_forward(&mut self) {
+        if !self.selection().is_empty() {
+            self.replace_selection("");
+        } else if self.caret < self.value.chars().count() {
+            let range = self.byte_at(self.caret)..self.byte_at(self.caret + 1);
+            self.value.replace_range(range, "");
+        }
+    }
+}
+
+impl Rename {
+    /// A fresh field for `value` with the name (or its stem) selected.
+    fn new(path: PathBuf, value: String, select_stem: bool) -> Self {
+        let len = value.chars().count();
+        // Selecting the stem leaves the extension in place, so typing renames
+        // `notes.md` to `diary.md` without the user re-entering the suffix.
+        let caret = if select_stem {
+            value
+                .rfind('.')
+                .filter(|dot| *dot > 0)
+                .map_or(len, |dot| value[..dot].chars().count())
+        } else {
+            len
+        };
+        Self {
+            path,
+            value,
+            caret,
+            anchor: 0,
+        }
+    }
+}
+
+/// Character index for a UTF-16 hit-test position. A point in the trailing
+/// half of a glyph belongs after that character, which is what
+/// DirectWrite's `trailing` flag reports.
+fn char_at(value: &str, units: u32, trailing: bool) -> usize {
+    let mut index = 0;
+    let mut at = 0u32;
+    for ch in value.chars() {
+        if at >= units {
+            break;
+        }
+        at += ch.len_utf16() as u32;
+        index += 1;
+    }
+    if trailing {
+        index = (index + 1).min(value.chars().count());
+    }
+    index
 }
 
 /// One row of the Files tree's right-click menu.
@@ -336,9 +457,12 @@ pub struct App {
     pub sidebar_tab: SidebarTab,
     sort: SortMode,
     sort_reverse: bool,
-    /// The two buttons above the Files list: order and direction.
+    /// The sort button above the Files list, which opens the panel.
     sort_btn: Rect,
-    sort_dir_btn: Rect,
+    /// Whether the sort panel is showing, its card and its row targets.
+    sort_menu_open: bool,
+    sort_card: Option<Rect>,
+    sort_hits: Vec<(Rect, SortAction)>,
     /// The re-read button beside the sort control, and the mode pill at the
     /// right end of the status bar.
     refresh_btn: Rect,
@@ -481,6 +605,8 @@ pub struct App {
     /// The inline rename in progress, and the row it occupies while painting.
     rename: Option<Rename>,
     rename_rect: Option<Rect>,
+    /// Whether the pointer is dragging a selection inside the rename field.
+    rename_drag: bool,
     /// The Enter that closed an inline rename also yields a `WM_CHAR`; the
     /// document now holds the keyboard, so that one newline is dropped.
     swallow_return: bool,
@@ -541,7 +667,9 @@ impl App {
             sort: SortMode::Name,
             sort_reverse: false,
             sort_btn: Rect::default(),
-            sort_dir_btn: Rect::default(),
+            sort_menu_open: false,
+            sort_card: None,
+            sort_hits: Vec::new(),
             refresh_btn: Rect::default(),
             status_pill: Rect::default(),
             collapsed: HashSet::new(),
@@ -627,11 +755,18 @@ impl App {
             status_deadline: None,
             rename: None,
             rename_rect: None,
+            rename_drag: false,
             swallow_return: false,
         };
         app.stamp_document_mtime();
         app.refresh_tree();
         app
+    }
+
+    /// Re-project after a remote image finished downloading, so its bitmap
+    /// replaces the text fallback without waiting for the next edit.
+    pub fn reload_images(&mut self) {
+        self.relayout();
     }
 
     /// Re-project and re-wrap every line after the theme or a view setting
@@ -1239,8 +1374,9 @@ impl App {
     /// Monospace cells the editor's text column can hold.
     fn wrap_cols(&self) -> text::Wrap {
         let l = self.layout();
-        let table = l.editor.right() - l.content.x - self.theme.metrics.scrollbar_gutter;
-        wrap_cols_for(l.content.w, table.max(l.content.w), self.base(), self.cells)
+        // Tables wrap against the same budget as prose: their card is a
+        // decoration and may not spill past the prose column.
+        wrap_cols_for(l.content.w, l.content.w, self.base(), self.cells)
     }
 
     fn pad_top(&self) -> f32 {
@@ -1518,19 +1654,26 @@ impl App {
 
     /// Choose a tree order; choosing the active order flips it.
     fn set_sort(&mut self, mode: SortMode) {
-        if self.sort == mode {
-            self.sort_reverse = !self.sort_reverse;
-        } else {
-            self.sort = mode;
-            self.sort_reverse = false;
-        }
+        self.sort = mode;
         self.rebuild_tree();
     }
 
-    /// Step through the three orders without touching the direction.
-    fn cycle_sort(&mut self) {
-        self.sort = self.sort.next();
-        self.rebuild_tree();
+    /// Apply one choice from the sort panel. The direction rows keep the panel
+    /// open so a mode can follow; a mode row closes it.
+    fn apply_sort(&mut self, action: SortAction) {
+        match action {
+            SortAction::Direction(reverse) => {
+                if self.sort_reverse != reverse {
+                    self.sort_reverse = reverse;
+                    self.rebuild_tree();
+                }
+            }
+            SortAction::Mode(mode) => {
+                self.sort = mode;
+                self.rebuild_tree();
+                self.sort_menu_open = false;
+            }
+        }
     }
 
     /// Fold or unfold the outline section that starts at `byte`.
@@ -1951,6 +2094,7 @@ impl App {
         // still come after it.
         self.draw_menu(g, &l);
         self.draw_context(g, &l);
+        self.draw_sort_menu(g);
         // The tooltip floats over the editor too, so it is painted after it.
         if let Some(name) = self.hover_name.clone()
             && !self.gestures.dragging()
@@ -2279,7 +2423,6 @@ impl App {
             self.draw_files_header(g, sidebar);
         } else {
             self.sort_btn = Rect::default();
-            self.sort_dir_btn = Rect::default();
             self.refresh_btn = Rect::default();
         }
         // The rule under the header closes the panel head.
@@ -2470,21 +2613,16 @@ impl App {
             15.0,
         );
 
-        // The sort button reads "{order} ↓" plus the chevron the iced shell
-        // opens its sort menu from; here the label cycles the order and the
-        // chevron flips it.
-        let descending = match self.sort {
-            SortMode::Name => self.sort_reverse,
-            SortMode::Modified | SortMode::Size => !self.sort_reverse,
-        };
-        let arrow = if descending { "↓" } else { "↑" };
+        // The sort button reads "{order} ↓" and opens the sort panel, whose top
+        // row picks the direction and whose list picks the order.
+        let arrow = sort_glyph(self.sort, self.sort_reverse);
         let label = format!("{} {}", order_label(self.sort), arrow);
         let label_w = g.measure(&label, 11.0, true, false);
         let chevron_w = g.measure_icon("\u{E70D}", 10.0);
         let w = 8.0 + label_w + 3.0 + chevron_w + 6.0;
         let sort = Rect::new(refresh.x - 4.0 - w, header_y, w, 23.0);
         self.sort_btn = sort;
-        let bg = if self.hover == Hover::Sort || self.hover == Hover::SortDir {
+        let bg = if self.hover == Hover::Sort || self.sort_menu_open {
             pal.tab_active_bg
         } else {
             pal.tab_hover_bg
@@ -2503,7 +2641,6 @@ impl App {
             false,
         );
         let chevron_x = sort.x + 8.0 + label_w + 3.0;
-        self.sort_dir_btn = Rect::new(chevron_x, sort.y, chevron_w, sort.h);
         g.icon(
             "\u{E70D}",
             10.0,
@@ -2513,6 +2650,120 @@ impl App {
             chevron_w,
             11.0,
         );
+    }
+
+    /// The sort panel under the header button: a direction row (正向 / 反向)
+    /// above a divider, then the three orders with the active one's arrow.
+    fn draw_sort_menu(&mut self, g: &mut Gfx) {
+        let pal = self.pal;
+        self.sort_hits.clear();
+        self.sort_card = None;
+        if !self.sort_menu_open || self.sidebar_tab != SidebarTab::Files || !self.sidebar_open {
+            self.sort_menu_open = false;
+            return;
+        }
+        let button = self.sort_btn;
+        let width = 140.0;
+        let x = (button.x + button.w - width).max(6.0);
+        let y = button.y + button.h + 4.0;
+        let height = 8.0 + 26.0 + 9.0 + 3.0 * 26.0 + 4.0;
+        let card = Rect::new(x, y, width, height);
+        self.sort_card = Some(card);
+        g.round_fill(
+            card.x + 2.0,
+            card.y + 4.0,
+            card.w,
+            card.h,
+            10.0,
+            theme::Color::rgba(0.0, 0.0, 0.0, 0.30),
+        );
+        g.round_fill(card.x, card.y, card.w, card.h, 8.0, pal.editor_bg);
+        g.round_stroke(card.x, card.y, card.w, card.h, 8.0, pal.border, 1.0);
+
+        // Direction chips: the natural order on the left, its flip on the right.
+        let chip_gap = 4.0;
+        let chip_w = (card.w - 8.0 - chip_gap) * 0.5;
+        for (index, reverse) in [false, true].into_iter().enumerate() {
+            let chip = Rect::new(
+                card.x + 4.0 + index as f32 * (chip_w + chip_gap),
+                card.y + 4.0,
+                chip_w,
+                26.0,
+            );
+            let active = self.sort_reverse == reverse;
+            if active {
+                g.round_fill(chip.x, chip.y, chip.w, chip.h, 5.0, pal.current);
+            } else if self.hover == Hover::SortItem(index) {
+                g.round_fill(chip.x, chip.y, chip.w, chip.h, 5.0, pal.hover);
+            }
+            let label = format!(
+                "{} {}",
+                sort_glyph(self.sort, reverse),
+                if reverse { "反向" } else { "正向" }
+            );
+            let text_w = g.measure(&label, 11.0, active, false);
+            g.text(
+                &label,
+                11.0,
+                if active { pal.text } else { pal.subtle },
+                chip.x + (chip.w - text_w) * 0.5,
+                chip.y + 5.0,
+                text_w.max(1.0),
+                17.0,
+                active,
+                false,
+            );
+            self.sort_hits.push((chip, SortAction::Direction(reverse)));
+        }
+        g.fill(
+            card.x + 8.0,
+            card.y + 4.0 + 26.0 + 4.0,
+            card.w - 16.0,
+            1.0,
+            pal.border,
+        );
+
+        let modes: [(SortMode, &str); 3] = [
+            (SortMode::Name, "名称"),
+            (SortMode::Modified, "时间"),
+            (SortMode::Size, "大小"),
+        ];
+        let mut row_y = card.y + 4.0 + 26.0 + 9.0;
+        for (index, (mode, label)) in modes.into_iter().enumerate() {
+            let row = Rect::new(card.x + 4.0, row_y, card.w - 8.0, 26.0);
+            let active = self.sort == mode;
+            if self.hover == Hover::SortItem(2 + index) {
+                g.round_fill(row.x, row.y, row.w, row.h, 5.0, pal.hover);
+            }
+            g.text(
+                label,
+                11.0,
+                if active { pal.text } else { pal.subtle },
+                row.x + 8.0,
+                row.y + 5.0,
+                (row.w - 16.0).max(8.0),
+                17.0,
+                active,
+                false,
+            );
+            if active {
+                let arrow = sort_glyph(mode, self.sort_reverse);
+                let arrow_w = g.measure(arrow, 10.0, false, false);
+                g.text(
+                    arrow,
+                    10.0,
+                    pal.accent,
+                    row.x + row.w - 10.0 - arrow_w,
+                    row.y + 6.0,
+                    arrow_w.max(1.0),
+                    17.0,
+                    false,
+                    false,
+                );
+            }
+            self.sort_hits.push((row, SortAction::Mode(mode)));
+            row_y += 26.0;
+        }
     }
 
     /// The 文件 / 大纲 / Git strip and the rule under it, at the iced tab
@@ -2812,6 +3063,7 @@ impl App {
                     .as_ref()
                     .map(|rename| (rename.value.clone(), rename.caret))
                     .unwrap_or_default();
+                let selection = self.rename.as_ref().map(Rename::selection).unwrap_or(0..0);
                 let field = Rect::new(row.x + 4.0, row.y + 2.0, row.w - 8.0, row.h - 4.0);
                 let radius = self.theme.metrics.radius;
                 g.round_fill(field.x, field.y, field.w, field.h, radius, pal.input_bg);
@@ -2825,9 +3077,23 @@ impl App {
                     1.0,
                 );
                 let text_x = field.x + 6.0 + entry.depth as f32 * 14.0;
+                // The IME preview redraws the text around the caret, so the
+                // plain value's offsets no longer line up with it.
+                if !selection.is_empty() && self.composition.is_none() {
+                    let start: String = value.chars().take(selection.start).collect();
+                    let end: String = value.chars().take(selection.end).collect();
+                    let x0 = text_x + g.measure(&start, 11.5, true, entry.is_dir);
+                    let x1 = text_x + g.measure(&end, 11.5, true, entry.is_dir);
+                    g.fill(x0, y + 5.0, (x1 - x0).max(1.0), row_h - 10.0, pal.selection);
+                }
                 let before: String = value.chars().take(caret).collect();
-                let caret_x =
-                    text_x + g.measure(&self.preview(&before, Focus::Rename), 11.5, true, false);
+                let caret_x = text_x
+                    + g.measure(
+                        &self.preview(&before, Focus::Rename),
+                        11.5,
+                        true,
+                        entry.is_dir,
+                    );
                 let shown = self.preview_rename(&value, caret);
                 g.text(
                     &shown,
@@ -3263,7 +3529,6 @@ impl App {
             palette: &pal,
             content,
             editor,
-            gutter: self.theme.metrics.scrollbar_gutter,
             top: content.y - self.scroll,
             base: self.base(),
             line_height: (self.base() * self.theme.fonts.line_height).round(),
@@ -4518,6 +4783,16 @@ impl App {
                 .map_or(Hover::None, Hover::ContextItem);
             return;
         }
+        if let Some(card) = self.sort_card
+            && card.contains(x, y)
+        {
+            self.hover = self
+                .sort_hits
+                .iter()
+                .position(|(row, _)| row.contains(x, y))
+                .map_or(Hover::None, Hover::SortItem);
+            return;
+        }
         if let Some(index) = Menu::ALL
             .iter()
             .position(|menu| l.menus[menu.index()].1.contains(x, y))
@@ -4584,8 +4859,6 @@ impl App {
                 Hover::OpenFolder
             } else if self.refresh_btn.contains(x, y) {
                 Hover::Refresh
-            } else if self.sort_dir_btn.contains(x, y) {
-                Hover::SortDir
             } else if self.sort_btn.contains(x, y) {
                 Hover::Sort
             } else {
@@ -4709,6 +4982,20 @@ impl App {
                         self.close_settings();
                     }
                 }
+            }
+            return;
+        }
+        if self.sort_menu_open {
+            // The panel is a popup: a press on one of its rows applies the
+            // choice, and a press anywhere else only dismisses it.
+            let action = self
+                .sort_hits
+                .iter()
+                .find(|(rect, _)| rect.contains(x, y))
+                .map(|(_, action)| *action);
+            match action {
+                Some(action) => self.apply_sort(action),
+                None => self.sort_menu_open = false,
             }
             return;
         }
@@ -4890,12 +5177,7 @@ impl App {
                 return;
             }
             if self.sort_btn.contains(x, y) {
-                self.cycle_sort();
-                return;
-            }
-            if self.sort_dir_btn.contains(x, y) {
-                self.sort_reverse = !self.sort_reverse;
-                self.rebuild_tree();
+                self.sort_menu_open = !self.sort_menu_open;
                 return;
             }
             if self.refresh_btn.contains(x, y) {
@@ -4906,39 +5188,14 @@ impl App {
                 && rect.contains(x, y)
             {
                 // A press in the field moves its caret; it never opens the row.
+                // Shift-click extends the selection, and holding the button
+                // starts a drag from here.
                 self.focused = false;
-                let depth = self
-                    .rename
-                    .as_ref()
-                    .and_then(|rename| {
-                        self.tree
-                            .iter()
-                            .find(|entry| entry.path == rename.path)
-                            .map(|entry| entry.depth)
-                    })
-                    .unwrap_or(0);
-                if let Some(rename) = self.rename.as_mut() {
-                    let text_x = rect.x + 10.0 + depth as f32 * 14.0;
-                    let (units, _) = g.hit(
-                        &rename.value,
-                        11.5,
-                        true,
-                        false,
-                        (rect.right() - text_x).max(8.0),
-                        x - text_x,
-                        y - (rect.y + 4.5),
-                    );
-                    rename.caret = rename
-                        .value
-                        .chars()
-                        .scan(0usize, |at, ch| {
-                            if *at >= units as usize {
-                                return None;
-                            }
-                            *at += ch.len_utf16();
-                            Some(())
-                        })
-                        .count();
+                if let Some(caret) = self.rename_caret_at(g, x, y)
+                    && let Some(rename) = self.rename.as_mut()
+                {
+                    rename.move_caret(caret, shift);
+                    self.rename_drag = true;
                 }
                 return;
             }
@@ -5095,6 +5352,15 @@ impl App {
             self.set_sidebar_width(x);
             return true;
         }
+        if self.rename_drag {
+            // The press fixed the anchor; the pointer moves only the caret.
+            if let Some(caret) = self.rename_caret_at(g, x, y)
+                && let Some(rename) = self.rename.as_mut()
+            {
+                rename.move_caret(caret, true);
+            }
+            return true;
+        }
         let mut repaint = previous != self.hover;
         let thumb_hover = self
             .scrollbar_geometry()
@@ -5150,6 +5416,7 @@ impl App {
         self.scroll_drag = None;
         self.sidebar_scroll_drag = None;
         self.sidebar_drag = false;
+        self.rename_drag = false;
     }
 
     pub fn wheel(&mut self, delta: i32, x: f32, y: f32, ctrl: bool) {
@@ -5363,6 +5630,29 @@ impl App {
         format!("{}{}{}", before, composition.text, after)
     }
 
+    /// The rename field's caret for a point inside its row, as a character
+    /// index. Mirrors where the field paints the text.
+    fn rename_caret_at(&self, g: &mut Gfx, x: f32, y: f32) -> Option<usize> {
+        let rect = self.rename_rect?;
+        let rename = self.rename.as_ref()?;
+        let entry = self.tree.iter().find(|entry| entry.path == rename.path);
+        let depth = entry.map_or(0, |entry| entry.depth);
+        // Folders paint their name bold, so the hit has to measure bold too,
+        // or the glyph widths drift from what the user sees.
+        let bold = entry.is_some_and(|entry| entry.is_dir);
+        let text_x = rect.x + 10.0 + depth as f32 * 14.0;
+        let (units, trailing) = g.hit(
+            &rename.value,
+            11.5,
+            true,
+            bold,
+            (rect.right() - text_x).max(8.0),
+            x - text_x,
+            y - (rect.y + 6.0),
+        );
+        Some(char_at(&rename.value, units, trailing))
+    }
+
     fn edit(&mut self, text: &str, kind: EditKind) {
         let range = self.doc.selection().range();
         let after = range.start + text.len();
@@ -5463,13 +5753,9 @@ impl App {
                 if !c.is_control()
                     && let Some(rename) = self.rename.as_mut()
                 {
-                    let byte = rename
-                        .value
-                        .char_indices()
-                        .nth(rename.caret)
-                        .map_or(rename.value.len(), |(byte, _)| byte);
-                    rename.value.insert(byte, c);
-                    rename.caret += 1;
+                    // Typing over a selection replaces it, as in any field.
+                    let mut buf = [0u8; 4];
+                    rename.replace_selection(c.encode_utf8(&mut buf));
                 }
             }
             Some(Focus::Git) => match c {
@@ -5592,13 +5878,7 @@ impl App {
             Some(Focus::Editor) => self.intent(view::Intent::InsertText(text.to_owned())),
             Some(Focus::Rename) => {
                 if let Some(rename) = self.rename.as_mut() {
-                    let byte = rename
-                        .value
-                        .char_indices()
-                        .nth(rename.caret)
-                        .map_or(rename.value.len(), |(byte, _)| byte);
-                    rename.value.insert_str(byte, text);
-                    rename.caret += text.chars().count();
+                    rename.replace_selection(text);
                 }
             }
             Some(Focus::Git) => self.git_message.push_str(text),
@@ -5643,6 +5923,14 @@ impl App {
             }
             return None;
         }
+        if self.sort_menu_open {
+            // Esc closes the sort panel; every other key leaves it up, like a
+            // native popup that never forwards keystrokes.
+            if vk == VK_ESCAPE.0 {
+                self.sort_menu_open = false;
+            }
+            return None;
+        }
         if self.context.is_some() {
             // Esc closes the tree menu; every other key leaves it up, like a
             // native popup that never forwards keystrokes.
@@ -5663,23 +5951,37 @@ impl App {
             }
             if let Some(rename) = self.rename.as_mut() {
                 let len = rename.value.chars().count();
-                match vk {
-                    v if v == VK_BACK.0 && rename.caret > 0 => {
-                        let before: String = rename.value.chars().take(rename.caret - 1).collect();
-                        let after: String = rename.value.chars().skip(rename.caret).collect();
-                        rename.value = format!("{before}{after}");
-                        rename.caret -= 1;
+                let selection = rename.selection();
+                if ctrl && vk == VK_A.0 {
+                    // Select everything so typing replaces the whole name.
+                    rename.move_caret(0, false);
+                    rename.move_caret(len, true);
+                } else {
+                    match vk {
+                        v if v == VK_BACK.0 => rename.delete_backward(),
+                        v if v == VK_DELETE.0 => rename.delete_forward(),
+                        v if v == VK_LEFT.0 => {
+                            // A press on the arrow collapses a selection to its
+                            // near edge instead of moving past it.
+                            let to = if selection.is_empty() {
+                                rename.caret.saturating_sub(1)
+                            } else {
+                                selection.start
+                            };
+                            rename.move_caret(to, shift);
+                        }
+                        v if v == VK_RIGHT.0 => {
+                            let to = if selection.is_empty() {
+                                (rename.caret + 1).min(len)
+                            } else {
+                                selection.end
+                            };
+                            rename.move_caret(to, shift);
+                        }
+                        v if v == VK_HOME.0 => rename.move_caret(0, shift),
+                        v if v == VK_END.0 => rename.move_caret(len, shift),
+                        _ => {}
                     }
-                    v if v == VK_DELETE.0 && rename.caret < len => {
-                        let before: String = rename.value.chars().take(rename.caret).collect();
-                        let after: String = rename.value.chars().skip(rename.caret + 1).collect();
-                        rename.value = format!("{before}{after}");
-                    }
-                    v if v == VK_LEFT.0 => rename.caret = rename.caret.saturating_sub(1),
-                    v if v == VK_RIGHT.0 => rename.caret = (rename.caret + 1).min(len),
-                    v if v == VK_HOME.0 => rename.caret = 0,
-                    v if v == VK_END.0 => rename.caret = len,
-                    _ => {}
                 }
             }
             return None;
@@ -6005,7 +6307,8 @@ impl App {
 
     fn reset_view(&mut self) {
         self.scroll = 0.0;
-        self.sidebar_scroll = 0.0;
+        // The sidebar keeps its scroll position: switching documents within the
+        // same folder must not yank the file list back to the top.
         self.caret_on = true;
         self.composition = None;
         self.status = None;
@@ -6191,7 +6494,6 @@ impl App {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let caret = value.chars().count();
         // The field takes the keyboard; `commit_rename`/`cancel_rename` give
         // it back to the document.
         if let Some(find) = self.find.as_mut() {
@@ -6206,11 +6508,7 @@ impl App {
         }
         self.tree_cursor = Some(path.clone());
         self.blur_editor();
-        self.rename = Some(Rename {
-            path: path.clone(),
-            value,
-            caret,
-        });
+        self.rename = Some(Rename::new(path.clone(), value, !path.is_dir()));
         self.reveal_in_tree(&path);
     }
 
@@ -6261,6 +6559,7 @@ impl App {
             return;
         };
         self.rename_rect = None;
+        self.rename_drag = false;
         // The field is gone, so the document takes the keyboard back.
         self.focus_editor();
         let name = rename.value.trim();
@@ -6298,6 +6597,7 @@ impl App {
     fn cancel_rename(&mut self) {
         self.rename = None;
         self.rename_rect = None;
+        self.rename_drag = false;
         // The field is gone, so the document takes the keyboard back.
         self.focus_editor();
     }
@@ -6423,6 +6723,8 @@ impl App {
     /// Open the tree's themed right-click menu at a point.
     pub fn right_click(&mut self, x: f32, y: f32) {
         let l = self.layout();
+        // A right-click dismisses the sort panel, like any other press.
+        self.sort_menu_open = false;
         let on_files = self.sidebar_open
             && self.sidebar_tab == SidebarTab::Files
             && l.sidebar.contains(x, y)
@@ -6435,6 +6737,7 @@ impl App {
         // itself: an outside click closes it and the document stays unfocused.
         self.rename = None;
         self.rename_rect = None;
+        self.rename_drag = false;
         self.focused = false;
         self.git_focused = false;
         self.filter_focused = false;
@@ -6541,13 +6844,14 @@ impl App {
         let Some(path) = platform::save_dialog(hwnd, &self.doc.title()) else {
             return;
         };
+        let shown = path.display().to_string();
         match self.doc.save_to(path) {
             Ok(()) => {
                 self.stamp_document_mtime();
                 self.status = Some("Saved".to_owned());
                 self.refresh_tree();
             }
-            Err(error) => self.status = Some(format!("Save failed: {error}")),
+            Err(error) => self.status = Some(format!("Save failed: {shown}: {error}")),
         }
     }
 
@@ -6645,7 +6949,12 @@ impl App {
                 if self.doc.path().is_none() {
                     self.save_as(hwnd);
                 } else if let Err(error) = self.doc.save() {
-                    self.status = Some(format!("Save failed: {error}"));
+                    let path = self
+                        .doc
+                        .path()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default();
+                    self.status = Some(format!("Save failed: {path}: {error}"));
                 } else {
                     self.stamp_document_mtime();
                     self.status = Some("Saved".to_owned());
@@ -7002,6 +7311,126 @@ mod tests {
     }
 
     #[test]
+    fn typed_spaces_reach_the_display_immediately() {
+        // The projection re-adds the blanks pulldown drops at the end of a
+        // line, a tight list item's included, so a space typed at the end
+        // shows before any following character arrives.
+        let mut app = app();
+        app.focus_editor();
+        app.edit("abc", EditKind::Insert);
+        app.edit(" ", EditKind::Insert);
+        assert_eq!(app.lines[0].text, "abc ", "trailing space");
+
+        let mut app = App::new(
+            Document::from_text("- abc"),
+            theme::LoadedTheme::builtin().theme,
+        );
+        app.focus_editor();
+        app.doc.set_selection(Selection::caret(5));
+        app.ensure_lines();
+        app.edit(" ", EditKind::Insert);
+        assert_eq!(app.lines[0].text, "• abc ", "trailing space in a list");
+    }
+
+    #[test]
+    fn rename_selection_edits_like_a_text_field() {
+        let mut app = app();
+        app.rename = Some(Rename::new(
+            PathBuf::from("notes.md"),
+            "notes.md".to_owned(),
+            true,
+        ));
+        let hwnd = HWND(std::ptr::null_mut());
+
+        // A fresh file field has the stem selected, extension untouched.
+        assert_eq!(app.rename.as_ref().unwrap().selection(), 0..5);
+
+        // Typing replaces the selection instead of appending to it.
+        app.on_char('d');
+        assert_eq!(app.rename.as_ref().unwrap().value, "d.md");
+        assert_eq!(app.rename.as_ref().unwrap().caret, 1);
+
+        app.on_char('i');
+        assert_eq!(app.rename.as_ref().unwrap().value, "di.md");
+
+        // Ctrl+A selects the whole name, and Backspace removes it.
+        app.key(VK_A.0, true, false, false, hwnd);
+        assert_eq!(app.rename.as_ref().unwrap().selection(), 0..5);
+        app.key(VK_BACK.0, false, false, false, hwnd);
+        assert_eq!(app.rename.as_ref().unwrap().value, "");
+
+        app.on_char('a');
+        app.on_char('b');
+        // Shift+Left grows a selection; a plain Left collapses it.
+        app.key(VK_LEFT.0, false, true, false, hwnd);
+        assert_eq!(app.rename.as_ref().unwrap().selection(), 1..2);
+        app.key(VK_LEFT.0, false, false, false, hwnd);
+        assert_eq!(app.rename.as_ref().unwrap().selection(), 1..1);
+
+        // Escape drops the field without touching the name.
+        app.key(VK_ESCAPE.0, false, false, false, hwnd);
+        assert!(app.rename.is_none());
+    }
+
+    #[test]
+    fn a_downloaded_remote_html_image_replaces_its_tag() {
+        // Stand in for a finished download so the test stays off the network.
+        let dir = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/remote-image-test"
+        ));
+        // Safety: no other test reads or writes this variable.
+        unsafe { std::env::set_var("RUSK_REMOTE_CACHE", &dir) };
+        // The shell initializes COM at startup; the WIC decoder needs it here.
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
+        let url = "https://rusk.invalid/cover.png";
+        let file = crate::images::cached_file(url);
+        std::fs::create_dir_all(file.parent().expect("cache dir")).expect("cache dir");
+        let png = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../samples/assets/cover.png"
+        ))
+        .expect("cover.png");
+        std::fs::write(&file, png).expect("seed download");
+
+        let source = format!("<img src='{url}' />");
+        let mut app = App::new(
+            Document::from_text(&source),
+            theme::LoadedTheme::builtin().theme,
+        );
+        app.focus_editor();
+        app.doc.set_selection(Selection::caret(source.len()));
+        app.ensure_lines();
+        let preview = app.lines[0].image.as_ref().expect("picture");
+        assert_eq!(
+            preview.path,
+            std::path::PathBuf::from(format!("rusk-remote:{url}"))
+        );
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_trailing_hit_lands_after_the_character() {
+        assert_eq!(char_at("notes.md", 0, false), 0);
+        // The right half of the first glyph means the caret sits after it.
+        assert_eq!(char_at("notes.md", 0, true), 1);
+        assert_eq!(char_at("notes.md", 3, false), 3);
+        assert_eq!(char_at("notes.md", 3, true), 4);
+        // Clicking past the end stays at the end.
+        assert_eq!(char_at("notes.md", 8, true), 8);
+
+        // A surrogate pair is two UTF-16 units but one character.
+        assert_eq!(char_at("a😀b", 1, true), 2);
+        assert_eq!(char_at("a😀b", 3, false), 2);
+    }
+
+    #[test]
     fn composition_is_previewed_until_committed() {
         let mut app = app();
         // The document only takes text once it holds the keyboard.
@@ -7216,6 +7645,40 @@ mod tests {
             app.tree_cursor.as_deref(),
             Some(app.tree[visible[0]].path.as_path())
         );
+    }
+
+    #[test]
+    fn switching_documents_keeps_the_file_list_scroll() {
+        // Opening a document used to reset the Files scroll to the top before
+        // the cursor was brought back into view, so the list visibly jumped on
+        // every click.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-fixtures")
+            .join(format!("scroll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        for index in 0..60 {
+            std::fs::write(dir.join(format!("f{index:02}.md")), "# doc\n").expect("write fixture");
+        }
+        let mut app = app();
+        app.open_folder(dir.clone());
+        assert!(
+            app.sidebar_max_scroll() > 200.0,
+            "the fixture must overflow the viewport"
+        );
+        app.sidebar_scroll = 100.0;
+
+        let target = dir.join("f07.md");
+        app.load(target.clone());
+        assert_eq!(
+            app.sidebar_scroll, 100.0,
+            "the file list must not jump when a document opens"
+        );
+        assert_eq!(app.tree_cursor.as_deref(), Some(target.as_path()));
+
+        for index in 0..60 {
+            let _ = std::fs::remove_file(dir.join(format!("f{index:02}.md")));
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

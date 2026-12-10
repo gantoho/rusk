@@ -890,6 +890,11 @@ fn type_unit(state: &mut Window, unit: u16) {
     let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
     if ctrl && matches!(ch, '\u{8}' | '\u{7f}') && state.app.editor_focused() {
         state.app.delete_word_backward();
+    } else if ctrl && matches!(ch, '\r' | '\n' | '\t') {
+        // A Ctrl chord is dispatched from WM_KEYDOWN (Ctrl+M toggles the view,
+        // Ctrl+I italicises, Ctrl+H opens replace), but TranslateMessage still
+        // posts its control character here. Dropping it keeps the chord from
+        // also typing a newline, tab or backspace into the document.
     } else if !state.app.composition_active() {
         // Tab indents only while the document holds the keyboard: inside a
         // field it is a control key, so `on_char` gets to switch fields
@@ -925,6 +930,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, fresh as isize);
                     (*fresh).hwnd = hwnd;
                 }
+                crate::images::attach_window(hwnd);
             }
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -939,6 +945,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_PAINT => {
             paint(state);
+            LRESULT(0)
+        }
+        msg if msg == crate::images::REMOTE_IMAGE_READY => {
+            state.app.reload_images();
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),

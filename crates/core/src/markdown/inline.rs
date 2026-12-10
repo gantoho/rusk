@@ -37,6 +37,7 @@ impl InlineCollector {
                 MarkerKind::Strong => style.bold = true,
                 MarkerKind::Emphasis => style.italic = true,
                 MarkerKind::Strikethrough => style.strikethrough = true,
+                MarkerKind::Highlight => style.highlight = true,
                 MarkerKind::Link => style.link = true,
                 MarkerKind::Image => style.image = true,
                 MarkerKind::Code => style.code = true,
@@ -295,18 +296,188 @@ impl InlineCollector {
         }
     }
 
+    /// Recover `==highlight==` spans from the source.
+    ///
+    /// pulldown has no extension for this syntax: it emits the delimiters as
+    /// ordinary text, so the pairs are found here. Delimiters must be exactly
+    /// two `=`, unescaped, and outside code/math/marker ranges; the span
+    /// between them is split out of the text tokens and marked so it can carry
+    /// a background.
+    fn highlight(&mut self, source: &str, scan: Range<usize>) {
+        let scan = scan.start.min(source.len())..scan.end.min(source.len());
+        if scan.is_empty()
+            || !source
+                .get(scan.clone())
+                .is_some_and(|text| text.contains("=="))
+        {
+            return;
+        }
+        let mut blocked: Vec<Range<usize>> = self
+            .markers
+            .iter()
+            .map(|marker| marker.range.clone())
+            .collect();
+        for token in &self.tokens {
+            if !highlightable(token) {
+                blocked.push(token.source.clone());
+            }
+        }
+        blocked.sort_by_key(|range| range.start);
+
+        let mut pairs: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        let mut from = scan.start;
+        while let Some(open) = next_delimiter(source, from, scan.end, &blocked) {
+            let Some(close) = next_delimiter(source, open.end, scan.end, &blocked) else {
+                break;
+            };
+            let has_text = source[open.end..close.start]
+                .chars()
+                .any(|c| !c.is_whitespace())
+                && self.tokens.iter().any(|token| {
+                    highlightable(token)
+                        && token.source.start < close.start
+                        && open.end < token.source.end
+                });
+            if has_text {
+                pairs.push((open.clone(), close.clone()));
+            }
+            from = close.end;
+        }
+        if pairs.is_empty() {
+            return;
+        }
+
+        let mut delimiters: Vec<Range<usize>> = pairs
+            .iter()
+            .flat_map(|(open, close)| [open.clone(), close.clone()])
+            .collect();
+        delimiters.sort_by_key(|range| range.start);
+        let mut boundaries: Vec<usize> = delimiters.iter().flat_map(|d| [d.start, d.end]).collect();
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let mut split = Vec::with_capacity(self.tokens.len());
+        for token in std::mem::take(&mut self.tokens) {
+            if !highlightable(&token) {
+                split.push(token);
+                continue;
+            }
+            let inside: Vec<usize> = boundaries
+                .iter()
+                .copied()
+                .filter(|boundary| token.source.start < *boundary && *boundary < token.source.end)
+                .collect();
+            let mut piece_start = token.source.start;
+            let mut offset = 0;
+            let mut pieces = Vec::new();
+            for boundary in inside {
+                let relative = boundary - token.source.start;
+                if !token.text.is_char_boundary(relative) {
+                    continue;
+                }
+                let mut piece = token.clone();
+                piece.source = piece_start..boundary;
+                piece.text = token.text[offset..relative].to_owned();
+                pieces.push(piece);
+                piece_start = boundary;
+                offset = relative;
+            }
+            let mut tail = token;
+            tail.source = piece_start..tail.source.end;
+            tail.text = tail.text[offset..].to_owned();
+            pieces.push(tail);
+            split.extend(
+                pieces
+                    .into_iter()
+                    .filter(|piece| !delimiters.contains(&piece.source)),
+            );
+        }
+
+        for (open, close) in &pairs {
+            for token in &mut split {
+                if highlightable(token)
+                    && open.end <= token.source.start
+                    && token.source.end <= close.start
+                {
+                    token.style.highlight = true;
+                }
+            }
+            let outer = open.start..close.end;
+            self.markers.push(InlineMarker {
+                range: open.clone(),
+                outer: outer.clone(),
+                kind: MarkerKind::Highlight,
+            });
+            self.markers.push(InlineMarker {
+                range: close.clone(),
+                outer,
+                kind: MarkerKind::Highlight,
+            });
+        }
+        self.tokens = split;
+    }
+
     #[allow(clippy::type_complexity)]
     #[must_use]
     pub fn into_parts(
         mut self,
+        source: &str,
+        scan: Range<usize>,
     ) -> (
         Vec<InlineToken>,
         Vec<InlineMarker>,
         Option<(Range<usize>, String, String)>,
     ) {
         self.finish_image_alt();
+        self.highlight(source, scan);
         (self.tokens, self.markers, self.image)
     }
+}
+
+/// Whether the token is ordinary text whose bytes can be split around a
+/// highlight delimiter. Code, math, images and atomic runs stay untouched.
+fn highlightable(token: &InlineToken) -> bool {
+    token.kind == TokenKind::Text
+        && !token.atomic
+        && !token.style.code
+        && !token.style.math
+        && !token.style.footnote
+        && !token.style.image
+}
+
+/// The next exact `==` run inside `from..end`, skipping escaped pairs and any
+/// pair that touches a blocked range.
+pub(super) fn next_delimiter(
+    source: &str,
+    from: usize,
+    end: usize,
+    blocked: &[Range<usize>],
+) -> Option<Range<usize>> {
+    let bytes = source.as_bytes();
+    let mut at = from;
+    while at + 1 < end {
+        if bytes[at] == b'=' && bytes[at + 1] == b'=' {
+            let exact = (at == 0 || bytes[at - 1] != b'=')
+                && (at + 2 >= bytes.len() || bytes[at + 2] != b'=');
+            let escaped = {
+                let mut backslashes = 0;
+                let mut index = at;
+                while index > 0 && bytes[index - 1] == b'\\' {
+                    backslashes += 1;
+                    index -= 1;
+                }
+                backslashes % 2 == 1
+            };
+            let blocked = blocked
+                .iter()
+                .any(|range| range.start < at + 2 && at < range.end);
+            if exact && !escaped && !blocked {
+                return Some(at..at + 2);
+            }
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Render a footnote label without its source marker: numbers become

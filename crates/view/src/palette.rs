@@ -41,6 +41,8 @@ pub struct Palette {
     pub rule: Color,
     /// Struck-through text lines.
     pub strike: Color,
+    /// Background of `==highlighted==` text.
+    pub highlight: Color,
     pub close_hover: Color,
     pub scroll_track: Color,
     pub scroll_thumb: Color,
@@ -145,6 +147,7 @@ pub fn resolve(theme: &Theme) -> Palette {
         quote_bg: editor.quote_bg,
         rule: editor.rule,
         strike: editor.strike,
+        highlight: editor.highlight,
         close_hover: Color::rgb(0.769, 0.169, 0.110),
         scroll_track: editor.scroll_track,
         scroll_thumb: editor.scroll_thumb,

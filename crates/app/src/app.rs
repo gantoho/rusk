@@ -954,6 +954,8 @@ pub enum Message {
     SelectTab(SidebarTab),
     /// Order the file tree by name, modification time or size.
     SetSort(SortMode),
+    /// Flip (or restore) the order under the chosen key.
+    SetSortReverse(bool),
     /// Open the sort menu under the current order.
     SortMenuRequest,
     /// Dismiss the sort menu.
@@ -1090,6 +1092,7 @@ impl App {
                 | Message::CloseContextMenu
                 | Message::SortMenuRequest
                 | Message::CloseSortMenu
+                | Message::SetSortReverse(_)
                 | Message::RenameBlurCheck
                 | Message::RenameFocus(_)
                 | Message::GitMessageChanged(_)
@@ -1311,7 +1314,14 @@ impl App {
             Message::SelectTab(tab) => {
                 self.sidebar.set_tab(tab);
             }
-            Message::SetSort(sort) => self.sidebar.set_sort(sort),
+            Message::SetSort(sort) => {
+                self.sidebar.set_sort(sort);
+                // Picking a key finishes the choice; the direction stays up
+                // for another pick only while it is being adjusted.
+                self.sort_menu = None;
+                self.find_keys.set(false);
+            }
+            Message::SetSortReverse(reverse) => self.sidebar.set_sort_reverse(reverse),
             Message::GitMessageChanged(value) => {
                 // Typing proves the commit field holds the keyboard, as the
                 // find query does.
@@ -2274,7 +2284,7 @@ impl App {
                 let card = sort_menu_card(sort, reverse);
                 // Open below the button, with its right edge near the button.
                 let x = (anchor.x - 120.0).clamp(8.0, (size.width - 148.0).max(8.0));
-                let y = (anchor.y + 18.0).clamp(8.0, (size.height - 116.0).max(8.0));
+                let y = (anchor.y + 18.0).clamp(8.0, (size.height - 150.0).max(8.0));
                 container(card)
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -2652,7 +2662,7 @@ fn context_menu_card(path: PathBuf) -> Element<'static, Message> {
     .into()
 }
 
-/// The sort menu for the file tree: pick a mode, or reverse the active one.
+/// The sort menu for the file tree: the direction row on top, then the key.
 fn sort_menu_card(current: SortMode, reverse: bool) -> Element<'static, Message> {
     let shell = ui().shell;
     let modes = [
@@ -2661,7 +2671,65 @@ fn sort_menu_card(current: SortMode, reverse: bool) -> Element<'static, Message>
         (SortMode::Size, "大小"),
     ];
 
-    let mut list = column![].spacing(1).width(Length::Fill);
+    // Direction first: the natural order and its flip, above a divider.
+    let mut directions = row![].spacing(4).width(Length::Fill);
+    for (flip, word) in [(false, "正向"), (true, "反向")] {
+        let active = reverse == flip;
+        let label = format!("{} {word}", sidebar::sort_glyph(current, flip));
+        directions = directions.push(
+            button(
+                text(label)
+                    .size(11)
+                    .color(if active { shell.text } else { shell.muted }),
+            )
+            .on_press(Message::SetSortReverse(flip))
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 5.0,
+                right: 4.0,
+                bottom: 5.0,
+                left: 4.0,
+            })
+            .style(move |_theme, status| {
+                let shell = ui().shell;
+                let background = match status {
+                    button::Status::Hovered => Some(shell.hover.into()),
+                    button::Status::Pressed => Some(shell.pressed.into()),
+                    _ if active => Some(shell.current.into()),
+                    _ => None,
+                };
+                button::Style {
+                    background,
+                    text_color: if active { shell.text } else { shell.muted },
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: Radius::from(6.0),
+                    },
+                    ..Default::default()
+                }
+            }),
+        );
+    }
+
+    let mut list = column![
+        container(directions).width(Length::Fill).padding(Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 4.0,
+            left: 0.0,
+        }),
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(|_| container::Style {
+                background: Some(ui().shell.subtle.into()),
+                ..Default::default()
+            }),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+
     for (mode, label) in modes {
         let active = mode == current;
         let row = row![
@@ -3063,6 +3131,17 @@ mod tests {
 
         let mut native_doc = Document::from_text(&source);
         let rendered = view::render::build(&mut native_doc, &theme, &view::render::NoImages);
+
+        assert_eq!(
+            projected.text().matches('\n').count(),
+            source.matches('\n').count(),
+            "the iced shell must keep one display line per source line"
+        );
+        assert_eq!(
+            rendered.lines.len(),
+            projected.text().split('\n').count(),
+            "the native shell must keep one display line per source line"
+        );
 
         let iced_line = |display: usize| projected.line(display).to_owned();
         let mut mismatches = Vec::new();

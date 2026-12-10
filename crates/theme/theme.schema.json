@@ -121,6 +121,7 @@
         "table_header_bg": { "$ref": "#/$defs/color" },
         "table_rule": { "$ref": "#/$defs/color" },
         "strike": { "$ref": "#/$defs/color" },
+        "highlight": { "$ref": "#/$defs/color" },
         "scroll_track": { "$ref": "#/$defs/color" },
         "scroll_thumb": { "$ref": "#/$defs/color" },
         "scroll_thumb_active": { "$ref": "#/$defs/color" }

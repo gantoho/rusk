@@ -117,14 +117,6 @@ pub struct Editor<'a> {
     pub palette: &'a Palette,
     pub content: Rect,
     pub editor: Rect,
-    /// The strip the shell reserves for its scrollbar, in DIPs.
-    ///
-    /// The iced widget lays block decorations (cards, quote bands, rules and
-    /// underlines) out across the full widget width, so they run *under* the
-    /// scrollbar; only the text column stops short of it. The native shell
-    /// reserves the gutter outside `content`, so block geometry has to add it
-    /// back or every card ends `gutter` DIPs short of the reference.
-    pub gutter: f32,
     /// Window Y of the first content row (already includes padding and scroll).
     pub top: f32,
     pub base: f32,
@@ -152,7 +144,6 @@ pub fn editor(input: Editor<'_>) -> Frame {
         palette,
         content,
         editor: view,
-        gutter,
         top,
         base,
         line_height,
@@ -177,13 +168,14 @@ pub fn editor(input: Editor<'_>) -> Frame {
             view,
             line_height,
             card_radius,
-            gutter,
             &mut *measure,
         ),
         hits: Hits::default(),
     };
 
     // A subtle tint behind the caret's own visual row, like the iced editor.
+    // Unlike the block decorations, it spans the whole editor row: it marks the
+    // active line rather than an object, so it runs past the prose column.
     if focus && selection.is_caret() && !lines.is_empty() {
         let head = selection.head;
         let index = line_index(lines, head);
@@ -226,7 +218,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
     }
     for row in &rows.rows {
         let line = &lines[row.line];
-        if line.runs.is_empty() {
+        if line.runs.is_empty() || (line.kind == Kind::ImageTag && line.image.is_some()) {
             continue;
         }
         let y = top + row.top + row.text_top;
@@ -253,6 +245,13 @@ pub fn editor(input: Editor<'_>) -> Frame {
             let run_bold =
                 bold || run.style.bold || matches!(run.tone, Tone::TableHeader { wide: false });
             let width = measure.width(text, size, run_bold, run.italic_face());
+            if mode == ViewMode::Projection && run.style.highlight && !in_card[row.line] {
+                frame.shapes.push(Shape::Fill {
+                    rect: Rect::new(x - 1.0, y + 1.0, width + 2.0, (line.text_h - 2.0).max(1.0)),
+                    radius: 2.0,
+                    color: palette.highlight,
+                });
+            }
             if (run.style.code || run.style.math) && !in_card[row.line] {
                 frame.shapes.push(Shape::Fill {
                     rect: Rect::new(x - 2.0, y + 1.0, width + 4.0, (line.text_h - 2.0).max(1.0)),
@@ -278,7 +277,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
             .take(last.min(lines.len().saturating_sub(1)) + 1)
             .skip(first)
         {
-            if line.text.is_empty() {
+            if line.text.is_empty() || (line.kind == Kind::ImageTag && line.image.is_some()) {
                 continue;
             }
             let a = start.max(line.start);
@@ -345,6 +344,9 @@ pub fn editor(input: Editor<'_>) -> Frame {
         let first = line_index(lines, selection.start());
         let last = line_index(lines, selection.end().saturating_sub(1));
         for (index, line) in lines.iter().enumerate().take(last + 1).skip(first) {
+            if line.kind == Kind::ImageTag && line.image.is_some() {
+                continue;
+            }
             let start = selection.start().max(line.start).min(line.end);
             let end = selection.end().min(line.end).max(start);
             if line.text.is_empty() {
@@ -402,7 +404,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
         }
     }
 
-    // Text rows, their underline rules and the extras painted on top.
+    // Text rows and the extras painted on top.
     for (row_index, row) in rows.rows.iter().enumerate() {
         let y = top + row.top;
         if y + row.height < view.y - 4.0 || y > view.bottom() + 4.0 {
@@ -413,15 +415,6 @@ pub fn editor(input: Editor<'_>) -> Frame {
             .spans
             .get(row.line)
             .is_some_and(|span| span.0 == row_index);
-        if first && let Some(level) = line.underline {
-            let mut color = palette.heading[(level.clamp(1, 6) as usize) - 1];
-            color.a *= 0.55;
-            frame.shapes.push(Shape::Fill {
-                rect: Rect::new(content.x - 8.0, y + 1.0, content.w + gutter + 16.0, 1.5),
-                radius: 0.0,
-                color,
-            });
-        }
         let (size, _, bold) = font_for(mode, line, content.w, base);
         let inset = crate::geometry::row_inset(measure, mode, line, row.indent, content.w, base);
         let base_color = if mode == ViewMode::Source {
@@ -429,6 +422,31 @@ pub fn editor(input: Editor<'_>) -> Frame {
         } else {
             line_color(palette, line.kind, line.kind.level())
         };
+        // An idle setext underline is a thin rule hugging the heading text
+        // above, the way the marks read once the line has become a heading.
+        if mode == ViewMode::Projection
+            && line.underline.is_some()
+            && line.text.is_empty()
+            && let Some(above) = row_index.checked_sub(1).map(|index| &rows.rows[index])
+            && above.line < row.line
+        {
+            let heading = &lines[above.line];
+            let level = line.underline.unwrap_or(1);
+            let (heading_size, _, heading_bold) = font_for(mode, heading, content.w, base);
+            let heading_inset =
+                crate::geometry::row_inset(measure, mode, heading, above.indent, content.w, base);
+            let width = measure
+                .width(heading.text.trim_end(), heading_size, heading_bold, false)
+                .min(content.w - heading_inset)
+                .max(1.0);
+            let mut color = palette.heading[(level.clamp(1, 6) as usize) - 1];
+            color.a *= 0.55;
+            frame.shapes.push(Shape::Fill {
+                rect: Rect::new(content.x + heading_inset, y + 1.5, width, 1.5),
+                radius: 0.0,
+                color,
+            });
+        }
         let ty = y + row.text_top;
         let (gy, gh) = crate::geometry::glyph_box(ty, line.text_h, size);
         // Body text is centred inside the line box, and the glyph box only
@@ -461,7 +479,24 @@ pub fn editor(input: Editor<'_>) -> Frame {
             gy += (symbol - mono).max(0.0);
         }
         let from = row.display.start.min(line.text.len());
-        let to = row.display.end.min(line.text.len());
+        // A rendered HTML image shows only its bitmap: the tag itself is the
+        // fallback caption and must stay hidden until it fails to load.
+        let to = if line.kind == Kind::ImageTag && line.image.is_some() {
+            from
+        } else {
+            row.display.end.min(line.text.len())
+        };
+        // An image caption sits centred under its bitmap, unless the item
+        // carries a bullet that must stay on the left margin.
+        let caption_shift = if mode == ViewMode::Projection
+            && line.kind == Kind::Image
+            && !line.runs.iter().any(|run| run.tone == Tone::Bullet)
+        {
+            let width = measure.width(&line.text[from..to], size, bold, false);
+            ((content.w - inset - width) * 0.5).max(0.0)
+        } else {
+            0.0
+        };
         // A table's columns sit on a character grid: each cell's text starts at
         // the slot its padding reserved, so a CJK glyph advancing a hair
         // narrower than two cells can never drift the column rules apart.
@@ -474,22 +509,31 @@ pub fn editor(input: Editor<'_>) -> Frame {
                     (cells, origin, cell)
                 });
         if mode == ViewMode::Source || line.runs.is_empty() {
-            frame.shapes.push(Shape::Text {
-                text: line.text[from..to].to_owned(),
-                rect: Rect::new(content.x + inset, gy, (content.w - inset).max(1.0), gh),
-                size,
-                bold,
-                italic: false,
-                face: Face::Mono,
-                color: base_color,
-            });
+            // An idle setext underline row holds no text: the rule above is the
+            // whole rendering, so nothing is drawn for the empty display.
+            if !(line.underline.is_some() && line.text.is_empty()) {
+                frame.shapes.push(Shape::Text {
+                    text: line.text[from..to].to_owned(),
+                    rect: Rect::new(
+                        content.x + inset + caption_shift,
+                        gy,
+                        (content.w - inset - caption_shift).max(1.0),
+                        gh,
+                    ),
+                    size,
+                    bold,
+                    italic: false,
+                    face: Face::Mono,
+                    color: base_color,
+                });
+            }
         } else {
             // Runs are drawn one `DrawText` call each, and the fallback faces
             // of a mixed row have a taller ascent than the mono face. The
             // reference engine shapes the row once, so its runs all sit on
             // the tallest run's baseline; move each one there.
             let mixed = !line.text.is_ascii();
-            let mut x = content.x + inset;
+            let mut x = content.x + inset + caption_shift;
             let mut cursor = from;
             let snap = |at: usize, x: &mut f32| {
                 if let Some((cells, origin, cell)) = &grid
@@ -626,13 +670,9 @@ pub fn editor(input: Editor<'_>) -> Frame {
                 } else {
                     0.0
                 };
-                // Tables may use the card's side padding, so their text may
-                // run past the prose column up to the editor's edge.
-                let right = if line.kind == Kind::Table {
-                    (view.right() - gutter).max(content.right())
-                } else {
-                    content.right()
-                };
+                // Every decoration and run stays inside the prose column; the
+                // heading accent is the only mark allowed to spill past it.
+                let right = content.right();
                 frame.shapes.push(Shape::Text {
                     text: text.to_owned(),
                     rect: Rect::new(x, gy + dy, (right - x).max(1.0), gh),
@@ -665,15 +705,16 @@ pub fn visuals_of(
     view: Rect,
     lh: f32,
     card_radius: f32,
-    gutter: f32,
     measure: &mut dyn TextMeasure,
 ) -> Vec<Shape> {
     let mut shapes = Vec::new();
     if visuals.is_empty() || lines.is_empty() {
         return shapes;
     }
-    let base_x = content.x - 12.0;
-    let base_w = (content.w + gutter + 24.0).max(0.0);
+    // Decorations live inside the prose column; only a heading's accent bar
+    // may spill past it.
+    let base_x = content.x;
+    let base_w = content.w.max(0.0);
     let row_top = |index: usize| top + rows.rows.get(index).map_or(0.0, |row| row.top);
     let row_bottom =
         |index: usize| row_top(index) + rows.rows.get(index).map_or(0.0, |row| row.height);
@@ -740,7 +781,8 @@ pub fn visuals_of(
                     continue;
                 }
                 // A table spans whole character cells, not the glyph advances,
-                // so its card has to reach the grid's last column.
+                // so its card has to reach the grid's last column. It still
+                // stops at the prose column's right edge.
                 let width = if line.kind == Kind::Table {
                     text_width(&line.text) as f32 * crate::geometry::cell_px(measure, line.size)
                 } else {
@@ -753,7 +795,7 @@ pub fn visuals_of(
                         line.size,
                     )
                 };
-                card_w = card_w.max(content.x + width + 12.0 - card_x);
+                card_w = card_w.max((content.x + width).min(content.right()) - card_x);
             }
         }
 
@@ -879,10 +921,17 @@ pub fn visuals_of(
                 }
             }
             VisualKind::Heading(level) => {
+                // The accent bar is the one decoration allowed to sit outside
+                // the prose column, flush with the margin.
                 let index = (level.saturating_sub(1) as usize).min(5);
                 let width = (5.0 - index as f32 * 0.6).max(2.0);
                 shapes.push(Shape::Fill {
-                    rect: Rect::new(card_x, y + 3.0, width, (height - 6.0).max(1.0)),
+                    rect: Rect::new(
+                        content.x - 12.0 + inset,
+                        y + 3.0,
+                        width,
+                        (height - 6.0).max(1.0),
+                    ),
                     radius: width * 0.5,
                     color: palette.heading[index],
                 });
@@ -899,25 +948,18 @@ pub fn visuals_of(
                 );
             }
             VisualKind::Image => {
-                fill_card(
-                    &mut shapes,
-                    card_x,
-                    y,
-                    card_w,
-                    height,
-                    palette.card_bg,
-                    palette,
-                );
+                // Pictures sit directly in the prose column: no card, just a
+                // centred bitmap with its caption row beneath.
                 let Some(preview) = lines[from].image.as_ref() else {
                     continue;
                 };
                 if preview.width <= 0.0 || preview.height <= 0.0 {
                     continue;
                 }
-                let area_x = card_x + 10.0;
-                let area_y = y + 10.0;
-                let area_w = (card_w - 20.0).max(1.0);
-                let area_h = (height - lh - 20.0).max(1.0);
+                let area_x = content.x;
+                let area_y = y;
+                let area_w = content.w.max(1.0);
+                let area_h = (height - lh).max(1.0);
                 if area_h <= 1.0 {
                     continue;
                 }
@@ -1088,14 +1130,10 @@ fn table_grid(
     let grid_top = y + 2.0;
     let grid_bottom = y + height - 2.0;
     // A wrapped row's separators may land outside the card; a rule floating in
-    // the page margin is worse than a clipped grid, so keep them inside.
-    let wrapped = (from..=last).any(|index| rows.of(index).len() > 1);
-    let left = card_x - 1.0;
-    let right = if wrapped {
-        content.right()
-    } else {
-        card_x + card_w + 1.0
-    };
+    // the page margin is worse than a clipped grid, so keep them inside the
+    // card, which itself stops at the prose column.
+    let left = card_x;
+    let right = (card_x + card_w).min(content.right());
     for (x, top, bottom) in segments {
         if x < left || x > right {
             continue;
@@ -1124,9 +1162,10 @@ fn line_extras(
     x0: f32,
 ) {
     if let Some(language) = &line.fence_lang {
-        // The badge sits at the card's top-left, in the blank fence row.
+        // The badge sits just inside the card's top-left, in the blank fence
+        // row. The card starts at the prose column's left edge.
         let inset = (line.quote_depth as f32 * 6.0).min(8.0);
-        let card_x = x0 - 12.0 + inset;
+        let card_x = x0 + inset;
         let label = language.as_str();
         let font_size = (line.size * 0.78).round();
         // The iced widget sizes the chip from the 0.62 em label estimate and
@@ -1241,6 +1280,7 @@ fn line_color(palette: &Palette, kind: Kind, level: Option<u8>) -> theme::Color 
         Kind::Rule => palette.rule,
         Kind::Table | Kind::List | Kind::Body => palette.text,
         Kind::Image => palette.image,
+        Kind::ImageTag => palette.text,
     }
 }
 
@@ -1270,8 +1310,8 @@ fn run_color(
         // colour; the superscript glyph already marks it.
         palette.link
     } else if !header && style.italic {
-        // Italic is marked with colour, not a slanted face: CJK faces rarely
-        // ship a true italic and the Windows fallback rescales the text.
+        // Slanted on the italic face and tinted so it stays visible next to
+        // upright prose.
         palette.emphasis
     } else if !header && style.bold {
         // A monospace face often lacks a real bold weight, so brighten it too.
@@ -1293,8 +1333,9 @@ fn code_color(palette: &Palette, tone: CodeTone) -> theme::Color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{NoImages, Wrap, build, rows};
+    use crate::render::{ImageSizing, NoImages, Wrap, build, rows};
     use core::Document;
+    use std::path::Path;
 
     /// A deterministic monospace stand-in; no font stack involved.
     struct Mono;
@@ -1354,7 +1395,6 @@ mod tests {
             palette: &palette,
             content: Rect::new(40.0, 80.0, 600.0, 900.0),
             editor: Rect::new(0.0, 60.0, 800.0, 940.0),
-            gutter: 14.0,
             top: 92.0,
             base: 15.0,
             line_height: 24.0,
@@ -1382,6 +1422,241 @@ mod tests {
         );
         assert!(!frame.hits.tasks.is_empty());
         assert!(!frame.hits.langs.is_empty());
+    }
+
+    /// Reports one fixed size for any path, so a real asset can supply the
+    /// preview without any decoder.
+    struct FixedImages;
+
+    impl ImageSizing for FixedImages {
+        fn size(&self, _path: &Path) -> Option<(u32, u32)> {
+            Some((600, 300))
+        }
+    }
+
+    fn image_frame(source: &str, images: &dyn ImageSizing) -> (Frame, crate::render::Rendered) {
+        frame_at(source, source.len(), images)
+    }
+
+    fn frame_at(
+        source: &str,
+        caret: usize,
+        images: &dyn ImageSizing,
+    ) -> (Frame, crate::render::Rendered) {
+        let mut doc = Document::from_text(source);
+        doc.set_selection(Selection::caret(caret));
+        let theme = theme::LoadedTheme::builtin().theme;
+        let rendered = build(&mut doc, &theme, images);
+        let rows = rows(
+            &rendered.lines,
+            Wrap {
+                cols: 60.0,
+                wide: 2.0,
+                table_cols: 0.0,
+            },
+        );
+        let palette = crate::palette::resolve(&theme);
+        let frame = editor(Editor {
+            lines: &rendered.lines,
+            rows: &rows,
+            visuals: &rendered.visuals,
+            card_fences: &rendered.card_fences,
+            palette: &palette,
+            content: Rect::new(40.0, 80.0, 600.0, 900.0),
+            editor: Rect::new(0.0, 60.0, 800.0, 940.0),
+            top: 92.0,
+            base: 15.0,
+            line_height: 24.0,
+            card_radius: 12.0,
+            mode: ViewMode::Projection,
+            selection: doc.selection(),
+            focus: true,
+            pointer: (0.0, 0.0),
+            matches: &[],
+            current_match: usize::MAX,
+            measure: &mut Mono,
+        });
+        (frame, rendered)
+    }
+
+    #[test]
+    fn a_live_html_image_hides_its_tag_and_a_dead_one_shows_it() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../samples/assets/cover.png"
+        );
+        let source = format!("<img src=\"{path}\" />\n");
+
+        let (frame, _) = image_frame(&source, &FixedImages);
+        assert!(frame.shapes.iter().any(|shape| matches!(
+            shape,
+            Shape::Image { path, .. } if path.to_string_lossy().contains("cover.png")
+        )));
+        assert!(
+            !frame.shapes.iter().any(|shape| matches!(
+                shape,
+                Shape::Text { text, .. } if text.contains("<img")
+            )),
+            "a rendered tag must not draw its own text"
+        );
+
+        let (frame, _) = image_frame(&source, &NoImages);
+        assert!(
+            frame.shapes.iter().any(|shape| matches!(
+                shape,
+                Shape::Text { text, .. } if text.contains("<img")
+            )),
+            "an unresolved tag falls back to its source text"
+        );
+    }
+
+    #[test]
+    fn a_highlight_span_paints_its_background_under_the_text() {
+        let source = "a ==b== c\n";
+        let (frame, rendered) = image_frame(source, &NoImages);
+        let palette = crate::palette::resolve(&theme::LoadedTheme::builtin().theme);
+        assert!(
+            rendered.lines[0].runs.iter().any(|run| run.style.highlight),
+            "the projected run carries the highlight style"
+        );
+        assert!(
+            frame.shapes.iter().any(
+                |shape| matches!(shape, Shape::Fill { color, .. } if *color == palette.highlight)
+            ),
+            "the highlight background is painted"
+        );
+    }
+
+    #[test]
+    fn a_setext_heading_draws_a_thin_rule_until_it_is_edited() {
+        let source = "Title\n=====\n\nbody\n";
+        let (idle, _) = image_frame(source, &NoImages);
+        let heading = idle
+            .shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Text { text, size, .. } if text == "Title" => Some(*size),
+                _ => None,
+            })
+            .expect("the heading text is painted");
+        assert!(heading > 15.0, "the heading keeps its face: {heading}");
+        // Idle, the marks are hidden and a thin rule hugs the heading text.
+        assert!(
+            !idle
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape, Shape::Text { text, .. } if text.contains('='))),
+            "no marks while idle"
+        );
+        let rule = idle
+            .shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Fill { rect, .. } if rect.h <= 2.0 && (10.0..600.0).contains(&rect.w) => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("a thin rule under the heading");
+        assert!(
+            rule.w < 600.0,
+            "the rule hugs the text instead of the column: {}",
+            rule.w
+        );
+
+        // While the block is edited the marks take over and the rule yields.
+        let (active, _) = frame_at(source, 2, &NoImages);
+        let marks = active
+            .shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Text { text, size, .. } if text == "=====" => Some(*size),
+                _ => None,
+            })
+            .expect("the underline marks are painted while edited");
+        assert!(marks < 15.0, "marks stay small: {marks}");
+        assert!(
+            !active.shapes.iter().any(
+                |shape| matches!(shape, Shape::Fill { rect, .. } if rect.h <= 2.0 && (10.0..600.0).contains(&rect.w))
+            ),
+            "the rule yields to the marks"
+        );
+    }
+
+    #[test]
+    fn an_image_is_centred_without_a_card_and_its_caption_follows() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../samples/assets/cover.png"
+        );
+        let source = format!("![cap]({path})\n");
+        let mut doc = Document::from_text(&source);
+        doc.set_selection(Selection::caret(source.len()));
+        let theme = theme::LoadedTheme::builtin().theme;
+        let rendered = build(&mut doc, &theme, &FixedImages);
+        let rows = rows(
+            &rendered.lines,
+            Wrap {
+                cols: 60.0,
+                wide: 2.0,
+                table_cols: 0.0,
+            },
+        );
+        let content = Rect::new(40.0, 80.0, 600.0, 900.0);
+        let palette = crate::palette::resolve(&theme);
+        let frame = editor(Editor {
+            lines: &rendered.lines,
+            rows: &rows,
+            visuals: &rendered.visuals,
+            card_fences: &rendered.card_fences,
+            palette: &palette,
+            content,
+            editor: Rect::new(0.0, 60.0, 800.0, 940.0),
+            top: 92.0,
+            base: 15.0,
+            line_height: 24.0,
+            card_radius: 12.0,
+            mode: ViewMode::Projection,
+            selection: doc.selection(),
+            focus: true,
+            pointer: (0.0, 0.0),
+            matches: &[],
+            current_match: usize::MAX,
+            measure: &mut Mono,
+        });
+        let (image, rect) = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Image { path, rect } => Some((path, rect)),
+                _ => None,
+            })
+            .expect("image shape");
+        assert!(image.exists());
+        assert!((rect.x + rect.w * 0.5 - (content.x + content.w * 0.5)).abs() < 1.0);
+        assert!(rect.w <= content.w + 0.5);
+        assert!(
+            !frame.shapes.iter().any(|shape| matches!(
+                shape,
+                Shape::Fill { rect, .. } if rect.w >= content.w && rect.h >= 72.0
+            )),
+            "the picture must not sit on a card fill: {:?}",
+            frame
+                .shapes
+                .iter()
+                .filter(|shape| matches!(shape, Shape::Fill { rect, .. } if rect.w >= content.w))
+                .collect::<Vec<_>>()
+        );
+
+        let caption = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Text { text, rect, .. } if text == "cap" => Some(rect),
+                _ => None,
+            })
+            .expect("caption text");
+        assert!((caption.x + 27.9 * 0.5 - (content.x + content.w * 0.5)).abs() < 1.0);
     }
 
     #[test]
@@ -1449,7 +1724,6 @@ mod tests {
             palette: &palette,
             content: Rect::new(0.0, 0.0, 600.0, 400.0),
             editor: Rect::new(0.0, 0.0, 800.0, 400.0),
-            gutter: 14.0,
             top: 0.0,
             base: 15.0,
             line_height: 24.0,

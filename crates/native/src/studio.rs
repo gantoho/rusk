@@ -854,7 +854,6 @@ impl Studio {
             palette: pal,
             content: view::paint::Rect::new(x, area.y, width, area.h),
             editor: view::paint::Rect::new(area.x, area.y, area.w, area.h),
-            gutter: 0.0,
             top: area.y + 12.0,
             base: theme.fonts.size,
             line_height: lh,
