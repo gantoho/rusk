@@ -216,13 +216,21 @@ fn fill_card(renderer: &mut Renderer, bounds: Rectangle, color: Color) {
 /// `selection: None` does not drop an existing cosmic-text selection, and a
 /// range selection would make every probe report the selection's own line.
 fn probe_line(engine: &mut TextEngine, position: Position) -> f32 {
+    probe_point(engine, position).y
+}
+
+/// Probe the caret point of a text position. Used to place decorations against
+/// the wrapped layout and to measure a line's painted width.
+fn probe_point(engine: &mut TextEngine, position: Position) -> Point {
     engine.move_to(Cursor {
         position,
         selection: None,
     });
     match engine.selection() {
-        editor::Selection::Caret(point) => point.y,
-        editor::Selection::Range(rectangles) => rectangles.first().map_or(0.0, |rect| rect.y),
+        editor::Selection::Caret(point) => point,
+        editor::Selection::Range(rectangles) => rectangles
+            .first()
+            .map_or(Point::ORIGIN, |rect| Point::new(rect.x, rect.y)),
     }
 }
 
@@ -1218,6 +1226,13 @@ enum Tone {
         /// dropped to keep the monospace grid aligned.
         wide: bool,
     },
+    /// The `" │ "` run between two table cells. It stays in the display text so
+    /// the caret maps back to the source, but paints nothing: the flat table
+    /// style has no vertical rules.
+    TableSeparator,
+    /// Inner padding at a table line's left edge. The caret snaps past it, so
+    /// it behaves like any other structural prefix.
+    TablePad,
     /// A fenced-code token class (comment, keyword, string, number).
     CodeComment,
     CodeKeyword,
@@ -2247,8 +2262,9 @@ fn text_width(text: &str) -> usize {
     text.chars().map(char_width).sum()
 }
 
-/// Render a table as a monospace grid: padded cells joined by `│`, with a
-/// `─┼─` rule under the header. One display line per source row.
+/// Render a table as a flat, borderless cell grid: padded cells joined by a
+/// `│` that paints nothing but keeps caret mapping, with the header band and
+/// underline drawn as block visuals. One display line per source row.
 fn table_lines(block: &Block, count: usize) -> Vec<Line> {
     let Some(table) = &block.table else {
         return vec![Line::default(); count];
@@ -2302,7 +2318,13 @@ fn table_lines(block: &Block, count: usize) -> Vec<Line> {
                             .get(index)
                             .map_or(prev_end, |cell| cell.range.start)
                             .max(prev_end);
-                        push_atomic(&mut line, " │ ", prev_end..next_start);
+                        line.pieces.push(Piece {
+                            display: " │ ".to_owned(),
+                            source: prev_end..next_start,
+                            style: syntax_style(),
+                            tone: Tone::TableSeparator,
+                            atomic: true,
+                        });
                     }
                     match data.cells.get(index) {
                         Some(cell) => {
@@ -2371,6 +2393,32 @@ fn table_lines(block: &Block, count: usize) -> Vec<Line> {
                         }
                     }
                 }
+                // Two cells of inner padding on both sides: the card spans the
+                // whole prose column, so without it the edge cells would touch
+                // the border. The leading pad is a structural prefix, which
+                // keeps a caret on the card's edge from parking before the
+                // first cell.
+                if let Some(first) = data.cells.first() {
+                    line.pieces.insert(
+                        0,
+                        Piece {
+                            display: "  ".to_owned(),
+                            source: first.range.start..first.range.start,
+                            style: syntax_style(),
+                            tone: Tone::TablePad,
+                            atomic: true,
+                        },
+                    );
+                }
+                if let Some(last) = data.cells.last() {
+                    line.pieces.push(Piece {
+                        display: "  ".to_owned(),
+                        source: last.range.end..last.range.end,
+                        style: InlineStyle::default(),
+                        tone: Tone::Plain,
+                        atomic: true,
+                    });
+                }
             }
         }
         lines.push(line);
@@ -2407,7 +2455,10 @@ fn append_line(
             display: start..end,
             source: piece.source.clone(),
             atomic: piece.atomic,
-            prefix: matches!(piece.tone, Tone::QuoteMark | Tone::Bullet | Tone::Task),
+            prefix: matches!(
+                piece.tone,
+                Tone::QuoteMark | Tone::Bullet | Tone::Task | Tone::TablePad
+            ),
             task: piece.tone == Tone::Task,
         });
     }
@@ -2554,6 +2605,14 @@ fn format_style(run: &Run) -> Format<Font> {
                 font: None,
             };
         }
+        // The pipe between table cells only exists for caret mapping; the flat
+        // style keeps its cell advance but paints no grid line.
+        Tone::TableSeparator => {
+            return Format {
+                color: Some(Color::TRANSPARENT),
+                font: None,
+            };
+        }
         Tone::Heading(level) => {
             let index = (level.saturating_sub(1) as usize).min(ui.heading.len() - 1);
             let mut font = ui.font;
@@ -2603,7 +2662,7 @@ fn format_style(run: &Run) -> Format<Font> {
                 font: None,
             };
         }
-        Tone::QuoteMark | Tone::TableHeader { .. } | Tone::Plain => {}
+        Tone::QuoteMark | Tone::TableHeader { .. } | Tone::TablePad | Tone::Plain => {}
     }
 
     if style.syntax {
@@ -3015,6 +3074,9 @@ struct State {
     content_px: f32,
     /// Block decorations, resolved against the wrapped layout.
     visuals: Vec<(BlockVisual, f32, f32)>,
+    /// Hairlines between a table's data rows: `(visual index, top)`. The header
+    /// keeps its band and underline instead of a row of its own.
+    table_rules: Vec<(usize, f32)>,
     /// Heading lines painted by the renderer at their own size:
     /// `(level, top, display line index, painted x scale)`. The scale is the
     /// heading size over the base size: the engine lays the line out at the
@@ -3085,6 +3147,7 @@ impl State {
             layout_height: 0.0,
             content_px: line_height_px(),
             visuals: Vec::new(),
+            table_rules: Vec::new(),
             headings: Vec::new(),
             strikes: Vec::new(),
             code_chips: Vec::new(),
@@ -3252,6 +3315,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
         let line_count = self.projected.line_starts.len();
         let mut visuals = Vec::with_capacity(self.projected.blocks.len());
         state.headings.clear();
+        state.table_rules.clear();
         for &(start, end, visual) in &self.projected.blocks {
             // The closing fence row of a code block is blank: its text is
             // hidden. Letting the card cover that whole row makes the block
@@ -3304,6 +3368,16 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                 height -= trim;
             }
             visuals.push((visual, top, height));
+
+            if visual == BlockVisual::Table {
+                // Hairlines between data rows. `start + 2` is the first data
+                // row, so separators begin at `start + 3` and never double the
+                // header underline that closes the band.
+                for line in (start + 3)..=end.min(line_count - 1) {
+                    let line_top = probe_line(&mut state.engine, Position { line, column: 0 });
+                    state.table_rules.push((visuals.len() - 1, line_top));
+                }
+            }
 
             // Remember where the renderer must paint a scaled heading line.
             if let BlockVisual::Heading(level) = visual {
@@ -3604,7 +3678,7 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
             // prose column; only a heading's accent bar may spill past it.
             let base_x = bounds.x + padding;
             let base_width = (bounds.width - 2.0 * padding - metrics.scrollbar_gutter).max(0.0);
-            for &(visual, top, height) in &state.visuals {
+            for (index, &(visual, top, height)) in state.visuals.iter().enumerate() {
                 let y = bounds.y + metrics.content_padding_top + top - scroll;
                 if height <= 0.0 || y + height < bounds.y || y > bounds.y + bounds.height {
                     continue;
@@ -3696,11 +3770,44 @@ impl<AppMessage> Widget<AppMessage, iced::Theme, Renderer> for Editor<'_, AppMes
                             },
                             ui.editor.table_header_bg,
                         );
+
+                        // Flat table style: no vertical grid. Data rows are
+                        // parted by hairlines, starting below the header band's
+                        // underline (`start + 3` is the second data row).
+                        for &(table, rule_top) in &state.table_rules {
+                            if table != index {
+                                continue;
+                            }
+                            let left = card.x + 1.0;
+                            let right = card.x + card.width - 1.0;
+                            if right <= left {
+                                continue;
+                            }
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(
+                                            left,
+                                            bounds.y + metrics.content_padding_top + rule_top
+                                                - scroll,
+                                        ),
+                                        Size::new(right - left, 1.0),
+                                    ),
+                                    ..renderer::Quad::default()
+                                },
+                                ui.editor.table_rule,
+                            );
+                        }
                     }
                     BlockVisual::TableRule => {
+                        // The underline closes the header band, which covers the
+                        // delimiter row: the rule sits on the band's bottom edge
+                        // so the header reads as one block.
+                        let left = card_x + 1.0;
+                        let right = card_x + card_width - 1.0;
                         let rule = Rectangle::new(
-                            Point::new(card_x + 14.0, y + height * 0.5 - 0.5),
-                            Size::new((card_width - 28.0).max(0.0), 1.0),
+                            Point::new(left, y + (height - 1.0).max(0.0)),
+                            Size::new((right - left).max(0.0), 1.0),
                         );
                         renderer.fill_quad(
                             renderer::Quad {
@@ -5982,7 +6089,7 @@ mod tests {
         let projection = Projected::new(source, &parsed, Selection::caret(source.len()));
         let text = projection.text();
         let row = text.lines().nth(2).unwrap_or_default();
-        assert_eq!(row, "a    │     b │   c   ", "alignment: {text:?}");
+        assert_eq!(row, "  a    │     b │   c     ", "alignment: {text:?}");
     }
 
     #[test]
@@ -6691,6 +6798,8 @@ mod tests {
             Tone::Bullet | Tone::Task => ("bullet".to_owned(), None),
             Tone::QuoteMark => ("quote-mark".to_owned(), None),
             Tone::TableHeader { wide } => (format!("table-header-{wide}"), None),
+            Tone::TableSeparator => ("table-separator".to_owned(), None),
+            Tone::TablePad => ("table-pad".to_owned(), None),
             Tone::CodeComment => ("plain".to_owned(), Some("comment")),
             Tone::CodeKeyword => ("plain".to_owned(), Some("keyword")),
             Tone::CodeString => ("plain".to_owned(), Some("string")),
@@ -6714,6 +6823,8 @@ mod tests {
             view::render::Tone::Bullet => "bullet".to_owned(),
             view::render::Tone::QuoteMark => "quote-mark".to_owned(),
             view::render::Tone::TableHeader { wide } => format!("table-header-{wide}"),
+            view::render::Tone::TableSeparator => "table-separator".to_owned(),
+            view::render::Tone::TablePad => "table-pad".to_owned(),
         };
         (tone, code)
     }

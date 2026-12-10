@@ -6,10 +6,10 @@ fill (40,317,600,63.2) r=8 #212121ff
 stroke (40,317,600,63.2) r=8 w=1 #2e2e2eff
 fill (40,417,600,75) r=8 #212121ff
 stroke (40,417,600,75) r=8 w=1 #2e2e2eff
-fill (41,418,598,48) r=7 #232323ff
-fill (41,458,598,8) r=0 #232323ff
-fill (63,419,1,71) r=0 #2f2f2fff
-fill (54,454,572,1) r=0 #2f2f2fff
+fill (41,418,598,23) r=7 #232323ff
+fill (41,433,598,8) r=0 #232323ff
+fill (41,467,598,1) r=0 #2f2f2fff
+fill (41,442,598,1) r=0 #2f2f2fff
 fill (0,92,800,25) r=0 #4766f014
 fill (251.9,143,41.2,23) r=3 #ffffff10
 text (40,92,66.2,25.9) size=20.7 bold=true italic=false face=mono #f5f5f5ff "Title"
@@ -41,11 +41,16 @@ text (49.3,342,20.6,25) size=15 bold=false italic=false face=mono #92b4ffff "fn"
 text (67.9,342,572.1,25) size=15 bold=false italic=false face=mono #e9e9e9ff " main() {}"
 text (40,367,600,25) size=15 bold=false italic=false face=mono #e9e9e9ff ""
 text (40,392,600,25) size=15 bold=false italic=false face=mono #e9e9e9ff ""
-text (40,417,11.3,25) size=15 bold=true italic=false face=mono #e9e9e9ff "a"
-text (77.2,417,11.3,25) size=15 bold=true italic=false face=mono #e9e9e9ff "b"
-text (40,442,600,25) size=15 bold=false italic=false face=mono #e9e9e9ff ""
-text (40,467,11.3,25) size=15 bold=false italic=false face=mono #e9e9e9ff "1"
-text (77.2,467,562.8,25) size=15 bold=false italic=false face=mono #e9e9e9ff "2"
+text (40,417,20.6,25) size=15 bold=false italic=false face=mono #7c7c7cff "  "
+text (58.6,417,11.3,25) size=15 bold=true italic=false face=mono #e9e9e9ff "a"
+text (95.8,417,11.3,25) size=15 bold=true italic=false face=mono #e9e9e9ff "b"
+text (105.1,417,534.9,25) size=15 bold=false italic=false face=mono #e9e9e9ff "  "
+text (40,442,20.6,25) size=15 bold=false italic=false face=mono #7c7c7cff "  "
+text (58.6,442,11.3,25) size=15 bold=false italic=false face=mono #e9e9e9ff "1"
+text (95.8,442,544.2,25) size=15 bold=false italic=false face=mono #e9e9e9ff "2  "
+text (40,467,20.6,25) size=15 bold=false italic=false face=mono #7c7c7cff "  "
+text (58.6,467,11.3,25) size=15 bold=false italic=false face=mono #e9e9e9ff "3"
+text (95.8,467,544.2,25) size=15 bold=false italic=false face=mono #e9e9e9ff "4  "
 text (40,492,600,25) size=15 bold=false italic=false face=mono #e9e9e9ff ""
 hits:
 task (40,242,24.3,25) @89

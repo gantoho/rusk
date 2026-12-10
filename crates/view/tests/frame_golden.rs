@@ -16,7 +16,7 @@ use view::render::{NoImages, Wrap, build, rows};
 
 const SOURCE: &str = "# Title\n\nA paragraph with **bold**, `code` and a [link](https://example.com).\n\n\
 > quoted\n\n- [x] done\n- [ ] todo\n\n```rust\nfn main() {}\n```\n\n\
-| a | b |\n|---|---|\n| 1 | 2 |\n";
+| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
 
 /// A deterministic monospace stand-in; no font stack involved.
 struct Mono;

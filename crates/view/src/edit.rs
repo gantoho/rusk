@@ -285,6 +285,12 @@ fn horizontal(lines: &[Line], head: usize, right: bool) -> Option<usize> {
                 };
                 line = lines.get(index)?;
                 display = if right { 0 } else { line.text.len() };
+                // A zero-height row (a table's delimiter line) holds no
+                // visible text: crossing it must not park the caret on the
+                // card's edge, so keep walking to the next visible line.
+                if line.text_h <= 0.0 {
+                    continue;
+                }
                 let target = line.display_to_source(display);
                 if target != head {
                     return Some(target);
@@ -333,11 +339,19 @@ fn vertical_by(
     let display = line.source_to_display(head);
     let row_index = rows.row_of(index, display);
     let last = rows.rows.len().checked_sub(1)?;
-    let target_index = if down {
-        (row_index + count).min(last)
+    // A table's delimiter row collapses to zero height and draws nothing, so
+    // the caret cannot park on it: step over such rows and stop on the
+    // `count`-th visible one. Running short clamps to the last visible row in
+    // that direction, like the old row arithmetic did.
+    let visible = |at: usize| rows.rows.get(at).is_some_and(|row| row.height > 0.0);
+    let candidates: Vec<usize> = if down {
+        (row_index + 1..=last).filter(|&at| visible(at)).collect()
     } else {
-        row_index.saturating_sub(count)
+        (0..row_index).rev().filter(|&at| visible(at)).collect()
     };
+    let target_index = *candidates
+        .get(count.saturating_sub(1))
+        .or_else(|| candidates.last())?;
     if target_index == row_index {
         return None;
     }
@@ -397,6 +411,36 @@ mod tests {
         let (mut doc, lines, table) = doc_with("alpha beta gamma delta epsilon", 26);
         let changed = move_caret(&mut doc, &lines, &table, Motion::LineUp, false);
         assert!(changed || doc.selection().head == 26);
+    }
+
+    #[test]
+    fn motion_skips_a_tables_collapsed_delimiter_row() {
+        // The delimiter row collapses to zero height and draws nothing, so the
+        // caret must step over it instead of parking on the card's edge.
+        let text = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let (mut doc, lines, table) = doc_with(text, 7);
+        assert!(move_caret(
+            &mut doc,
+            &lines,
+            &table,
+            Motion::LineDown,
+            false
+        ));
+        assert_eq!(doc.selection().head, 27, "down lands in the first data row");
+        assert!(move_caret(&mut doc, &lines, &table, Motion::LineUp, false));
+        assert_eq!(doc.selection().head, 7, "up lands in the header row");
+        assert!(move_caret(
+            &mut doc,
+            &lines,
+            &table,
+            Motion::CharRight,
+            false
+        ));
+        assert_eq!(
+            doc.selection().head,
+            22,
+            "a step right crosses the delimiter row"
+        );
     }
 
     #[test]

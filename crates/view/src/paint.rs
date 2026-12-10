@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use core::markdown::InlineStyle;
 use core::{Selection, ViewMode};
 
-use crate::geometry::{Face, TextMeasure, face_for, font_for, line_x, row_x};
+use crate::geometry::{Face, TextMeasure, face_for, font_for, row_x};
 use crate::palette::Palette;
 use crate::render::{
     CodeTone, Kind, Line, Rows, Tone, Visual, VisualKind, line_index, table_cell_starts, text_width,
@@ -168,7 +168,6 @@ pub fn editor(input: Editor<'_>) -> Frame {
             view,
             line_height,
             card_radius,
-            &mut *measure,
         ),
         hits: Hits::default(),
     };
@@ -509,9 +508,10 @@ pub fn editor(input: Editor<'_>) -> Frame {
                     (cells, origin, cell)
                 });
         if mode == ViewMode::Source || line.runs.is_empty() {
-            // An idle setext underline row holds no text: the rule above is the
-            // whole rendering, so nothing is drawn for the empty display.
-            if !(line.underline.is_some() && line.text.is_empty()) {
+            // An idle setext underline row and a table's delimiter row hold no
+            // text: their rules are the whole rendering, so nothing is drawn
+            // for the empty display.
+            if !(line.text.is_empty() && (line.underline.is_some() || line.kind == Kind::Table)) {
                 frame.shapes.push(Shape::Text {
                     text: line.text[from..to].to_owned(),
                     rect: Rect::new(
@@ -589,9 +589,10 @@ pub fn editor(input: Editor<'_>) -> Frame {
                 };
                 let run_gy = gy + dy;
                 let width = measure.width_face(text, size, run_bold, italic, face);
-                // Table column separators are vector rules (`table_grid`); the
-                // glyphs remain in the display text only for caret mapping.
-                if line.kind == Kind::Table && run.style.syntax && text.contains('│') {
+                // Table column separators stay in the display text only for caret
+                // mapping: the flat table style draws no grid, so the glyphs and
+                // their cell advance are skipped.
+                if run.tone == Tone::TableSeparator {
                     x += width;
                     cursor = run_end;
                     continue;
@@ -691,7 +692,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
     frame
 }
 
-/// Block decorations: code cards, quote bands, table grids, rules and images.
+/// Block decorations: code cards, quote bands, table cards, rules and images.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn visuals_of(
@@ -705,7 +706,6 @@ pub fn visuals_of(
     view: Rect,
     lh: f32,
     card_radius: f32,
-    measure: &mut dyn TextMeasure,
 ) -> Vec<Shape> {
     let mut shapes = Vec::new();
     if visuals.is_empty() || lines.is_empty() {
@@ -771,33 +771,7 @@ pub fn visuals_of(
         };
         let inset = (quote_depth as f32 * 6.0).min(8.0);
         let card_x = base_x + inset;
-        let mut card_w = (base_w - inset).max(0.0);
-        if visual.kind == VisualKind::Table && (from..=to).all(|index| rows.of(index).len() <= 1) {
-            // An unwrapped table may spend the card's side padding instead of
-            // wrapping; widen the card so the rules and header band follow the
-            // text out to its real end.
-            for line in lines.iter().take(to + 1).skip(from) {
-                if line.text.is_empty() {
-                    continue;
-                }
-                // A table spans whole character cells, not the glyph advances,
-                // so its card has to reach the grid's last column. It still
-                // stops at the prose column's right edge.
-                let width = if line.kind == Kind::Table {
-                    text_width(&line.text) as f32 * crate::geometry::cell_px(measure, line.size)
-                } else {
-                    line_x(
-                        measure,
-                        ViewMode::Projection,
-                        line,
-                        line.text.len(),
-                        content.w,
-                        line.size,
-                    )
-                };
-                card_w = card_w.max((content.x + width).min(content.right()) - card_x);
-            }
-        }
+        let card_w = (base_w - inset).max(0.0);
 
         match visual.kind {
             VisualKind::Code => {
@@ -839,12 +813,10 @@ pub fn visuals_of(
                     palette,
                 );
 
-                // The band also covers the delimiter row below the header: that
-                // row has to keep a display line of its own (one line per source
-                // line), so without it the table shows a blank strip between the
-                // header and the first row. The iced widget caps the band at two
-                // rows, which is what a single-row header plus its delimiter is.
-                let band = (height - 2.0).min(lh * 2.0).clamp(0.0, height);
+                // The band covers exactly the header row. The delimiter row
+                // below it collapses to nothing, so the header sits on the
+                // first data row instead of over a blank strip.
+                let band = (line_bottom(from) - y - 2.0).clamp(0.0, height);
                 if band > 0.0 {
                     shapes.push(Shape::Fill {
                         rect: Rect::new(card_x + 1.0, y + 1.0, (card_w - 2.0).max(0.0), band),
@@ -867,37 +839,44 @@ pub fn visuals_of(
                     }
                 }
 
-                // The `│` runs stay in the display text so the caret maps back
-                // to the source, but they are drawn as vector rules instead:
-                // glyph ink drifts with the fallback faces and stops short of
-                // the row box, while these lines span the card and share one x.
-                table_grid(
-                    &mut shapes,
-                    measure,
-                    lines,
-                    rows,
-                    palette,
-                    content,
-                    from,
-                    to,
-                    card_x,
-                    card_w,
-                    y,
-                    height,
-                    top,
-                );
+                // Flat table style: no vertical grid. The `│` runs stay in the
+                // display text so the caret maps back to the source, but they
+                // paint nothing; the header band and its underline carry the
+                // structure instead. Data rows are parted by hairlines, which
+                // start below the header underline (`from + 2` is the first
+                // data row).
+                for line in (from + 3)..=to {
+                    let Some((first, _)) = rows.spans.get(line).copied() else {
+                        continue;
+                    };
+                    let Some(row) = rows.rows.get(first) else {
+                        continue;
+                    };
+                    let left = card_x + 1.0;
+                    let right = (card_x + card_w - 1.0).min(content.right());
+                    if right <= left {
+                        continue;
+                    }
+                    shapes.push(Shape::Fill {
+                        rect: Rect::new(left, top + row.top, right - left, 1.0),
+                        radius: 0.0,
+                        color: palette.table_rule,
+                    });
+                }
             }
             VisualKind::TableRule => {
-                shapes.push(Shape::Fill {
-                    rect: Rect::new(
-                        card_x + 14.0,
-                        y + height * 0.5 - 0.5,
-                        (card_w - 28.0).max(0.0),
-                        1.0,
-                    ),
-                    radius: 0.0,
-                    color: palette.table_rule,
-                });
+                // The underline closes the header band: the delimiter row
+                // collapses to nothing, so the rule sits on the header's
+                // bottom edge and the first data row starts right below it.
+                let left = card_x + 1.0;
+                let right = (card_x + card_w - 1.0).min(content.right());
+                if right > left {
+                    shapes.push(Shape::Fill {
+                        rect: Rect::new(left, y, right - left, 1.0),
+                        radius: 0.0,
+                        color: palette.table_rule,
+                    });
+                }
             }
             VisualKind::Quote(depth) => {
                 // The iced widget rounds the band with half the card radius,
@@ -986,169 +965,6 @@ pub fn visuals_of(
         }
     }
     shapes
-}
-
-/// Draw a table's column and body-row rules as vector lines.
-///
-/// The separator runs stay in the display text so the caret maps back to the
-/// source, but their glyphs are skipped. A column keeps one continuous line
-/// while every visual row puts its separator at the same x; when a wrapped row
-/// lands the separator elsewhere, the rule steps to that row's x instead of
-/// cutting through the shifted text.
-#[allow(clippy::too_many_arguments)]
-fn table_grid(
-    shapes: &mut Vec<Shape>,
-    measure: &mut dyn TextMeasure,
-    lines: &[Line],
-    rows: &Rows,
-    palette: &Palette,
-    content: Rect,
-    from: usize,
-    to: usize,
-    card_x: f32,
-    card_w: f32,
-    y: f32,
-    height: f32,
-    top: f32,
-) {
-    let last = to.min(lines.len().saturating_sub(1));
-    if from > last {
-        return;
-    }
-    // One open rule per column. Rows arrive in order, so an unchanged x
-    // extends the rule downwards. A few DIP of drift (CJK headers advance a
-    // hair narrower than the mono cells the padding used) averages out into one
-    // straight line; a real jump — a wrapped row putting the separator in a new
-    // place — closes the rule and starts a step at that row.
-    const MERGE: f32 = 4.0;
-    #[derive(Clone)]
-    struct Rule {
-        x: f32,
-        top: f32,
-        bottom: f32,
-        weight: f32,
-    }
-    let mut open: Vec<Option<Rule>> = Vec::new();
-    let mut segments: Vec<(f32, f32, f32)> = Vec::new();
-    for row in &rows.rows {
-        if row.line < from || row.line > last {
-            continue;
-        }
-        let line = &lines[row.line];
-        if line.kind != Kind::Table {
-            continue;
-        }
-        let row_top = top + row.top;
-        let row_bottom = row_top + row.height;
-        if line.text.is_empty() {
-            // The delimiter row has no separators of its own, but the rules
-            // must run straight through it.
-            for rule in open.iter_mut().flatten() {
-                rule.bottom = row_bottom;
-            }
-            continue;
-        }
-        // Number the separators across the whole display line: a wrapped row
-        // only holds a later slice of them, so a per-row counter would fold
-        // several columns into one.
-        let inset = crate::geometry::row_inset(
-            measure,
-            ViewMode::Projection,
-            line,
-            row.indent,
-            content.w,
-            line.size,
-        );
-        let mut present: Vec<(usize, f32)> = Vec::new();
-        let mut column = 0usize;
-        // The separator run is `" │ "`: its rule sits one and a half cells into
-        // the run. Anchoring to the *grid* start of the next cell instead of
-        // measuring back from the previous cell's text keeps every row on one
-        // straight line even when a CJK glyph advances narrower than its cells.
-        let cell = crate::geometry::cell_px(measure, line.size);
-        for run in &line.runs {
-            let text = &line.text[run.start..run.end];
-            if !(run.style.syntax && text.contains('│')) {
-                continue;
-            }
-            let index = column;
-            column += 1;
-            if run.start < row.display.start || run.end > row.display.end {
-                continue;
-            }
-            let end = row_x(
-                measure,
-                ViewMode::Projection,
-                line,
-                row.display.start,
-                run.end,
-                content.w,
-                line.size,
-            );
-            present.push((index, (content.x + inset + end - cell * 1.5).floor()));
-        }
-        if open.len() < column {
-            open.resize(column, None);
-        }
-        // Columns missing from this row let their rule run on through it.
-        for (index, rule) in open.iter_mut().enumerate() {
-            if rule.is_none() || present.iter().any(|(present, _)| *present == index) {
-                continue;
-            }
-            if let Some(rule) = rule {
-                rule.bottom = row_bottom;
-            }
-        }
-        for (index, x) in present {
-            let aligned = matches!(&open[index], Some(rule) if (rule.x - x).abs() <= MERGE);
-            if aligned {
-                if let Some(rule) = &mut open[index] {
-                    rule.x = (rule.x * rule.weight + x) / (rule.weight + 1.0);
-                    rule.weight += 1.0;
-                    rule.bottom = row_bottom;
-                }
-            } else {
-                if let Some(rule) = open[index].take() {
-                    segments.push((rule.x, rule.top, rule.bottom));
-                }
-                open[index] = Some(Rule {
-                    x,
-                    top: row_top,
-                    bottom: row_bottom,
-                    weight: 1.0,
-                });
-            }
-        }
-    }
-    segments.extend(
-        open.into_iter()
-            .flatten()
-            .map(|rule| (rule.x, rule.top, rule.bottom)),
-    );
-
-    let rule = palette.table_rule;
-    let grid_top = y + 2.0;
-    let grid_bottom = y + height - 2.0;
-    // A wrapped row's separators may land outside the card; a rule floating in
-    // the page margin is worse than a clipped grid, so keep them inside the
-    // card, which itself stops at the prose column.
-    let left = card_x;
-    let right = (card_x + card_w).min(content.right());
-    for (x, top, bottom) in segments {
-        if x < left || x > right {
-            continue;
-        }
-        let top = top.max(grid_top);
-        let bottom = bottom.min(grid_bottom);
-        if bottom - top < 1.0 {
-            continue;
-        }
-        shapes.push(Shape::Fill {
-            rect: Rect::new(x, top, 1.0, bottom - top),
-            radius: 0.0,
-            color: rule,
-        });
-    }
 }
 
 /// The fence-language badge that sits on top of text, plus the task checkbox's

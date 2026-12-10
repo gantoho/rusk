@@ -60,6 +60,13 @@ pub enum Tone {
     TableHeader {
         wide: bool,
     },
+    /// The `" │ "` run between two table cells. It stays in the display text so
+    /// the caret maps back to the source, but paints nothing: the flat table
+    /// style has no vertical rules.
+    TableSeparator,
+    /// Inner padding at a table line's left edge. The caret snaps past it, so
+    /// it behaves like any other structural prefix.
+    TablePad,
     /// The structural placeholder for a quote-only line.
     QuoteMark,
 }
@@ -2075,6 +2082,16 @@ fn meta(
             }
             underline = Some(*level);
         }
+
+        // The delimiter row is the table's own rule, not content: collapse it
+        // so the header sits directly on the first data row. The row still
+        // exists for the caret (one display line per source line).
+        if matches!(block.kind, BlockKind::Table)
+            && !raw
+            && line == line_of(starts, block.range.start) + 1
+        {
+            text_h = 0.0;
+        }
     }
 
     // A picture sits above its caption row, like the iced editor: the source
@@ -3164,7 +3181,9 @@ pub(crate) fn table_cell_starts(line: &Line) -> Vec<usize> {
     starts
 }
 
-/// Render a table as a monospace grid, one display line per source row.
+/// Render a table as a flat, borderless cell grid: the `│` runs stay in the
+/// display text for caret mapping but paint nothing. One display line per
+/// source row.
 fn table_lines(block: &Block, count: usize) -> Vec<DisplayLine> {
     let Some(table) = &block.table else {
         return vec![DisplayLine::default(); count];
@@ -3206,7 +3225,16 @@ fn table_lines(block: &Block, count: usize) -> Vec<DisplayLine> {
                             .get(index)
                             .map_or(prev_end, |cell| cell.range.start)
                             .max(prev_end);
-                        push_atomic(&mut line, " │ ", prev_end..next_start);
+                        line.pieces.push(Piece {
+                            display: " │ ".to_owned(),
+                            source: prev_end..next_start,
+                            style: syntax_style(),
+                            tone: Tone::TableSeparator,
+                            atomic: true,
+                            prefix: false,
+                            echo_tail: false,
+                            code: None,
+                        });
                     }
                     match data.cells.get(index) {
                         Some(cell) => {
@@ -3286,27 +3314,43 @@ fn table_lines(block: &Block, count: usize) -> Vec<DisplayLine> {
                         }
                     }
                 }
+                // Two cells of inner padding on both sides: the card spans the
+                // whole prose column, so without it the edge cells would touch
+                // the border. The leading pad is a structural prefix, which
+                // keeps a caret on the card's edge from parking before the
+                // first cell.
+                if let Some(first) = data.cells.first() {
+                    line.pieces.insert(
+                        0,
+                        Piece {
+                            display: "  ".to_owned(),
+                            source: first.range.start..first.range.start,
+                            style: syntax_style(),
+                            tone: Tone::TablePad,
+                            atomic: true,
+                            prefix: true,
+                            echo_tail: false,
+                            code: None,
+                        },
+                    );
+                }
+                if let Some(last) = data.cells.last() {
+                    line.pieces.push(Piece {
+                        display: "  ".to_owned(),
+                        source: last.range.end..last.range.end,
+                        style: InlineStyle::default(),
+                        tone: Tone::Plain,
+                        atomic: true,
+                        prefix: false,
+                        echo_tail: false,
+                        code: None,
+                    });
+                }
             }
         }
         lines.push(line);
     }
     lines
-}
-
-fn push_atomic(line: &mut DisplayLine, text: &str, source: Range<usize>) {
-    if text.is_empty() {
-        return;
-    }
-    line.pieces.push(Piece {
-        display: text.to_owned(),
-        source,
-        style: syntax_style(),
-        tone: Tone::Plain,
-        atomic: true,
-        prefix: false,
-        echo_tail: false,
-        code: None,
-    });
 }
 
 /// Append a run of invisible table padding: breakable filler rather than an
@@ -4145,17 +4189,21 @@ mod tests {
         let source = "| a | b |\n| --- | --- |\n| 1 | 2 |";
         let rendered = rendered_at(source, source.len());
         let lines = &rendered.lines;
-        assert_eq!(lines[0].text, "a │ b");
+        // Two cells of inner padding sit on each side of every row, and the
+        // delimiter row collapses to nothing so the header sits on the first
+        // data row.
+        assert_eq!(lines[0].text, "  a │ b  ");
         assert!(rendered.visuals.iter().any(|v| v.kind == VisualKind::Table));
         assert_eq!(lines[1].text, "");
-        assert_eq!(lines[2].text, "1 │ 2");
+        assert_eq!(lines[1].text_h, 0.0);
+        assert_eq!(lines[2].text, "  1 │ 2  ");
         // The header face comes from the tone (paint and geometry treat a
         // non-wide TableHeader as bold); the style bits stay as parsed, which is
         // what keeps a bold span inside a wide header from drifting the grid.
         let header = lines[0]
             .runs
             .iter()
-            .find(|run| run.start == 0 && run.end == 1)
+            .find(|run| &lines[0].text[run.start..run.end] == "a")
             .expect("header run");
         assert!(matches!(header.tone, Tone::TableHeader { wide: false }));
         assert!(!header.style.bold);
