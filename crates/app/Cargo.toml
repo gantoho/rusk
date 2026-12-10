@@ -32,3 +32,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# The parity test compares both shells' projections of the same document.
+view = { path = "../view" }

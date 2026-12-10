@@ -22,7 +22,11 @@ use core::markdown::{
 };
 use core::nodes::{EchoStrategy, line_of, line_starts, segment};
 use core::projection::project;
+use core::structure::indent_transaction;
+use core::text::{line_range, word_range};
 use core::{Document, Edit, EditKind, Selection, Transaction};
+
+pub(crate) use core::edit::{Inline, inline_transaction};
 use iced::advanced::clipboard::Kind as ClipboardKind;
 use iced::advanced::image::{Handle as ImageHandle, Image as IcedImage, Renderer as _};
 use iced::advanced::input_method::{self, InputMethod, Purpose};
@@ -801,6 +805,13 @@ impl Projected {
             .get(start..end)
             .unwrap_or("")
             .trim_end_matches('\n')
+    }
+
+    /// The display line showing `source_line`, for the cross-shell parity test.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn display_line_of(&self, source_line: usize) -> Option<usize> {
+        self.line_map.get(source_line).copied()
     }
 
     /// Whether the code card spanning these display lines shows no language
@@ -4532,226 +4543,6 @@ impl<AppMessage> Editor<'_, AppMessage> {
 /// How long a second press on the same spot still counts as a double click.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 
-/// The word around `at`, for a double click. Letters, digits, underscores and
-/// non-ASCII word characters form a word; a press on a separator run selects
-/// that run instead of leaving a collapsed caret.
-fn word_range(text: &str, at: usize) -> Range<usize> {
-    let at = at.min(text.len());
-    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-
-    let mut start = at;
-    for (index, ch) in text[..at].char_indices().rev() {
-        if !is_word(ch) {
-            break;
-        }
-        start = index;
-    }
-    let mut end = at;
-    for (offset, ch) in text[at..].char_indices() {
-        if !is_word(ch) {
-            break;
-        }
-        end = at + offset + ch.len_utf8();
-    }
-
-    if start == end {
-        for (offset, ch) in text[at..].char_indices() {
-            if is_word(ch) || ch == '\n' {
-                break;
-            }
-            end = at + offset + ch.len_utf8();
-        }
-        for (index, ch) in text[..at].char_indices().rev() {
-            if is_word(ch) || ch == '\n' {
-                break;
-            }
-            start = index;
-        }
-    }
-
-    start..end
-}
-
-/// The whole line around `at`, for a triple click. The newline stays out, so
-/// typing over the selection cannot merge two lines.
-fn line_range(text: &str, at: usize) -> Range<usize> {
-    let at = at.min(text.len());
-    let start = text[..at].rfind('\n').map_or(0, |index| index + 1);
-    let end = text[at..]
-        .find('\n')
-        .map_or(text.len(), |offset| at + offset);
-    start..end
-}
-
-/// The two-space unit a Tab inserts. Nesting under a list marker needs no
-/// more than this in CommonMark, and the source stays free of tab characters.
-const INDENT: &str = "  ";
-
-/// An inline wrapper a shortcut can toggle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Inline {
-    Bold,
-    Italic,
-    Link,
-}
-
-/// The edit that indents or outdents every line the selection touches.
-///
-/// A caret indents the line it sits on. When a range ends exactly at the start
-/// of the following line, that line is left alone: it is not part of what the
-/// user selected.
-fn indent_transaction(text: &str, selection: Selection, outdent: bool) -> Option<Transaction> {
-    if text.is_empty() {
-        return None;
-    }
-
-    let range = selection.range();
-    let first = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
-    let last =
-        if !selection.is_caret() && range.end > first && text.as_bytes()[range.end - 1] == b'\n' {
-            range.end - 1
-        } else {
-            range.end
-        };
-
-    let mut edits = Vec::new();
-    let mut line = first;
-    loop {
-        if outdent {
-            let rest = &text[line..];
-            let spaces = rest
-                .bytes()
-                .take_while(|byte| *byte == b' ')
-                .count()
-                .min(INDENT.len());
-            let removed = if spaces > 0 {
-                spaces
-            } else if rest.starts_with('\t') {
-                1
-            } else {
-                0
-            };
-            if removed > 0 {
-                edits.push(Edit::delete(line..line + removed));
-            }
-        } else {
-            edits.push(Edit::insert(line, INDENT));
-        }
-
-        match text[line..].find('\n') {
-            Some(offset) => {
-                let next = line + offset + 1;
-                if next > last || next >= text.len() {
-                    break;
-                }
-                line = next;
-            }
-            None => break,
-        }
-    }
-
-    if edits.is_empty() {
-        return None;
-    }
-
-    let selection_after = Selection::new(
-        shifted_position(&edits, selection.anchor),
-        shifted_position(&edits, selection.head),
-    );
-    Some(Transaction::new(edits, selection_after, EditKind::Format))
-}
-
-/// The edit that wraps the selection in an inline marker, or unwraps it when
-/// the markers are already there.
-pub(crate) fn inline_transaction(
-    text: &str,
-    selection: Selection,
-    kind: Inline,
-) -> Option<Transaction> {
-    let range = selection.range();
-
-    if matches!(kind, Inline::Link) {
-        if selection.is_caret() {
-            let at = selection.head;
-            return Some(Transaction::new(
-                vec![Edit::insert(at, "[]()")],
-                Selection::caret(at + 1),
-                EditKind::Format,
-            ));
-        }
-        let edits = vec![
-            Edit::insert(range.start, "["),
-            Edit::insert(range.end, "]()"),
-        ];
-        let selection_after = if selection.anchor <= selection.head {
-            Selection::new(range.start + 1, range.end + 1)
-        } else {
-            Selection::new(range.end + 1, range.start + 1)
-        };
-        return Some(Transaction::new(edits, selection_after, EditKind::Format));
-    }
-
-    let marker = if matches!(kind, Inline::Bold) {
-        "**"
-    } else {
-        "*"
-    };
-    // `**bold**` ends and starts with a single `*` too, so italic must not
-    // read a bold span as already wrapped.
-    let doubled = text[..range.start].ends_with("**") || text[range.end..].starts_with("**");
-    let wrapped = !selection.is_caret()
-        && text[..range.start].ends_with(marker)
-        && text[range.end..].starts_with(marker)
-        && !(matches!(kind, Inline::Italic) && doubled);
-
-    if wrapped {
-        let selection_after = Selection::new(range.start - marker.len(), range.end - marker.len());
-        return Some(Transaction::new(
-            vec![
-                Edit::delete(range.start - marker.len()..range.start),
-                Edit::delete(range.end..range.end + marker.len()),
-            ],
-            selection_after,
-            EditKind::Format,
-        ));
-    }
-
-    if selection.is_caret() {
-        let at = selection.head;
-        return Some(Transaction::new(
-            vec![Edit::insert(at, format!("{marker}{marker}"))],
-            Selection::caret(at + marker.len()),
-            EditKind::Format,
-        ));
-    }
-
-    let edits = vec![
-        Edit::insert(range.start, marker),
-        Edit::insert(range.end, marker),
-    ];
-    let selection_after = if selection.anchor <= selection.head {
-        Selection::new(range.start + marker.len(), range.end + marker.len())
-    } else {
-        Selection::new(range.end + marker.len(), range.start + marker.len())
-    };
-    Some(Transaction::new(edits, selection_after, EditKind::Format))
-}
-
-/// Map a position given in *before* coordinates through a set of inserts and
-/// deletes, so the selection follows the text it covered.
-fn shifted_position(edits: &[Edit], position: usize) -> usize {
-    let mut offset = 0isize;
-    for edit in edits {
-        if position > edit.range.start && position < edit.range.end {
-            return edit.range.start + edit.inserted_len();
-        }
-        if position >= edit.range.end {
-            offset += edit.inserted_len() as isize - edit.removed_len() as isize;
-        }
-    }
-    (position as isize + offset).max(0) as usize
-}
-
 /// Map a named key to an editor motion. A held Ctrl widens the horizontal and
 /// line motions, giving Ctrl+Left/Right word jumps and Ctrl+Home/End document
 /// jumps without a second table.
@@ -6278,11 +6069,19 @@ mod tests {
     #[test]
     fn audit_all_syntax() {
         let source = concat!(
+            "---\n",
+            "title: Meta\n",
+            "tags: [a, b]\n",
+            "---\n",
+            "\n",
             "intro\n",
             "\n",
             "# Heading 1\n",
             "## Heading 2\n",
             "### Heading 3\n",
+            "#### Heading 4\n",
+            "##### Heading 5\n",
+            "###### Heading 6\n",
             "\n",
             "Setext One\n",
             "==========\n",
@@ -6302,6 +6101,9 @@ mod tests {
             "1. first\n",
             "2. second\n",
             "\n",
+            "3. starts at three\n",
+            "4. next\n",
+            "\n",
             "- [ ] open task\n",
             "- [x] done task\n",
             "\n",
@@ -6313,7 +6115,15 @@ mod tests {
             "| - | - |\n",
             "| 1 | 2 |\n",
             "\n",
+            "| l | c | r |\n",
+            "| :- | :-: | -: |\n",
+            "| a \\| b | `c` | **d** |\n",
+            "\n",
             "---\n",
+            "\n",
+            "***\n",
+            "\n",
+            "___\n",
             "\n",
             "hard break line  \n",
             "next line\n",
@@ -6341,6 +6151,12 @@ mod tests {
             "\n",
             "footnote ref[^1] and math $x^2$\n",
             "\n",
+            "display math\n",
+            "\n",
+            "$$\n",
+            "x + y\n",
+            "$$\n",
+            "\n",
             "[^1]: the note\n",
             "\n",
             "    indented code line\n",
@@ -6352,7 +6168,258 @@ mod tests {
             source.matches('\n').count(),
             "display must keep one line per source line"
         );
-        println!("=====DISPLAY=====\n{}=====END=====", projection.text());
+
+        // A caret inside every construct must still make both shells show the
+        // same text: echo strategies reveal markers, and a drift here means a
+        // click or an arrow key lands on different glyphs.
+        let theme = theme::LoadedTheme::builtin().theme;
+        let find = |needle: &str, delta: usize| {
+            source.find(needle).map(|at| at + delta).unwrap_or_default()
+        };
+        let probes = [
+            0,
+            source.len(),
+            find("title:", 2),
+            find("# Heading 1", 3),
+            find("###### Heading 6", 9),
+            find("Setext One", 4),
+            find("**bold**", 3),
+            find("~~strike~~", 3),
+            find("`code`", 2),
+            find("> quote one", 3),
+            find("- bullet", 3),
+            find("1. first", 4),
+            find("3. starts", 3),
+            find("[ ]", 1),
+            find("```rust", 4),
+            find("fn main", 3),
+            find("| a |", 2),
+            find("a \\| b", 3),
+            find("hard break", 6),
+            find("\\*not italic\\*", 4),
+            find("<div>", 1),
+            find("$x^2$", 2),
+            find("x + y", 2),
+            find("[id]:", 2),
+            find("[^1]:", 2),
+            find("    indented", 6),
+        ];
+
+        let mut mismatches = Vec::new();
+        for caret in probes {
+            let parsed = parse(source);
+            let iced = Projected::new(source, &parsed, Selection::caret(caret));
+
+            let mut native_doc = Document::from_text(source);
+            native_doc.set_selection(Selection::caret(caret));
+            let native = view::render::build(&mut native_doc, &theme, &view::render::NoImages);
+
+            let iced_count = iced.text().split('\n').count();
+            if iced_count != native.lines.len() {
+                mismatches.push(format!(
+                    "caret {caret}: iced has {iced_count} display lines, native {}",
+                    native.lines.len()
+                ));
+                continue;
+            }
+            for (line, target) in native.lines.iter().enumerate() {
+                let start = iced.line_starts[line];
+                let next = iced
+                    .line_starts
+                    .get(line + 1)
+                    .copied()
+                    .unwrap_or(iced.text.len());
+                let end = if next > start && iced.text.as_bytes().get(next - 1) == Some(&b'\n') {
+                    next - 1
+                } else {
+                    next
+                };
+                let theirs = iced.line(line);
+                if theirs != target.text {
+                    mismatches.push(format!(
+                        "caret {caret} line {line}: iced={theirs:?} native={:?}",
+                        target.text
+                    ));
+                    continue;
+                }
+
+                // A zero-width source segment is invisible filler: whether it is
+                // atomic only affects line breaking, not where a caret lands, and
+                // the native table deliberately keeps its filler breakable.
+                let their_segs: Vec<(Range<usize>, Range<usize>, bool, bool)> = iced
+                    .map
+                    .iter()
+                    .filter(|seg| start <= seg.display.start && seg.display.start < end)
+                    .map(|seg| {
+                        (
+                            seg.display.start - start..seg.display.end - start,
+                            seg.source.clone(),
+                            seg.atomic && !seg.source.is_empty(),
+                            seg.prefix,
+                        )
+                    })
+                    .collect();
+                let our_segs: Vec<(Range<usize>, Range<usize>, bool, bool)> = target
+                    .segs
+                    .iter()
+                    .map(|seg| {
+                        (
+                            seg.display.clone(),
+                            seg.source.clone(),
+                            seg.atomic && !seg.source.is_empty(),
+                            seg.prefix,
+                        )
+                    })
+                    .collect();
+                if their_segs != our_segs {
+                    mismatches.push(format!(
+                        "caret {caret} line {line} mapping: iced={their_segs:?} native={our_segs:?}"
+                    ));
+                }
+
+                // Styled runs must cover the same bytes with the same face and
+                // tone, or emphasis, links and code tint drift apart.
+                let mut their_runs: Vec<(usize, usize, String, String, Option<&'static str>)> =
+                    iced.runs
+                        .iter()
+                        .filter_map(|(range, run)| {
+                            let from = range.start.max(start);
+                            let to = range.end.min(end);
+                            (from < to).then(|| {
+                                let (tone, code) = iced_tone_key(run.tone);
+                                (from - start, to - start, style_key(run.style), tone, code)
+                            })
+                        })
+                        .collect();
+                their_runs.sort_unstable();
+                let mut our_runs: Vec<(usize, usize, String, String, Option<&'static str>)> =
+                    target
+                        .runs
+                        .iter()
+                        .map(|run| {
+                            let (tone, code) = view_tone_key(run.tone, run.code);
+                            (run.start, run.end, style_key(run.style), tone, code)
+                        })
+                        .collect();
+                our_runs.sort_unstable();
+                if their_runs != our_runs {
+                    mismatches.push(format!(
+                        "caret {caret} line {line} runs: iced={their_runs:?} native={our_runs:?}"
+                    ));
+                }
+            }
+
+            // Block decorations must cover the same rows. A setext underline is
+            // stored as a visual on the iced side and as a line flag natively.
+            let mut their_visuals: Vec<(usize, usize, String)> = Vec::new();
+            for &(from, to, visual) in &iced.blocks {
+                if let BlockVisual::HeadingUnderline(level) = visual {
+                    if native.lines.get(from).and_then(|line| line.underline) != Some(level) {
+                        mismatches.push(format!(
+                            "caret {caret} setext underline missing on line {from}"
+                        ));
+                    }
+                    continue;
+                }
+                their_visuals.push((from, to, iced_visual_key(visual)));
+            }
+            their_visuals.sort_unstable();
+            let mut our_visuals: Vec<(usize, usize, String)> = native
+                .visuals
+                .iter()
+                .map(|visual| (visual.from, visual.to, view_visual_key(visual.kind)))
+                .collect();
+            our_visuals.sort_unstable();
+            if their_visuals != our_visuals {
+                mismatches.push(format!(
+                    "caret {caret} visuals: iced={their_visuals:?} native={our_visuals:?}"
+                ));
+            }
+            let mut their_fences = iced.card_fences.clone();
+            their_fences.sort_unstable();
+            let mut our_fences = native.card_fences.clone();
+            our_fences.sort_unstable();
+            if their_fences != our_fences {
+                mismatches.push(format!(
+                    "caret {caret} card fences: iced={their_fences:?} native={our_fences:?}"
+                ));
+            }
+
+            // Task boxes toggle from the same glyphs, and the fence badge must
+            // show the same name (or stay hidden while the fence is edited).
+            for (line, target) in native.lines.iter().enumerate() {
+                let start = iced.line_starts[line];
+                let next = iced
+                    .line_starts
+                    .get(line + 1)
+                    .copied()
+                    .unwrap_or(iced.text.len());
+                let end = if next > start && iced.text.as_bytes().get(next - 1) == Some(&b'\n') {
+                    next - 1
+                } else {
+                    next
+                };
+                let their_tasks: Vec<(Range<usize>, Range<usize>)> = iced
+                    .map
+                    .iter()
+                    .filter(|seg| seg.task && start <= seg.display.start && seg.display.start < end)
+                    .map(|seg| {
+                        (
+                            seg.display.start - start..seg.display.end - start,
+                            seg.source.clone(),
+                        )
+                    })
+                    .collect();
+                let our_tasks: Vec<(Range<usize>, Range<usize>)> = target
+                    .task_range
+                    .clone()
+                    .zip(target.task_source.clone())
+                    .into_iter()
+                    .collect();
+                if their_tasks != our_tasks {
+                    mismatches.push(format!(
+                        "caret {caret} line {line} tasks: iced={their_tasks:?} native={our_tasks:?}"
+                    ));
+                }
+            }
+            for label in &iced.code_labels {
+                let Some(target) = native.lines.get(label.from) else {
+                    mismatches.push(format!("caret {caret} fence label on a missing line"));
+                    continue;
+                };
+                if label.editing {
+                    if target.fence_lang.is_some()
+                        || target.fence_range.is_some()
+                        || target.fence_headerless
+                    {
+                        mismatches.push(format!(
+                            "caret {caret} line {} badge kept while editing the fence",
+                            label.from
+                        ));
+                    }
+                } else if label.hint {
+                    if !target.fence_headerless || target.fence_lang.is_some() {
+                        mismatches.push(format!(
+                            "caret {caret} line {}: headerless fence not trimmed",
+                            label.from
+                        ));
+                    }
+                } else if target.fence_lang.as_deref() != Some(label.text.as_str())
+                    || target.fence_range.clone() != Some(label.source.clone())
+                {
+                    mismatches.push(format!(
+                        "caret {caret} line {} fence: iced={:?}/{:?} native={:?}/{:?}",
+                        label.from, label.text, label.source, target.fence_lang, target.fence_range
+                    ));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} line(s) differ:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
     }
 
     #[test]
@@ -6432,5 +6499,88 @@ mod tests {
                 .any(|&(_, _, visual)| visual == BlockVisual::Code),
             "the code card must survive inside the quote"
         );
+    }
+
+    /// Compare inline styles by their flags so the two shells' `InlineStyle`
+    /// types never need to be united.
+    fn style_key(style: InlineStyle) -> String {
+        [
+            style.bold,
+            style.italic,
+            style.strikethrough,
+            style.code,
+            style.link,
+            style.image,
+            style.math,
+            style.footnote,
+            style.syntax,
+        ]
+        .iter()
+        .map(|flag| if *flag { '1' } else { '0' })
+        .collect()
+    }
+
+    fn iced_tone_key(tone: Tone) -> (String, Option<&'static str>) {
+        match tone {
+            Tone::Plain => ("plain".to_owned(), None),
+            Tone::Heading(level) => (format!("heading-{level}"), None),
+            Tone::HeadingScaled(level) => (format!("heading-scaled-{level}"), None),
+            Tone::Bullet | Tone::Task => ("bullet".to_owned(), None),
+            Tone::QuoteMark => ("quote-mark".to_owned(), None),
+            Tone::TableHeader { wide } => (format!("table-header-{wide}"), None),
+            Tone::CodeComment => ("plain".to_owned(), Some("comment")),
+            Tone::CodeKeyword => ("plain".to_owned(), Some("keyword")),
+            Tone::CodeString => ("plain".to_owned(), Some("string")),
+            Tone::CodeNumber => ("plain".to_owned(), Some("number")),
+        }
+    }
+
+    fn view_tone_key(
+        tone: view::render::Tone,
+        code: Option<view::render::CodeTone>,
+    ) -> (String, Option<&'static str>) {
+        let code = code.map(|tone| match tone {
+            view::render::CodeTone::Comment => "comment",
+            view::render::CodeTone::Keyword => "keyword",
+            view::render::CodeTone::String => "string",
+            view::render::CodeTone::Number => "number",
+        });
+        let tone = match tone {
+            view::render::Tone::Plain => "plain".to_owned(),
+            view::render::Tone::Heading(level) => format!("heading-{level}"),
+            view::render::Tone::Bullet => "bullet".to_owned(),
+            view::render::Tone::QuoteMark => "quote-mark".to_owned(),
+            view::render::Tone::TableHeader { wide } => format!("table-header-{wide}"),
+        };
+        (tone, code)
+    }
+
+    fn iced_visual_key(visual: BlockVisual) -> String {
+        match visual {
+            BlockVisual::Code => "code".to_owned(),
+            BlockVisual::FrontMatter => "front-matter".to_owned(),
+            BlockVisual::Table => "table".to_owned(),
+            BlockVisual::TableRule => "table-rule".to_owned(),
+            BlockVisual::Rule => "rule".to_owned(),
+            BlockVisual::Quote(depth) => format!("quote-{depth}"),
+            BlockVisual::Heading(level) => format!("heading-{level}"),
+            BlockVisual::HeadingUnderline(level) => format!("heading-underline-{level}"),
+            BlockVisual::Math => "math".to_owned(),
+            BlockVisual::Image(_) => "image".to_owned(),
+        }
+    }
+
+    fn view_visual_key(kind: view::render::VisualKind) -> String {
+        match kind {
+            view::render::VisualKind::Code => "code".to_owned(),
+            view::render::VisualKind::FrontMatter => "front-matter".to_owned(),
+            view::render::VisualKind::Table => "table".to_owned(),
+            view::render::VisualKind::TableRule => "table-rule".to_owned(),
+            view::render::VisualKind::Quote(depth) => format!("quote-{depth}"),
+            view::render::VisualKind::Heading(level) => format!("heading-{level}"),
+            view::render::VisualKind::Math => "math".to_owned(),
+            view::render::VisualKind::Image => "image".to_owned(),
+            view::render::VisualKind::Rule => "rule".to_owned(),
+        }
     }
 }

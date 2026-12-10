@@ -6,8 +6,6 @@
 //! resolves against `Document::find_all` and is applied by the app as either a
 //! selection move or a single transaction.
 
-use std::ops::Range;
-
 use iced::border::Radius;
 use iced::keyboard::{Key, key};
 use iced::widget::{button, column, container, row, text, text_input};
@@ -17,7 +15,8 @@ use crate::app::Message as AppMessage;
 use crate::editor;
 use crate::studio;
 use crate::theme_ui::ui;
-use core::Selection;
+
+pub use core::search::{find_current, step_backward, step_forward};
 
 /// The widget id of the query field, shared with the focus operations.
 pub const INPUT_ID: &str = "rusk-find-input";
@@ -131,51 +130,6 @@ pub fn key_event(
     }
 }
 
-/// The match the selection points at: an exact selection first, then a match
-/// the caret touches, then the first match at or after the caret, then the
-/// last one ending before the anchor. `None` only when there are no matches.
-pub fn find_current(matches: &[Range<usize>], selection: Selection) -> Option<usize> {
-    if matches.is_empty() {
-        return None;
-    }
-    let range = selection.range();
-    if let Some(index) = matches.iter().position(|found| *found == range) {
-        return Some(index);
-    }
-    let head = selection.head;
-    if let Some(index) = matches
-        .iter()
-        .position(|found| found.start <= head && head <= found.end)
-    {
-        return Some(index);
-    }
-    if let Some(index) = matches.iter().position(|found| found.start >= head) {
-        return Some(index);
-    }
-    matches
-        .iter()
-        .rposition(|found| found.end <= selection.anchor)
-        .or(Some(matches.len() - 1))
-}
-
-/// The match after `current`, wrapping to the first.
-pub fn step_forward(current: Option<usize>, len: usize) -> usize {
-    if len == 0 {
-        0
-    } else {
-        current.map_or(0, |index| (index + 1) % len)
-    }
-}
-
-/// The match before `current`, wrapping to the last.
-pub fn step_backward(current: Option<usize>, len: usize) -> usize {
-    if len == 0 {
-        0
-    } else {
-        current.map_or(len - 1, |index| (index + len - 1) % len)
-    }
-}
-
 /// The bar itself: the query row, plus the replacement row when it is open.
 pub fn bar<'a>(state: &'a State, label: &str, measure: editor::Measure) -> Element<'a, Message> {
     let metrics = ui().metrics;
@@ -286,41 +240,4 @@ fn ghost_on(label: &'static str, message: Message, active: bool) -> Element<'sta
             }
         })
         .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn matches(ranges: &[(usize, usize)]) -> Vec<Range<usize>> {
-        ranges.iter().map(|(start, end)| *start..*end).collect()
-    }
-
-    #[test]
-    fn current_match_prefers_an_exact_selection() {
-        let found = matches(&[(0, 3), (8, 11), (16, 19)]);
-        // A selection exactly on a match wins, whatever its direction.
-        assert_eq!(find_current(&found, Selection::new(8, 11)), Some(1));
-        assert_eq!(find_current(&found, Selection::new(11, 8)), Some(1));
-        // The caret inside a match counts as that match.
-        assert_eq!(find_current(&found, Selection::caret(1)), Some(0));
-        // A caret in the gap between matches points at the next one.
-        assert_eq!(find_current(&found, Selection::caret(5)), Some(1));
-        // A caret past the last match points back at it.
-        assert_eq!(find_current(&found, Selection::caret(30)), Some(2));
-        // No matches at all.
-        assert_eq!(find_current(&[], Selection::caret(0)), None);
-    }
-
-    #[test]
-    fn stepping_wraps_in_both_directions() {
-        assert_eq!(step_forward(Some(2), 3), 0);
-        assert_eq!(step_backward(Some(0), 3), 2);
-        // With no current match: forward starts at the first, back at the last.
-        assert_eq!(step_forward(None, 3), 0);
-        assert_eq!(step_backward(None, 3), 2);
-        // A single match steps onto itself.
-        assert_eq!(step_forward(Some(0), 1), 0);
-        assert_eq!(step_backward(Some(0), 1), 0);
-    }
 }

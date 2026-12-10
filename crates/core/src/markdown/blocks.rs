@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 
 use super::inline::{InlineCollector, handle_inline};
 
@@ -621,13 +621,6 @@ fn outline_of(blocks: &[Block]) -> Vec<OutlineItem> {
 }
 
 fn parse_committed(source: &str) -> Vec<Block> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_MATH
-        | Options::ENABLE_GFM
-        | Options::ENABLE_HEADING_ATTRIBUTES;
     let line_index = LineIndex::new(source);
     let mut blocks: Vec<Block> = Vec::new();
     let mut current: Option<Builder> = None;
@@ -636,7 +629,7 @@ fn parse_committed(source: &str) -> Vec<Block> {
     let mut items: Vec<ItemContext> = Vec::new();
     let mut item_blocks_start = 0usize;
 
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(source, super::options()).into_offset_iter() {
         match &event {
             Event::Start(Tag::BlockQuote(_)) => {
                 if let Some(builder) = current.take() {

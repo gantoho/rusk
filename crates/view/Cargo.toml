@@ -1,0 +1,13 @@
+[package]
+name = "view"
+description = "Rusk editor view core — projection, layout, geometry and editing intents, with no GUI dependency"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+core.workspace = true
+theme.workspace = true
+unicode-linebreak = "0.1"

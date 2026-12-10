@@ -12,8 +12,11 @@ use iced::{
     Vector,
 };
 
-use core::markdown::{Block, BlockKind, OutlineItem, ParsedDocument, PrefixKind};
-use core::nodes::{line_of, line_starts, segment};
+use core::markdown::OutlineItem;
+use core::structure::{
+    commit_typing_line, extend_block, insert_newline, normalize_empty_code_insertion,
+    remove_structural_line,
+};
 use core::{Document, Edit, EditKind, Selection, Transaction, ViewMode};
 
 use crate::command;
@@ -2867,302 +2870,12 @@ fn mode_pill(mode: &'static str) -> Element<'static, Message> {
         .into()
 }
 
-/// Commit a fence line that is being typed once the caret leaves it.
-///
-/// A half-typed opener must not stay "open" in the parse: if a later closing
-/// fence exists (an older code block below), CommonMark would pair the two and
-/// swallow everything in between. When the user moves away, insert the missing
-/// closer so the blocks stay separate. An intentional, already-closed block is
-/// left untouched.
-fn commit_typing_line(doc: &mut Document) {
-    let Some(line) = doc.typing_line() else {
-        return;
-    };
-    // Read the fence state first: the text borrow must end before the typing
-    // flag is cleared, so everything needed later is owned here.
-    let decision = {
-        let text = doc.text();
-        let head = doc.selection().head.min(text.len());
-        let caret_line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
-        let Some(rest) = text.get(line..) else {
-            doc.set_typing_line(None);
-            return;
-        };
-        let line_end = line + rest.find('\n').unwrap_or(rest.len());
-        let Some((fence, count)) = editor::fence_line(&text[line..line_end]) else {
-            doc.set_typing_line(None);
-            return;
-        };
-        if caret_line_start == line {
-            // Still editing the fence line itself; keep it literal.
-            None
-        } else {
-            Some((line_end, fence, count))
-        }
-    };
-    let Some((line_end, fence, count)) = decision else {
-        return;
-    };
-    doc.set_typing_line(None);
-
-    let selection = doc.selection();
-    let (text, parsed) = doc.text_and_parsed();
-    let starts = line_starts(text);
-    let opening_line = line_of(&starts, line);
-    let Some(block) = parsed.blocks.iter().find(|block| {
-        matches!(&block.kind, BlockKind::CodeBlock(_))
-            && line_of(&starts, block.range.start) == opening_line
-    }) else {
-        return;
-    };
-    let fences = block
-        .prefix
-        .iter()
-        .filter(|prefix| prefix.kind == PrefixKind::Fence)
-        .count();
-    // Another fence opener inside the body means this block was closed by an
-    // unrelated, distant fence rather than by its own closer.
-    let nested = text[block.content.clone()]
-        .split('\n')
-        .any(|body| editor::fence_line(body).is_some());
-    if fences >= 2 && !nested {
-        return;
-    }
-
-    let closer = fence.to_string().repeat(count.max(3));
-    let insertion = format!("\n{closer}");
-    let shift = insertion.len();
-    let anchor = if selection.anchor >= line_end {
-        selection.anchor + shift
-    } else {
-        selection.anchor
-    };
-    let head = if selection.head >= line_end {
-        selection.head + shift
-    } else {
-        selection.head
-    };
-    doc.apply_transaction(Transaction::new(
-        vec![Edit::replace(line_end..line_end, insertion)],
-        Selection::new(anchor, head),
-        EditKind::Structural,
-    ));
-}
-
-/// Keep an empty fence's closing line on its own line when typing starts.
-///
-/// In a two-line empty block (` ```lang ` / ` ``` `) the first character would
-/// otherwise land at the start of the closing fence, turning it into
-/// ` ```langhello ` / ` ``` `. Insert the text plus a newline instead, with the
-/// caret right after the text.
-fn normalize_empty_code_insertion(doc: &mut Document, transaction: Transaction) -> Transaction {
-    let [edit] = transaction.edits.as_slice() else {
-        return transaction;
-    };
-    if edit.range.start != edit.range.end
-        || edit.replacement.is_empty()
-        || edit.replacement.ends_with('\n')
-    {
-        return transaction;
-    }
-    let at = edit.range.start;
-    let parsed = doc.parsed();
-    let empty_fence = parsed.blocks.iter().any(|block| {
-        matches!(&block.kind, BlockKind::CodeBlock(_))
-            && block.content.start == at
-            && block.content.end == at
-            && block
-                .prefix
-                .iter()
-                .any(|prefix| prefix.kind == PrefixKind::Fence && prefix.range.start == at)
-    });
-    if !empty_fence {
-        return transaction;
-    }
-    Transaction::new(
-        vec![Edit::replace(at..at, format!("{}\n", edit.replacement))],
-        Selection::caret(at + edit.replacement.len()),
-        transaction.kind,
-    )
-}
-
 /// Flip a task list item's checkbox between `[ ]` and `[x]`.
 ///
 /// The rendered box covers the source marker, so the click is resolved to the
 /// item's source start instead of a caret position.
 fn toggle_task(doc: &mut Document, at: usize) {
-    let text = doc.text();
-    let at = at.min(text.len());
-    let end = text[at..]
-        .find('\n')
-        .map_or(text.len(), |offset| at + offset);
-    let Some(open) = text[at..end].find('[').map(|offset| at + offset) else {
-        return;
-    };
-    let rest = &text[open..end];
-    let replacement = if rest.starts_with("[ ]") {
-        "[x]"
-    } else if rest.starts_with("[x]") || rest.starts_with("[X]") {
-        "[ ]"
-    } else {
-        return;
-    };
-    // Same width, so the caret and every other offset stay valid.
-    doc.apply_transaction(Transaction::new(
-        vec![Edit::replace(open..open + 3, replacement.to_owned())],
-        doc.selection(),
-        EditKind::Structural,
-    ));
-}
-
-/// Remove the table row or list item at the caret.
-///
-/// Table rows are removed line by line, with the header and delimiter rows
-/// protected. A list item removes its whole leaf block, marker included.
-fn remove_structural_line(doc: &mut Document) {
-    let head = doc.selection().head;
-    let (text, parsed) = doc.text_and_parsed();
-    let head = head.min(text.len());
-    let line_start = text[..head].rfind('\n').map_or(0, |index| index + 1);
-    let line_end = text[line_start..]
-        .find('\n')
-        .map_or(text.len(), |offset| line_start + offset);
-    let starts = line_starts(text);
-
-    let range = {
-        let Some(block) = block_at_caret(text, parsed, head) else {
-            return;
-        };
-        if matches!(&block.kind, BlockKind::Table) {
-            let row =
-                line_of(&starts, line_start).saturating_sub(line_of(&starts, block.range.start));
-            if row <= 1 {
-                return; // keep the header and the delimiter row
-            }
-            (line_start, (line_end + 1).min(text.len()))
-        } else if block.list_marker.is_some()
-            && !matches!(
-                &block.kind,
-                BlockKind::CodeBlock(_) | BlockKind::Table | BlockKind::FrontMatter
-            )
-        {
-            // The leaf block's range starts after the marker, so remove whole
-            // source lines: from the marker line to the block's last line.
-            let first_line = line_of(&starts, block.range.start);
-            let last_byte = block.range.end.saturating_sub(1).max(block.range.start);
-            let last_line = line_of(&starts, last_byte);
-            let start = starts[first_line];
-            let last_start = starts[last_line];
-            let end = text[last_start..]
-                .find('\n')
-                .map_or(text.len(), |offset| last_start + offset + 1);
-            (start, end)
-        } else {
-            return;
-        }
-    };
-    let (start, end) = range;
-    if start >= end {
-        return;
-    }
-    doc.apply_transaction(Transaction::new(
-        vec![Edit::replace(start..end, String::new())],
-        Selection::caret(start),
-        EditKind::Structural,
-    ));
-}
-
-/// Insert a new table row or list item after the caret's line.
-///
-/// Rendered tables and lists never expose their raw source, so this maps the
-/// structural line straight into the document instead of asking the user to
-/// switch to source mode.
-fn extend_block(doc: &mut Document) {
-    let head = doc.selection().head;
-    let (text, parsed) = doc.text_and_parsed();
-    let starts = line_starts(text);
-    let caret_line = line_of(&starts, head);
-
-    enum Target {
-        Table {
-            columns: usize,
-            delimiter_line: usize,
-        },
-        List {
-            prefix: String,
-        },
-    }
-
-    let target = {
-        block_at_caret(text, parsed, head).and_then(|block| match &block.kind {
-            BlockKind::Table => {
-                let columns = block
-                    .table
-                    .as_ref()
-                    .map(|table| {
-                        table
-                            .rows
-                            .iter()
-                            .map(|row| row.cells.len())
-                            .max()
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0)
-                    .max(1);
-                Some(Target::Table {
-                    columns,
-                    delimiter_line: line_of(&starts, block.range.start) + 1,
-                })
-            }
-            _ => {
-                block.list_marker.as_ref()?;
-                let prefix_end = block.content.start.min(text.len());
-                let prefix_start = text[..prefix_end].rfind('\n').map_or(0, |i| i + 1);
-                Some(Target::List {
-                    prefix: next_list_prefix(&text[prefix_start..prefix_end]),
-                })
-            }
-        })
-    };
-
-    let Some(target) = target else {
-        return;
-    };
-
-    let (line, line_text, caret_offset) = match target {
-        Target::Table {
-            columns,
-            delimiter_line,
-        } => {
-            // A row inserted above the delimiter row would not be part of the
-            // table, so clamp the insertion point to the delimiter.
-            (
-                caret_line.max(delimiter_line),
-                format!("|{}", "  |".repeat(columns)),
-                2,
-            )
-        }
-        Target::List { prefix } => {
-            let offset = prefix.len();
-            (caret_line, prefix, offset)
-        }
-    };
-
-    let (insert_at, insertion, caret) = match starts.get(line + 1).copied() {
-        Some(next) => (next, format!("{line_text}\n"), next + caret_offset),
-        None => (
-            text.len(),
-            format!("\n{line_text}"),
-            text.len() + 1 + caret_offset,
-        ),
-    };
-
-    doc.apply_transaction(Transaction::new(
-        vec![Edit::replace(insert_at..insert_at, insertion)],
-        Selection::caret(caret),
-        EditKind::Structural,
-    ));
-    doc.set_typing_line(None);
+    core::edit::toggle_task(doc, at);
 }
 
 /// Save the clipboard image next to the document and insert a link to it.
@@ -3219,155 +2932,6 @@ fn paste_image(doc: &mut Document) -> Result<(), String> {
         EditKind::Structural,
     ));
     Ok(())
-}
-
-/// Insert a newline at the caret, continuing a list or blockquote line.
-///
-/// Rendered lists and quotes hide their source markers, so plain Enter must add
-/// the next marker itself; otherwise the "new line" would silently leave the
-/// list or quote. An empty item or quote line exits it instead.
-fn insert_newline(doc: &mut Document) {
-    let head = doc.selection().head;
-    let (text, parsed) = doc.text_and_parsed();
-    let starts = line_starts(text);
-    let caret_line = line_of(&starts, head);
-    let line_start = starts[caret_line];
-    let line_end = line_start
-        + text[line_start..]
-            .find('\n')
-            .unwrap_or(text.len() - line_start);
-
-    enum Next {
-        Insert(String),
-        ClearPrefix(usize),
-        /// Enter inside a rendered table adds a row rather than splitting the
-        /// source row (which would corrupt the table).
-        TableRow,
-    }
-
-    let next = {
-        match block_at_caret(text, parsed, head) {
-            Some(block)
-                if block.list_marker.is_some()
-                    && !matches!(
-                        &block.kind,
-                        BlockKind::CodeBlock(_) | BlockKind::Table | BlockKind::FrontMatter
-                    )
-                    && line_start <= block.content.start =>
-            {
-                let prefix_end = block.content.start.min(line_end);
-                if text[prefix_end..line_end].trim().is_empty() {
-                    Next::ClearPrefix(prefix_end)
-                } else {
-                    Next::Insert(format!(
-                        "\n{}",
-                        next_list_prefix(&text[line_start..prefix_end])
-                    ))
-                }
-            }
-            Some(block) if block.quote_depth > 0 => {
-                let line = &text[line_start..line_end];
-                let prefix_len = quote_prefix_len(line);
-                if prefix_len > 0 && line[prefix_len..].trim().is_empty() {
-                    Next::ClearPrefix(line_start + prefix_len)
-                } else {
-                    Next::Insert(format!("\n{}", "> ".repeat(block.quote_depth)))
-                }
-            }
-            Some(block) if matches!(&block.kind, BlockKind::Table) => Next::TableRow,
-            _ => {
-                // An empty quote line (`> `) belongs to no block, so the quote
-                // arm above never sees it. Enter there should still exit the
-                // quote by clearing the marker instead of adding a plain line.
-                let line = &text[line_start..line_end];
-                let prefix_len = quote_prefix_len(line);
-                if prefix_len > 0 && line[prefix_len..].trim().is_empty() {
-                    Next::ClearPrefix(line_start + prefix_len)
-                } else {
-                    Next::Insert("\n".to_owned())
-                }
-            }
-        }
-    };
-
-    match next {
-        Next::Insert(insertion) => {
-            let caret = head + insertion.len();
-            doc.apply_transaction(Transaction::new(
-                vec![Edit::replace(head..head, insertion)],
-                Selection::caret(caret),
-                EditKind::Structural,
-            ));
-        }
-        Next::ClearPrefix(end) => {
-            doc.apply_transaction(Transaction::new(
-                vec![Edit::delete(line_start..end)],
-                Selection::caret(line_start),
-                EditKind::Structural,
-            ));
-        }
-        Next::TableRow => {
-            extend_block(doc);
-            return;
-        }
-    }
-    doc.set_typing_line(None);
-}
-
-/// The block whose node owns the caret's line, if any.
-///
-/// Blank separator lines are owned by no node, which is what keeps Enter on a
-/// blank line from continuing a list or quote above it.
-fn block_at_caret<'a>(text: &str, parsed: &'a ParsedDocument, head: usize) -> Option<&'a Block> {
-    let map = segment(text, parsed);
-    let index = map.active(head)?;
-    parsed.blocks.get(map.nodes[index].block)
-}
-
-/// The byte length of a line's leading blockquote markers (`> ` repeats).
-fn quote_prefix_len(line: &str) -> usize {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    loop {
-        let spaces_start = index;
-        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
-            index += 1;
-        }
-        if index >= bytes.len() || bytes[index] != b'>' {
-            return spaces_start;
-        }
-        index += 1;
-        if index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
-            index += 1;
-        }
-        if index >= bytes.len() {
-            return index;
-        }
-    }
-}
-
-/// The marker for the next sibling item: the same bullet/prefix, with an
-/// ordered number incremented.
-fn next_list_prefix(prefix: &str) -> String {
-    // The marker may sit behind blockquote markers (`> 1. `), so find the
-    // first digit run followed by `.` or `)` instead of looking at the start.
-    let Some(start) = prefix
-        .char_indices()
-        .find(|(_, c)| c.is_ascii_digit())
-        .map(|(index, _)| index)
-    else {
-        return prefix.to_owned();
-    };
-    let digits = prefix[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .count();
-    let after = &prefix[start + digits..];
-    if !after.starts_with('.') && !after.starts_with(')') {
-        return prefix.to_owned();
-    }
-    let number: u64 = prefix[start..start + digits].parse().unwrap_or(0);
-    format!("{}{}{}", &prefix[..start], number + 1, after)
 }
 
 /// The first free `未命名.md`, `未命名 2.md`, … in `directory`.
@@ -3458,15 +3022,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn next_list_prefix_increments_ordered_markers() {
-        assert_eq!(next_list_prefix("- "), "- ");
-        assert_eq!(next_list_prefix("  1. "), "  2. ");
-        assert_eq!(next_list_prefix("12) "), "13) ");
-        assert_eq!(next_list_prefix("> 1. "), "> 2. ");
-        assert_eq!(next_list_prefix("> > 9) "), "> > 10) ");
-    }
-
-    #[test]
     fn ctrl_enter_adds_a_table_row_after_the_caret() {
         let source = "| a | b |\n| - | - |\n| 1 | 2 |\n";
         let mut doc = Document::from_text(source);
@@ -3489,6 +3044,46 @@ mod tests {
 
         extend_block(&mut doc);
         assert_eq!(doc.text(), "- one\n- \n");
+    }
+
+    /// The two shells must show the same text for every source line: hidden
+    /// markers, list prefixes, table padding and code-card rows are part of the
+    /// projection, so a drift here is a visible rendering difference.
+    #[test]
+    fn full_markdown_projects_identically_in_both_shells() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../samples/full-markdown.md"
+        );
+        let source = std::fs::read_to_string(path).expect("sample document");
+        let theme = theme::LoadedTheme::builtin().theme;
+
+        let mut iced_doc = Document::from_text(&source);
+        let projected = project(&mut iced_doc);
+
+        let mut native_doc = Document::from_text(&source);
+        let rendered = view::render::build(&mut native_doc, &theme, &view::render::NoImages);
+
+        let iced_line = |display: usize| projected.line(display).to_owned();
+        let mut mismatches = Vec::new();
+        for (line, native) in rendered.lines.iter().enumerate() {
+            let Some(display) = projected.display_line_of(line) else {
+                break;
+            };
+            let iced = iced_line(display);
+            if iced != native.text {
+                mismatches.push(format!(
+                    "line {line}: iced={iced:?} native={:?}",
+                    native.text
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} line(s) differ:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
     }
 
     #[test]

@@ -30,6 +30,11 @@ pub struct Segment {
     pub kind: SegmentKind,
     /// The displayed text is not a byte-for-byte copy of the source range.
     pub atomic: bool,
+    /// The segment ends at a construct's inner tail: the hidden closing
+    /// delimiter starts right after it. A display position on that boundary
+    /// belongs inside the construct, so mapping it back to `source.end` (not
+    /// past the hidden marker) lets the caret echo the delimiters.
+    pub echo_tail: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -213,6 +218,25 @@ pub fn project(block: &Block, source: &str, reveal: Selection) -> Projection {
         .filter(|marker| construct_revealed(reveal, &marker.outer, &marker.range))
         .collect();
 
+    // Inner tails of hidden constructs, indexed by the source byte right after
+    // their content. A display boundary there is the position *between* the
+    // content and the closing delimiter; mapping it to the content edge (not
+    // to the next visible byte) is what makes `inline code|` echo as
+    // `` `inline code|` `` instead of stepping the caret past the construct.
+    // Trailing markers end at their construct's outer edge; leading markers
+    // start at it, so the test also skips a marker whose run is the whole
+    // construct.
+    let echo_tails: Vec<usize> = block
+        .markers
+        .iter()
+        .filter(|marker| {
+            marker.range.end == marker.outer.end
+                && marker.outer.start < marker.range.start
+                && !revealed.iter().any(|shown| std::ptr::eq(*shown, *marker))
+        })
+        .map(|marker| marker.range.start)
+        .collect();
+
     for token in &block.tokens {
         if token.text.is_empty() {
             continue;
@@ -344,10 +368,13 @@ pub fn project(block: &Block, source: &str, reveal: Selection) -> Projection {
         projection.segments.push(Segment {
             display: display_chars..display_chars + char_count,
             display_bytes: display_bytes..display_bytes + byte_count,
-            source: piece.source,
+            source: piece.source.clone(),
             style: piece.style,
             kind: piece.kind,
             atomic: piece.atomic,
+            echo_tail: piece.kind != SegmentKind::Syntax
+                && piece.source.start < piece.source.end
+                && echo_tails.contains(&piece.source.end),
         });
         display_chars += char_count;
         display_bytes += byte_count;
@@ -449,6 +476,45 @@ mod tests {
             let p = project(&doc.blocks[0], md, Selection::caret(head));
             assert_eq!(p.text, "A **bold** word", "content edge {head} reveals");
         }
+    }
+
+    #[test]
+    fn hidden_closing_markers_mark_the_content_tail_for_echo() {
+        // The segment that ends at a construct's inner tail tells the shell the
+        // display edge there belongs inside the construct, so a caret arriving
+        // on it reveals the delimiters (`` `code|` ``).
+        let md = "A **bold** word";
+        let doc = parse(md);
+        let p = project(&doc.blocks[0], md, Selection::caret(0));
+        let bold = p
+            .segments
+            .iter()
+            .find(|segment| segment.source == (4..8))
+            .expect("bold content segment");
+        assert!(bold.echo_tail);
+        assert!(
+            !p.segments
+                .iter()
+                .any(|segment| segment.echo_tail && segment.source.end != 8),
+            "only the content tail echoes, not the following text"
+        );
+
+        // With the markers on screen there is no hidden gap to bridge.
+        let revealed = project(&doc.blocks[0], md, Selection::caret(8));
+        assert!(
+            revealed.segments.iter().all(|segment| !segment.echo_tail),
+            "revealed markers need no echo tail"
+        );
+
+        let md = "[Rusk](https://example.com) is here";
+        let doc = parse(md);
+        let p = project(&doc.blocks[0], md, Selection::caret(0));
+        let text = p
+            .segments
+            .iter()
+            .find(|segment| segment.source == (1..5))
+            .expect("link text segment");
+        assert!(text.echo_tail);
     }
 
     #[test]

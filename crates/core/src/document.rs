@@ -61,6 +61,9 @@ pub struct Document {
     revision: u64,
     saved_text: String,
     dirty: bool,
+    /// Whether the file on disk carried a UTF-8 BOM. The BOM stays out of the
+    /// buffer and goes back in front of the bytes when the file is saved.
+    bom: bool,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     parsed: ParsedDocument,
@@ -98,6 +101,7 @@ impl Document {
             revision: 0,
             saved_text: String::new(),
             dirty: false,
+            bom: false,
             undo: Vec::new(),
             redo: Vec::new(),
             parsed,
@@ -121,6 +125,7 @@ impl Document {
             revision: 0,
             saved_text: text.to_owned(),
             dirty: false,
+            bom: false,
             undo: Vec::new(),
             redo: Vec::new(),
             parsed,
@@ -136,9 +141,11 @@ impl Document {
     pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let text = std::fs::read_to_string(&path)?;
+        let bom = text.starts_with('\u{feff}');
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
         let mut doc = Self::from_text(&text);
         doc.path = Some(path);
+        doc.bom = bom;
         Ok(doc)
     }
 
@@ -159,10 +166,23 @@ impl Document {
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, text)?;
+        let mut bytes = Vec::with_capacity(text.len() + 3);
+        if self.bom {
+            bytes.extend_from_slice(b"\xef\xbb\xbf");
+        }
+        bytes.extend_from_slice(text.as_bytes());
+        write_atomic(&path, &bytes)?;
         self.path = Some(path);
         self.saved_text = text.to_owned();
         self.dirty = false;
+        // Saving closes the current typing run: the next keystroke has to
+        // open a new undo entry, or Ctrl+Z would reach back across the save
+        // and revert text that is already on disk.
+        if let Some(last) = self.undo.last_mut() {
+            last.at = Instant::now()
+                .checked_sub(Duration::from_millis(701))
+                .unwrap_or_else(Instant::now);
+        }
         Ok(())
     }
 
@@ -534,40 +554,7 @@ impl Document {
     /// characters), so a folded offset is not a source offset.
     #[must_use]
     pub fn find_all(&self, needle: &str, case_sensitive: bool) -> Vec<std::ops::Range<usize>> {
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        let text = self.buffer.as_str();
-        if case_sensitive {
-            let mut matches = Vec::new();
-            let mut cursor = 0usize;
-            while cursor <= text.len() {
-                let Some(offset) = text[cursor..].find(needle) else {
-                    break;
-                };
-                let start = cursor + offset;
-                let end = start + needle.len();
-                matches.push(start..end);
-                cursor = end.max(start + 1);
-            }
-            return matches;
-        }
-        let (haystack, spans) = fold(text);
-        let (folded, _) = fold(needle);
-        let mut matches = Vec::new();
-        let mut cursor = 0usize;
-        while cursor <= haystack.len() {
-            let Some(offset) = haystack[cursor..].find(&folded) else {
-                break;
-            };
-            let start = cursor + offset;
-            let end = start + folded.len();
-            // Map the folded range back to the source span that produced it,
-            // so every match still starts and ends on a source character.
-            matches.push(spans[start].0..spans[end].1);
-            cursor = end.max(start + 1);
-        }
-        matches
+        crate::search::find_all(self.buffer.as_str(), needle, case_sensitive)
     }
 
     /// Replace every occurrence of `needle` in one undoable transaction.
@@ -604,34 +591,6 @@ impl Document {
             .block_at(head)
             .or_else(|| self.parsed().blocks.len().checked_sub(1))
     }
-}
-
-/// Case-fold `text`, returning the folded string plus a span table: for every
-/// byte offset in the folded output, the source range that produced it. The
-/// opening boundary of a character's fold holds its position (a match may
-/// start there); offsets inside the fold hold the whole character, so a match
-/// ending mid-fold still lands on the character's end. Folding can grow text
-/// (`'İ'` folds to two characters), which is why folded offsets must never be
-/// used as source offsets directly.
-fn fold(text: &str) -> (String, Vec<(usize, usize)>) {
-    let mut folded = String::with_capacity(text.len());
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(text.len() + 1);
-    for (offset, ch) in text.char_indices() {
-        let len = ch.len_utf8();
-        let start = folded.len();
-        for lower in ch.to_lowercase() {
-            folded.push(lower);
-        }
-        while spans.len() < start + 1 {
-            spans.push((offset, offset));
-        }
-        spans[start] = (offset, offset);
-        while spans.len() <= folded.len() {
-            spans.push((offset, offset + len));
-        }
-    }
-    spans.resize_with(folded.len() + 1, || (text.len(), text.len()));
-    (folded, spans)
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -680,6 +639,67 @@ fn main() {
 Start writing. Everything you type is Markdown, byte for byte.
 "#
     .to_owned()
+}
+
+/// Replace `path` with `bytes` without ever leaving a half-written file
+/// behind: the bytes go to a sibling temporary file first, which then
+/// replaces the target in one rename. `std::fs::rename` cannot replace an
+/// existing file on Windows, so the swap goes through `MoveFileExW`.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let temp = dir.join(format!(".{name}.{}.{serial}.rusk-tmp", std::process::id()));
+
+    let result = (|| {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        replace_file(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 #[cfg(test)]
@@ -808,5 +828,48 @@ mod tests {
         assert_eq!(doc.text(), "bird bird bird");
         assert!(doc.undo());
         assert_eq!(doc.text(), "Fish fish FISH");
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        // The system temp directory can be locked down in sandboxes; the
+        // workspace target directory is always writable here.
+        let base = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+            PathBuf::from,
+        );
+        let dir = base.join(format!("test-tmp/rusk-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_bom_survives_open_and_save() {
+        let dir = temp_dir("bom");
+        let path = dir.join("doc.md");
+        std::fs::write(&path, b"\xef\xbb\xbf# Title\n").unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        assert_eq!(doc.text(), "# Title\n");
+        doc.save().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\xef\xbb\xbf"));
+        assert_eq!(&bytes[3..], b"# Title\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saving_closes_the_undo_run() {
+        // A keystroke right after Save must open its own undo entry, so one
+        // Ctrl+Z cannot revert text that is already on disk.
+        let dir = temp_dir("save-run");
+        let path = dir.join("doc.md");
+        let mut doc = Document::from_text("");
+        assert!(doc.apply_transaction(Transaction::insert(0, "a", EditKind::Insert)));
+        doc.save_to(&path).unwrap();
+        assert!(doc.apply_transaction(Transaction::insert(1, "b", EditKind::Insert)));
+        assert_eq!(doc.text(), "ab");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "a");
+        assert!(!doc.dirty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
