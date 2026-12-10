@@ -2409,7 +2409,13 @@ fn block_display_lines(
         BlockKind::Html => (start..=end)
             .map(|line| {
                 let (line_start, content_end, _) = line_bounds(source, starts, line);
-                raw_line(source, line_start, content_end, code_style(), false)
+                // Inside a blockquote pulldown's range keeps the `> ` markers on
+                // every HTML line; the projection hides them like any other
+                // quoted content.
+                let anchor = (line_start
+                    + quote_prefix_bytes(&source[line_start..content_end], block.quote_depth))
+                .min(content_end);
+                raw_line(source, anchor, content_end, code_style(), false)
             })
             .collect(),
         BlockKind::FrontMatter => front_matter_lines(source, starts, start, end),
@@ -3269,6 +3275,26 @@ mod tests {
     ) {
         let theme = theme::LoadedTheme::builtin().theme;
         update(cache, doc, &theme, &NoImages, lines, visuals, cards);
+    }
+
+    #[test]
+    fn html_inside_a_quote_renders_without_the_quote_markers() {
+        let source = "> intro\n>\n> <div>\n>   <span>x</span>\n> </div>\n";
+        let lines = lines_for(source);
+        let html: Vec<&str> = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .filter(|text| text.contains("div") || text.contains("span"))
+            .collect();
+        assert_eq!(html, vec!["<div>", "  <span>x</span>", "</div>"]);
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts[0], "intro");
+        assert!(!texts.iter().any(|text| text.starts_with('>')));
+
+        let nested = "> > <div>\n> > </div>\n";
+        let lines = lines_for(nested);
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, vec!["<div>", "</div>", ""]);
     }
 
     #[test]
