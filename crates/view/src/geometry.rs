@@ -622,21 +622,6 @@ pub fn caret_point<M: TextMeasure + ?Sized>(
     (x, y)
 }
 
-/// The scroll offset that keeps the caret's row inside the viewport.
-#[must_use]
-pub fn ensure_visible(rows: &Rows, row: usize, content_h: f32, scroll: f32) -> f32 {
-    // Rows start at the padded content top the caller passes in.
-    let top = rows.rows.get(row).map_or(0.0, |row| row.top);
-    let height = rows.rows.get(row).map_or(24.0, |row| row.height);
-    let mut scroll = scroll;
-    if top - scroll < 0.0 {
-        scroll += top - scroll - 12.0;
-    } else if top + height - scroll > content_h {
-        scroll += top + height - scroll - content_h + 12.0;
-    }
-    scroll
-}
-
 /// The display column of the caret and the row that holds it.
 #[must_use]
 pub fn caret_cell(lines: &[Line], rows: &Rows, head: usize) -> Option<(usize, usize)> {

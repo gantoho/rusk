@@ -7,6 +7,7 @@
 //! only maps its keys and pointer events onto [`Intent`] and applies the
 //! resulting [`Outcome`].
 
+use core::ops;
 use core::structure;
 use core::transaction::EditKind;
 use core::{Document, Selection};
@@ -14,6 +15,7 @@ use core::{Document, Selection};
 use crate::render::{Line, Rows, line_index};
 
 pub use core::edit::{Inline, delete_word, toggle_task, wrap_inline};
+pub use core::ops::NodeCommand;
 pub use core::text::{line_range, word_left, word_range, word_right};
 
 /// A caret motion. Vertical motion follows visual rows, not source lines.
@@ -58,6 +60,8 @@ pub enum Intent {
         at: usize,
     },
     Wrap(Inline),
+    /// A node-level command resolved and applied by `core::ops`.
+    Node(NodeCommand),
     SelectAll,
     /// Collapse the selection to a caret at its head.
     Escape,
@@ -136,43 +140,13 @@ pub fn apply(doc: &mut Document, lines: &[Line], rows: &Rows, intent: Intent) ->
                 Outcome::default()
             }
         }
-        Intent::Indent { outdent } => {
-            let text = doc.text().to_owned();
-            let selection = doc.selection();
-            let changed = structure::indent_transaction(&text, selection, outdent)
-                .is_some_and(|transaction| doc.apply_transaction(transaction));
-            if changed {
-                Outcome::changed()
-            } else {
-                Outcome::default()
-            }
-        }
+        Intent::Indent { outdent } => outcome(ops::apply(doc, NodeCommand::Indent { outdent })),
         Intent::Structural { remove } => {
-            let changed = if remove {
-                structure::remove_structural_line(doc)
-            } else {
-                structure::extend_block(doc)
-            };
-            if changed {
-                Outcome::changed()
-            } else {
-                Outcome::default()
-            }
+            outcome(ops::apply(doc, NodeCommand::Structural { remove }))
         }
-        Intent::ToggleTask { at } => {
-            if toggle_task(doc, at) {
-                Outcome::changed()
-            } else {
-                Outcome::default()
-            }
-        }
-        Intent::Wrap(kind) => {
-            if wrap_inline(doc, kind) {
-                Outcome::changed()
-            } else {
-                Outcome::default()
-            }
-        }
+        Intent::ToggleTask { at } => outcome(ops::apply(doc, NodeCommand::ToggleTask { at })),
+        Intent::Wrap(kind) => outcome(ops::apply(doc, NodeCommand::Wrap(kind))),
+        Intent::Node(command) => outcome(ops::apply(doc, command)),
         Intent::SelectAll => {
             let end = doc.text().len();
             doc.set_selection(Selection::new(0, end));
@@ -183,6 +157,15 @@ pub fn apply(doc: &mut Document, lines: &[Line], rows: &Rows, intent: Intent) ->
             doc.set_selection(Selection::caret(head));
             Outcome::moved()
         }
+    }
+}
+
+/// Translate a command's `changed` flag into an [`Outcome`].
+fn outcome(changed: bool) -> Outcome {
+    if changed {
+        Outcome::changed()
+    } else {
+        Outcome::default()
     }
 }
 

@@ -11,172 +11,26 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::gfx::{Cells, Gfx};
-use crate::git;
 use crate::inspector;
 use crate::platform;
 use crate::studio;
 use crate::text::{self, Line};
 use crate::theme_lab;
 use crate::theme_ui::{self, Palette};
+use workbench::git;
+use workbench::tree::is_markdown;
+use workbench::{SortMode, TreeEntry};
 
-/// The single chrome row: title, menu and window controls share it, like the
-/// iced shell's 28 DIP bar.
-pub const TITLE_H: f32 = 28.0;
-pub const STATUS_H: f32 = 29.0;
-pub const FIND_H: f32 = 44.0;
-const BUTTON_W: f32 = 46.0;
-pub const RESIZE_BORDER: f32 = 8.0;
-/// Reading measures: the narrow and wide column targets the view menu toggles
-/// switch between. The text column centres itself around whichever is active.
-pub const MEASURE: f32 = 780.0;
-pub const MEASURE_WIDE: f32 = 1100.0;
+use crate::layout::{
+    BUTTON_W, FILES_TOP, FIND_H, OUTLINE_EDGE, OUTLINE_FOLD_W, OUTLINE_GAP, OUTLINE_PAD,
+    OUTLINE_STEP, SIDEBAR_MAX_W, SIDEBAR_MIN_W, TREE_ROW_GAP, TREE_ROW_H,
+};
+pub use crate::layout::{Layout, RESIZE_BORDER, TITLE_H};
+pub use crate::menu::{Command, Menu, MenuRow, command_meta, menu_rows};
+pub use view::find::Field as FindField;
+pub use view::paint::Rect;
 
-/// The sidebar width the drag handle allows, in DIPs.
-pub const SIDEBAR_MIN_W: f32 = 180.0;
-pub const SIDEBAR_MAX_W: f32 = 480.0;
-/// Where the Files card starts below the sidebar top: tabs end at 40, the
-/// header rule sits at 80, the filter field occupies 86–110 and the card
-/// begins 4 DIP under it.
-const FILES_TOP: f32 = 114.0;
-/// The Files rows: 28 DIP tall with a 1 DIP gap, the iced tree's rhythm.
-const TREE_ROW_H: f32 = 28.0;
-const TREE_ROW_GAP: f32 = 1.0;
-/// The Outline text indents 12 DIP per level from the card's edge, so a
-/// level-1 heading starts flush; rows that fold carry their chevron at the
-/// row's right end instead of reserving an empty gutter before the text.
-const OUTLINE_STEP: f32 = 12.0;
-const OUTLINE_FOLD_W: f32 = 16.0;
-/// Right margin the chevron keeps from the card's edge, clear of the
-/// list's scrollbar.
-const OUTLINE_EDGE: f32 = 12.0;
-const OUTLINE_PAD: f32 = 3.0;
-const OUTLINE_GAP: f32 = 1.0;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-impl Rect {
-    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
-    }
-
-    pub fn right(self) -> f32 {
-        self.x + self.w
-    }
-
-    pub fn bottom(self) -> f32 {
-        self.y + self.h
-    }
-
-    pub fn contains(self, x: f32, y: f32) -> bool {
-        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
-    }
-}
-
-/// Where every piece of chrome sits, in DIPs.
-pub struct Layout {
-    pub w: f32,
-    pub h: f32,
-    pub menu: Rect,
-    pub sidebar: Rect,
-    pub editor: Rect,
-    pub status: Rect,
-    pub content: Rect,
-    pub minimize: Rect,
-    pub maximize: Rect,
-    pub close: Rect,
-    /// The find/replace strip at the top of the editor. Zero-height when hidden.
-    pub find: Rect,
-    pub menus: [(&'static str, Rect); 6],
-    /// The Outline, Files and Git tabs at the top of the sidebar.
-    pub tabs: [Rect; 3],
-}
-
-impl Layout {
-    pub fn compute(
-        w: f32,
-        h: f32,
-        sidebar: f32,
-        find_h: f32,
-        metrics: &theme::Metrics,
-        measure: bool,
-    ) -> Self {
-        let menu = Rect::new(0.0, 0.0, w, TITLE_H);
-        let body = Rect::new(0.0, TITLE_H, w, (h - TITLE_H - STATUS_H).max(0.0));
-        let status = Rect::new(0.0, h - STATUS_H, w, STATUS_H);
-        let sidebar_rect = Rect::new(0.0, body.y, sidebar.min(w), body.h);
-        // The sidebar's 1px rule owns its own column, so the editor starts
-        // right after it — the same row the iced layout hands to the editor.
-        let editor_x = if sidebar > 0.0 {
-            sidebar_rect.right() + 1.0
-        } else {
-            0.0
-        };
-        let editor = Rect::new(editor_x, body.y, (w - editor_x).max(0.0), body.h);
-        let find = Rect::new(editor.x, editor.y, editor.w, find_h.min(editor.h));
-        // iced centres the reading column: the padding grows until the measure
-        // fits, then holds the column at the measure in the middle.
-        let base = metrics.content_padding_x;
-        let gutter = metrics.scrollbar_gutter;
-        let target = if measure { MEASURE_WIDE } else { MEASURE };
-        let available = (editor.w - base * 2.0 - gutter).max(1.0);
-        let pad = if available <= target {
-            base
-        } else {
-            base + (available - target) * 0.5
-        }
-        .round();
-        let content = Rect::new(
-            editor.x + pad,
-            editor.y + find_h + metrics.content_padding_top,
-            (editor.w - pad * 2.0 - gutter).max(1.0),
-            (editor.h - find_h - metrics.content_padding_top - metrics.content_padding_bottom)
-                .max(16.0),
-        );
-        let button = |index: f32| Rect::new(w - BUTTON_W * (index + 1.0), 0.0, BUTTON_W, TITLE_H);
-        // The menu sits on the chrome row, 74 DIP in with 48 DIP cells and
-        // a 2 DIP gap — the iced menu bar's exact rhythm.
-        let menus = std::array::from_fn(|i| {
-            (
-                Menu::ALL[i].label(),
-                Rect::new(74.0 + 50.0 * i as f32, 0.0, 48.0, TITLE_H),
-            )
-        });
-        // The tab strip lives inside the sidebar's top/left padding: three
-        // equal cells with 4 DIP gaps, files first like the iced shell.
-        let inner_x = 10.0;
-        let inner_w = (sidebar_rect.w - 20.0).max(0.0);
-        let tab_w = ((inner_w - 8.0) / 3.0).max(0.0);
-        let tabs = std::array::from_fn(|i| {
-            Rect::new(
-                inner_x + (tab_w + 4.0) * i as f32,
-                sidebar_rect.y + 14.0,
-                tab_w,
-                26.0,
-            )
-        });
-        Self {
-            w,
-            h,
-            menu,
-            sidebar: sidebar_rect,
-            editor,
-            status,
-            content,
-            minimize: button(2.0),
-            maximize: button(1.0),
-            close: button(0.0),
-            find,
-            menus,
-            tabs,
-        }
-    }
-}
+use view::find::Find;
 
 /// Trim `text` so it fits `max` DIPs, ending in an ellipsis when cut.
 fn ellipsize(g: &mut Gfx, text: &str, size: f32, ui: bool, bold: bool, max: f32) -> String {
@@ -216,23 +70,12 @@ pub enum SidebarTab {
     Git,
 }
 
-/// How the file tree orders the files inside every folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SortMode {
-    #[default]
-    Name,
-    Modified,
-    Size,
-}
-
-impl SortMode {
-    /// The word shown in the sort button, matching the iced menu's entries.
-    fn order_label(self) -> &'static str {
-        match self {
-            SortMode::Name => "名称",
-            SortMode::Modified => "时间",
-            SortMode::Size => "大小",
-        }
+/// The word shown in the sort button, matching the iced menu's entries.
+fn order_label(mode: SortMode) -> &'static str {
+    match mode {
+        SortMode::Name => "名称",
+        SortMode::Modified => "时间",
+        SortMode::Size => "大小",
     }
 }
 
@@ -242,113 +85,6 @@ fn tab_label(tab: SidebarTab) -> &'static str {
         SidebarTab::Files => "文件",
         SidebarTab::Outline => "大纲",
         SidebarTab::Git => "Git",
-    }
-}
-
-/// A top-level entry of the in-app menu bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Menu {
-    File,
-    Edit,
-    Format,
-    View,
-    Theme,
-    Help,
-}
-
-impl Menu {
-    pub const ALL: [Menu; 6] = [
-        Menu::File,
-        Menu::Edit,
-        Menu::Format,
-        Menu::View,
-        Menu::Theme,
-        Menu::Help,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Menu::File => "文件",
-            Menu::Edit => "编辑",
-            Menu::Format => "格式",
-            Menu::View => "视图",
-            Menu::Theme => "主题",
-            Menu::Help => "帮助",
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Menu::File => 0,
-            Menu::Edit => 1,
-            Menu::Format => 2,
-            Menu::View => 3,
-            Menu::Theme => 4,
-            Menu::Help => 5,
-        }
-    }
-}
-
-/// One row of a drop-down; an item without a command is a separator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuRow {
-    Command(Command),
-    Separator,
-}
-
-use MenuRow::{Command as Cmd, Separator as Sep};
-
-/// The contents of each drop-down.
-pub fn menu_rows(menu: Menu) -> &'static [MenuRow] {
-    match menu {
-        Menu::File => &[
-            Cmd(Command::New),
-            Cmd(Command::Open),
-            Cmd(Command::OpenFolder),
-            Sep,
-            Cmd(Command::Save),
-            Cmd(Command::SaveAs),
-            Cmd(Command::Rename),
-            Sep,
-            Cmd(Command::Settings),
-            Sep,
-            Cmd(Command::Quit),
-        ],
-        Menu::Edit => &[
-            Cmd(Command::Undo),
-            Cmd(Command::Redo),
-            Sep,
-            Cmd(Command::SelectAll),
-            Sep,
-            Cmd(Command::Cut),
-            Cmd(Command::Copy),
-            Cmd(Command::Paste),
-            Sep,
-            Cmd(Command::Find),
-            Cmd(Command::Replace),
-        ],
-        Menu::Format => &[Cmd(Command::Bold), Cmd(Command::Italic), Cmd(Command::Link)],
-        Menu::View => &[
-            Cmd(Command::ToggleMode),
-            Cmd(Command::ToggleSidebar),
-            Cmd(Command::ToggleMeasure),
-            Sep,
-            Cmd(Command::ZoomIn),
-            Cmd(Command::ZoomOut),
-            Cmd(Command::ZoomReset),
-            Sep,
-            Cmd(Command::SortName),
-            Cmd(Command::SortModified),
-            Cmd(Command::SortSize),
-            Cmd(Command::RefreshFiles),
-        ],
-        Menu::Theme => &[
-            Cmd(Command::OpenStudio),
-            Cmd(Command::OpenThemeLab),
-            Sep,
-            Cmd(Command::ToggleInspector),
-        ],
-        Menu::Help => &[Cmd(Command::Shortcuts), Cmd(Command::About)],
     }
 }
 
@@ -380,46 +116,6 @@ fn context_rows(target: Option<&Path>) -> Vec<Option<ContextAction>> {
     rows
 }
 
-/// The label and shortcut shown for a command in a drop-down.
-pub fn command_meta(command: Command) -> (&'static str, &'static str) {
-    match command {
-        Command::New => ("新建文档", "Ctrl+N"),
-        Command::Open => ("打开文件…", "Ctrl+O"),
-        Command::OpenFolder => ("打开文件夹…", "Ctrl+Shift+O"),
-        Command::Rename => ("重命名", "F2"),
-        Command::Save => ("保存", "Ctrl+S"),
-        Command::SaveAs => ("另存为…", "Ctrl+Shift+S"),
-        Command::Settings => ("设置…", "Ctrl+,"),
-        Command::OpenStudio => ("主题工作台…", ""),
-        Command::OpenThemeLab => ("主题实验室（浏览器）…", ""),
-        Command::ToggleInspector => ("主题检查器", ""),
-        Command::RefreshFiles => ("刷新文件树", "F5"),
-        Command::SortName => ("按名称排序", ""),
-        Command::SortModified => ("按修改时间排序", ""),
-        Command::SortSize => ("按大小排序", ""),
-        Command::Undo => ("撤销", "Ctrl+Z"),
-        Command::Redo => ("重做", "Ctrl+Shift+Z"),
-        Command::SelectAll => ("全选", "Ctrl+A"),
-        Command::Copy => ("复制", "Ctrl+C"),
-        Command::Cut => ("剪切", "Ctrl+X"),
-        Command::Paste => ("粘贴", "Ctrl+V"),
-        Command::Find => ("查找", "Ctrl+F"),
-        Command::Replace => ("查找并替换", "Ctrl+H"),
-        Command::ToggleSidebar => ("显示 / 隐藏侧边栏", ""),
-        Command::ToggleMode => ("切换预览 / 源码", "Ctrl+M"),
-        Command::ToggleMeasure => ("宽 / 窄编辑区", "Ctrl+Shift+M"),
-        Command::Bold => ("加粗", "Ctrl+B"),
-        Command::Italic => ("斜体", "Ctrl+I"),
-        Command::Link => ("插入链接", "Ctrl+K"),
-        Command::ZoomIn => ("放大字号", "Ctrl++"),
-        Command::ZoomOut => ("缩小字号", "Ctrl+-"),
-        Command::ZoomReset => ("重置字号", "Ctrl+0"),
-        Command::Shortcuts => ("键盘快捷键", ""),
-        Command::About => ("关于 Rusk", ""),
-        Command::Quit => ("退出", ""),
-    }
-}
-
 /// Which control of the find bar a click or hover targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindHit {
@@ -431,13 +127,6 @@ pub enum FindHit {
     Replace,
     ReplaceAll,
     Close,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FindField {
-    None,
-    Find,
-    Replace,
 }
 
 /// Whichever control currently owns the keyboard.
@@ -492,44 +181,6 @@ pub enum Hover {
     ContextItem(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Command {
-    New,
-    Open,
-    OpenFolder,
-    Rename,
-    Save,
-    SaveAs,
-    Settings,
-    OpenStudio,
-    OpenThemeLab,
-    ToggleInspector,
-    RefreshFiles,
-    SortName,
-    SortModified,
-    SortSize,
-    Undo,
-    Redo,
-    SelectAll,
-    Copy,
-    Cut,
-    Paste,
-    Find,
-    Replace,
-    ToggleSidebar,
-    ToggleMode,
-    ToggleMeasure,
-    Bold,
-    Italic,
-    Link,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    Shortcuts,
-    About,
-    Quit,
-}
-
 /// Inline marker pairs the format commands toggle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Inline {
@@ -544,15 +195,6 @@ struct Composition {
     text: String,
     /// Caret position inside `text`, in UTF-16 code units.
     cursor: usize,
-}
-
-/// One visible row of the Files tree.
-#[derive(Clone)]
-struct TreeEntry {
-    path: PathBuf,
-    name: String,
-    depth: usize,
-    is_dir: bool,
 }
 
 /// The inline rename field shown in place of a tree row.
@@ -603,23 +245,6 @@ impl ContextAction {
 struct ContextMenu {
     at: (f32, f32),
     target: Option<PathBuf>,
-}
-
-/// The find/replace bar and the matches of its current query.
-#[derive(Clone)]
-struct Find {
-    query: String,
-    replace: String,
-    focus: FindField,
-    show_replace: bool,
-    /// Match only when the case agrees, off by default.
-    case_sensitive: bool,
-    /// Byte ranges of every match in the document.
-    matches: Vec<(usize, usize)>,
-    /// Index into `matches` that Enter and Replace act on.
-    current: usize,
-    /// Document revision the matches were computed for.
-    matches_rev: u64,
 }
 
 /// One theme the settings panel can switch to.
@@ -741,7 +366,8 @@ pub struct App {
     restore_focus: bool,
     pub caret_on: bool,
     pub hover: Hover,
-    pub dragging: bool,
+    /// Click streak and drag state of the text surface.
+    gestures: view::session::Session,
     /// Distance from the scrollbar thumb's top to the pointer while dragging.
     scroll_drag: Option<f32>,
     /// Whether the pointer rests on the scrollbar thumb.
@@ -750,8 +376,6 @@ pub struct App {
     link_hover: bool,
     /// Last pointer position, in DIPs, for hover styling at paint time.
     pointer: (f32, f32),
-    /// The last press on the text, for double- and triple-click selection.
-    last_press: Option<(Instant, usize, u8)>,
     pub status: Option<String>,
     lines: Vec<Line>,
     /// Block-level decorations (cards, bands, rules) for the current lines.
@@ -896,7 +520,7 @@ impl App {
             &mut lines,
             &mut visuals,
             &mut card_fences,
-            None,
+            text::Reveal::Hidden,
         );
         let rows = text::rows(&lines, wrap);
         let stats = doc.stats();
@@ -932,12 +556,11 @@ impl App {
             restore_focus: false,
             caret_on: true,
             hover: Hover::None,
-            dragging: false,
+            gestures: view::session::Session::default(),
             scroll_drag: None,
             scroll_hover: false,
             link_hover: false,
             pointer: (0.0, 0.0),
-            last_press: None,
             status: None,
             lines,
             visuals,
@@ -1026,7 +649,7 @@ impl App {
             &mut self.lines,
             &mut self.visuals,
             &mut self.card_fences,
-            self.focused.then_some(reveal),
+            text::Reveal::from_focus(self.focused, reveal),
         );
         self.rows = text::rows(&self.lines, wrap);
         self.stats = self.doc.stats();
@@ -1591,7 +1214,7 @@ impl App {
             &mut self.lines,
             &mut self.visuals,
             &mut self.card_fences,
-            self.focused.then_some(selection),
+            text::Reveal::from_focus(self.focused, selection),
         );
         if changed || wrap_changed {
             self.rows = text::rows(&self.lines, wrap);
@@ -1640,11 +1263,12 @@ impl App {
     fn max_scroll(&self) -> f32 {
         // The viewport already excludes the padding, so the content scrolls
         // by its height minus that window — the iced `scroll_limit`.
-        (self.content_height() - self.layout().content.h).max(0.0)
+        view::scroll::limit(self.layout().content.h, self.content_height())
     }
 
     fn clamp_scroll(&mut self) {
-        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+        self.scroll =
+            view::scroll::clamp(self.scroll, self.layout().content.h, self.content_height());
     }
 
     /// The scrollbar's clickable track and visible thumb, if the content
@@ -1652,29 +1276,26 @@ impl App {
     ///
     /// Mirrors the iced widget: a `scrollbar_width`-wide bar centred in the
     /// `scrollbar_gutter` strip at the right edge, with a
-    /// `scrollbar_min_thumb` minimum and half-width rounding — all from the
-    /// theme's metrics instead of local constants.
-    fn scrollbar_geometry(&self) -> Option<(Rect, Rect, f32)> {
+    /// `scrollbar_min_thumb` minimum.
+    fn scrollbar_geometry(&self) -> Option<view::Scrollbar> {
         let l = self.layout();
         let metrics = &self.theme.metrics;
         let viewport = l.content.h + self.pad_top() + self.pad_bottom();
         let total = self.content_height() + self.pad_top() + self.pad_bottom();
-        if total <= viewport + 0.5 {
-            return None;
-        }
-        let width = metrics.scrollbar_width;
         let track = Rect::new(
-            l.editor.right() - metrics.scrollbar_gutter * 0.5 - width * 0.5,
+            l.editor.right() - metrics.scrollbar_gutter * 0.5 - metrics.scrollbar_width * 0.5,
             l.find.bottom() + 6.0,
-            width,
+            metrics.scrollbar_width,
             (l.editor.h - l.find.h - 12.0).max(1.0),
         );
-        let max = self.max_scroll();
-        let ratio = if max > 0.0 { self.scroll / max } else { 0.0 };
-        let thumb_h = (track.h * (viewport / total)).max(metrics.scrollbar_min_thumb);
-        let y = track.y + (track.h - thumb_h) * ratio.clamp(0.0, 1.0);
-        let thumb = Rect::new(track.x, y, width, thumb_h);
-        Some((track, thumb, max))
+        view::scroll::scrollbar(
+            self.scroll,
+            self.max_scroll(),
+            viewport,
+            total,
+            track,
+            metrics.scrollbar_min_thumb,
+        )
     }
 
     /// Top of a visual row in window coordinates.
@@ -1712,7 +1333,7 @@ impl App {
         self.clamp_scroll();
         let content_h = self.layout().content.h;
         let row = self.caret_row();
-        self.scroll = view::geometry::ensure_visible(&self.rows, row, content_h, self.scroll);
+        self.scroll = view::scroll::reveal(&self.rows, row, content_h, self.scroll);
         self.clamp_scroll();
     }
 
@@ -1722,9 +1343,7 @@ impl App {
         self.ensure_lines();
         let content_h = self.layout().content.h;
         let row = self.caret_row();
-        let top = self.row_top(row);
-        let height = self.rows.rows.get(row).map_or(0.0, |row| row.height);
-        self.scroll = (top + height / 2.0 - content_h / 2.0).clamp(0.0, self.max_scroll());
+        self.scroll = view::scroll::center(&self.rows, row, content_h);
         self.clamp_scroll();
     }
 
@@ -1881,91 +1500,13 @@ impl App {
     }
 
     fn rebuild_tree(&mut self) {
-        self.tree.clear();
-        let root = self.tree_root.clone();
-        if let Some(root) = root {
-            let name = root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned);
-            if root.is_dir() {
-                self.push_dir(&root, 0);
-            } else if let Some(name) = name {
-                // A single opened file is its own one-row tree.
-                self.tree.push(TreeEntry {
-                    path: root,
-                    name,
-                    depth: 0,
-                    is_dir: false,
-                });
-            }
-        }
+        self.tree = workbench::tree::build(
+            self.tree_root.as_deref(),
+            &self.expanded,
+            self.sort,
+            self.sort_reverse,
+        );
         self.sync_filter();
-    }
-
-    fn push_dir(&mut self, dir: &Path, depth: usize) {
-        let Ok(read) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut folders = Vec::new();
-        let mut files = Vec::new();
-        for entry in read.flatten() {
-            let path = entry.path();
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                if name != ".git" {
-                    folders.push((name, path));
-                }
-            } else if kind.is_file() && is_markdown(&name) {
-                let metadata = entry.metadata().ok();
-                files.push(FileEntry {
-                    name,
-                    path,
-                    modified: metadata.as_ref().and_then(|meta| meta.modified().ok()),
-                    size: metadata.map_or(0, |meta| meta.len()),
-                });
-            }
-        }
-        let by_name = |a: &str, b: &str| {
-            a.to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b))
-        };
-        folders.sort_by(|a, b| {
-            let order = by_name(&a.0, &b.0);
-            if self.sort_reverse {
-                order.reverse()
-            } else {
-                order
-            }
-        });
-        sort_files(&mut files, self.sort, self.sort_reverse);
-
-        for (name, path) in folders {
-            let expanded = self.expanded.contains(&path);
-            self.tree.push(TreeEntry {
-                path: path.clone(),
-                name,
-                depth,
-                is_dir: true,
-            });
-            if expanded {
-                self.push_dir(&path, depth + 1);
-            }
-        }
-        for file in files {
-            self.tree.push(TreeEntry {
-                path: file.path,
-                name: file.name,
-                depth,
-                is_dir: false,
-            });
-        }
     }
 
     /// Re-read the tree from disk, keeping the expanded folders.
@@ -1988,11 +1529,7 @@ impl App {
 
     /// Step through the three orders without touching the direction.
     fn cycle_sort(&mut self) {
-        self.sort = match self.sort {
-            SortMode::Name => SortMode::Modified,
-            SortMode::Modified => SortMode::Size,
-            SortMode::Size => SortMode::Name,
-        };
+        self.sort = self.sort.next();
         self.rebuild_tree();
     }
 
@@ -2056,19 +1593,15 @@ impl App {
 
     fn sidebar_max_scroll(&mut self) -> f32 {
         let (_, view) = self.sidebar_view();
-        (self.sidebar_content_height() - view).max(0.0)
+        view::scroll::limit(view, self.sidebar_content_height())
     }
 
     /// The sidebar list's clickable track and visible thumb, if the rows
     /// overflow the active tab's viewport.
-    fn sidebar_scrollbar(&mut self) -> Option<(Rect, Rect, f32)> {
+    fn sidebar_scrollbar(&mut self) -> Option<view::Scrollbar> {
         let (top, view) = self.sidebar_view();
         let total = self.sidebar_content_height();
-        if total <= view + 0.5 || view < 1.0 {
-            return None;
-        }
         let width = self.theme.metrics.scrollbar_width;
-        let min_thumb = self.theme.metrics.scrollbar_min_thumb;
         let sidebar = self.layout().sidebar;
         let track = Rect::new(
             sidebar.right() - 10.0 - width,
@@ -2077,32 +1610,19 @@ impl App {
             (view - 8.0).max(1.0),
         );
         let max = self.sidebar_max_scroll();
-        let ratio = if max > 0.0 {
-            self.sidebar_scroll / max
-        } else {
-            0.0
-        };
-        let thumb_h = (track.h * (view / total)).max(min_thumb).min(track.h);
-        let y = track.y + (track.h - thumb_h) * ratio.clamp(0.0, 1.0);
-        Some((track, Rect::new(track.x, y, width, thumb_h), max))
+        view::scroll::scrollbar(
+            self.sidebar_scroll,
+            max,
+            view,
+            total,
+            track,
+            self.theme.metrics.scrollbar_min_thumb,
+        )
     }
 
     /// The tree indices the filter leaves visible, in row order.
     fn visible_tree(&self) -> Vec<usize> {
-        let query = self.filter.trim().to_lowercase();
-        if query.is_empty() {
-            return (0..self.tree.len()).collect();
-        }
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        self.tree
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                let name = entry.name.to_lowercase();
-                terms.iter().all(|term| name.contains(term))
-            })
-            .map(|(index, _)| index)
-            .collect()
+        workbench::tree::visible(&self.tree, &self.filter)
     }
 
     /// Row position of `path` in the current visible list.
@@ -2288,12 +1808,7 @@ impl App {
         self.git_focused = false;
         self.focused = false;
         if let Some(find) = self.find.as_mut() {
-            find.show_replace |= replace;
-            find.focus = if replace {
-                FindField::Replace
-            } else {
-                FindField::Find
-            };
+            find.open(replace);
             return;
         }
         let seed = if self.doc.selection().is_empty() {
@@ -2306,21 +1821,9 @@ impl App {
                 text
             }
         };
-        self.find = Some(Find {
-            query: seed,
-            replace: String::new(),
-            focus: if replace {
-                FindField::Replace
-            } else {
-                FindField::Find
-            },
-            show_replace: replace,
-            case_sensitive: false,
-            matches: Vec::new(),
-            current: 0,
-            matches_rev: 0,
-        });
-        self.sync_matches();
+        let mut find = Find::new(seed, replace);
+        find.sync(&self.doc);
+        self.find = Some(find);
         self.find_select_current();
     }
 
@@ -2339,46 +1842,22 @@ impl App {
             return;
         }
         if let Some(find) = self.find.as_mut() {
-            if field == FindField::Replace {
-                find.replace.push_str(&text);
-            } else {
-                find.query.push_str(&text);
-                find.current = 0;
-            }
+            find.insert(&self.doc, field, &text);
         }
-        self.sync_matches();
         self.find_select_current();
     }
 
     /// Recompute the matches of the current query and keep `current` in range.
     fn sync_matches(&mut self) {
-        let Some(find) = self.find.as_ref() else {
-            return;
-        };
-        let matches = self
-            .doc
-            .find_all(&find.query, find.case_sensitive)
-            .into_iter()
-            .map(|range| (range.start, range.end))
-            .collect();
-        let revision = self.doc.revision();
-        let find = self.find.as_mut().expect("checked above");
-        find.matches = matches;
-        find.matches_rev = revision;
-        if find.matches.is_empty() {
-            find.current = 0;
-        } else if find.current >= find.matches.len() {
-            find.current = find.matches.len() - 1;
+        if let Some(find) = self.find.as_mut() {
+            find.sync(&self.doc);
         }
     }
 
     fn find_select_current(&mut self) {
-        let target = self
-            .find
-            .as_ref()
-            .and_then(|find| find.matches.get(find.current).copied());
-        if let Some((start, end)) = target {
-            self.doc.set_selection(Selection::new(start, end));
+        let selection = self.find.as_ref().and_then(|find| find.selection());
+        if let Some(selection) = selection {
+            self.doc.set_selection(selection);
             self.caret_on = true;
             self.center_caret();
         }
@@ -2386,84 +1865,58 @@ impl App {
 
     /// Flip case-sensitive matching and refresh the highlighted matches.
     fn toggle_find_case(&mut self) {
-        let Some(find) = self.find.as_mut() else {
-            return;
-        };
-        find.case_sensitive = !find.case_sensitive;
-        find.current = 0;
-        self.sync_matches();
+        if let Some(find) = self.find.as_mut() {
+            find.toggle_case(&self.doc);
+        }
         self.find_select_current();
     }
 
     /// Show or hide the replacement row.
     fn toggle_find_replace(&mut self) {
-        let Some(find) = self.find.as_mut() else {
-            return;
-        };
-        find.show_replace = !find.show_replace;
-        if !find.show_replace && find.focus == FindField::Replace {
-            find.focus = FindField::Find;
+        if let Some(find) = self.find.as_mut() {
+            find.toggle_replace();
         }
     }
 
     fn find_step(&mut self, forward: bool) {
-        let (len, current) = match self.find.as_ref() {
-            Some(find) => (find.matches.len(), find.current),
-            None => return,
+        let Some(find) = self.find.as_mut() else {
+            return;
         };
-        if len == 0 {
+        if !find.step(forward) {
             self.status = Some("No matches".to_owned());
             return;
-        }
-        let next = if forward {
-            (current + 1) % len
-        } else {
-            (current + len - 1) % len
-        };
-        if let Some(find) = self.find.as_mut() {
-            find.current = next;
         }
         self.find_select_current();
     }
 
     fn replace_current(&mut self) {
-        let Some((start, end, replacement)) = self.find.as_ref().and_then(|find| {
-            find.matches
-                .get(find.current)
-                .map(|&(start, end)| (start, end, find.replace.clone()))
-        }) else {
+        let Some(find) = self.find.as_mut() else {
             return;
         };
-        if self.doc.apply_transaction(Transaction::replace(
-            start..end,
-            replacement,
-            EditKind::Replace,
-        )) {
+        if find.replace_current(&mut self.doc) {
             self.ensure_lines();
         }
-        self.sync_matches();
         self.find_select_current();
         self.scroll_to_caret();
     }
 
     fn replace_all(&mut self) {
-        let Some((query, replacement, case_sensitive, any)) = self.find.as_ref().map(|find| {
-            (
-                find.query.clone(),
-                find.replace.clone(),
-                find.case_sensitive,
-                !find.matches.is_empty(),
-            )
-        }) else {
-            return;
-        };
-        if !any {
-            self.status = Some("No matches".to_owned());
+        let empty = self
+            .find
+            .as_ref()
+            .is_none_or(|find| find.matches.is_empty());
+        if empty {
+            if self.find.is_some() {
+                self.status = Some("No matches".to_owned());
+            }
             return;
         }
-        let count = self.doc.replace_all(&query, &replacement, case_sensitive);
+        let count = self
+            .find
+            .as_mut()
+            .expect("checked above")
+            .replace_all(&mut self.doc);
         self.ensure_lines();
-        self.sync_matches();
         self.scroll_to_caret();
         self.status = Some(format!("Replaced {count}"));
     }
@@ -2476,11 +1929,7 @@ impl App {
         self.cells = g.cells();
         self.ensure_lines();
         self.clamp_scroll();
-        if self
-            .find
-            .as_ref()
-            .is_some_and(|find| find.matches_rev != self.doc.revision())
-        {
+        if self.find.as_ref().is_some_and(|find| find.stale(&self.doc)) {
             self.sync_matches();
         }
         let l = self.layout();
@@ -2504,7 +1953,7 @@ impl App {
         self.draw_context(g, &l);
         // The tooltip floats over the editor too, so it is painted after it.
         if let Some(name) = self.hover_name.clone()
-            && !self.dragging
+            && !self.gestures.dragging()
             && !self.sidebar_drag
             && self.context.is_none()
         {
@@ -2880,9 +2329,10 @@ impl App {
 
     /// The active list's scrollbar, styled like the editor's.
     fn draw_sidebar_scrollbar(&mut self, g: &mut Gfx) {
-        let Some((track, thumb, _)) = self.sidebar_scrollbar() else {
+        let Some(bar) = self.sidebar_scrollbar() else {
             return;
         };
+        let (track, thumb) = (bar.track, bar.thumb);
         let pal = self.pal;
         let radius = track.w * 0.5;
         g.round_fill(track.x, track.y, track.w, track.h, radius, pal.scroll_track);
@@ -3028,7 +2478,7 @@ impl App {
             SortMode::Modified | SortMode::Size => !self.sort_reverse,
         };
         let arrow = if descending { "↓" } else { "↑" };
-        let label = format!("{} {}", self.sort.order_label(), arrow);
+        let label = format!("{} {}", order_label(self.sort), arrow);
         let label_w = g.measure(&label, 11.0, true, false);
         let chevron_w = g.measure_icon("\u{E70D}", 10.0);
         let w = 8.0 + label_w + 3.0 + chevron_w + 6.0;
@@ -3811,8 +3261,8 @@ impl App {
             visuals: &self.visuals,
             card_fences: &self.card_fences,
             palette: &pal,
-            content: paint_rect(content),
-            editor: paint_rect(editor),
+            content,
+            editor,
             gutter: self.theme.metrics.scrollbar_gutter,
             top: content.y - self.scroll,
             base: self.base(),
@@ -3831,20 +3281,15 @@ impl App {
             .hits
             .tasks
             .iter()
-            .map(|(rect, at)| (app_rect(*rect), *at))
+            .map(|(rect, at)| (*rect, *at))
             .collect();
         self.lang_hits = frame
             .hits
             .langs
             .iter()
-            .map(|(rect, range)| (app_rect(*rect), range.clone()))
+            .map(|(rect, range)| (*rect, range.clone()))
             .collect();
-        self.link_hits = frame
-            .hits
-            .links
-            .iter()
-            .map(|rect| app_rect(*rect))
-            .collect();
+        self.link_hits = frame.hits.links.to_vec();
 
         self.draw_composition(g, l);
         self.draw_caret(g, l);
@@ -4168,9 +3613,10 @@ impl App {
     }
 
     fn draw_scrollbar(&mut self, g: &mut Gfx, _l: &Layout) {
-        let Some((track, thumb, _)) = self.scrollbar_geometry() else {
+        let Some(bar) = self.scrollbar_geometry() else {
             return;
         };
+        let (track, thumb) = (bar.track, bar.thumb);
         g.round_fill(
             thumb.x,
             track.y,
@@ -5357,16 +4803,16 @@ impl App {
                 self.git_focused = false;
                 return;
             }
-            if let Some((track, thumb, max)) = self.sidebar_scrollbar() {
-                if thumb.contains(x, y) {
-                    self.sidebar_scroll_drag = Some(y - thumb.y);
+            if let Some(bar) = self.sidebar_scrollbar() {
+                if bar.thumb.contains(x, y) {
+                    self.sidebar_scroll_drag = Some(y - bar.thumb.y);
                     return;
                 }
-                if track.contains(x, y) {
+                if bar.track.contains(x, y) {
                     let (_, view) = self.sidebar_view();
-                    let direction = if y < thumb.y { -1.0 } else { 1.0 };
+                    let direction = if y < bar.thumb.y { -1.0 } else { 1.0 };
                     self.sidebar_scroll =
-                        (self.sidebar_scroll + direction * view * 0.9).clamp(0.0, max);
+                        (self.sidebar_scroll + direction * view * 0.9).clamp(0.0, bar.max);
                     return;
                 }
             }
@@ -5547,17 +4993,17 @@ impl App {
             return;
         }
         if l.editor.contains(x, y)
-            && let Some((track, thumb, max)) = self.scrollbar_geometry()
+            && let Some(bar) = self.scrollbar_geometry()
         {
-            if thumb.contains(x, y) {
-                self.scroll_drag = Some(y - thumb.y);
-                self.dragging = false;
+            if bar.thumb.contains(x, y) {
+                self.scroll_drag = Some(y - bar.thumb.y);
+                self.gestures.release();
                 return;
             }
-            if track.contains(x, y) {
+            if bar.track.contains(x, y) {
                 let page = l.content.h * 0.9;
-                let direction = if y < thumb.y { -1.0 } else { 1.0 };
-                self.scroll = (self.scroll + direction * page).clamp(0.0, max);
+                let direction = if y < bar.thumb.y { -1.0 } else { 1.0 };
+                self.scroll = (self.scroll + direction * page).clamp(0.0, bar.max);
                 self.caret_on = true;
                 return;
             }
@@ -5583,7 +5029,7 @@ impl App {
             };
             self.doc.set_selection(selection);
             self.caret_on = true;
-            self.last_press = None;
+            self.gestures.reset_streak();
             self.commit_typing();
             return;
         }
@@ -5597,59 +5043,29 @@ impl App {
             return;
         }
         if let Some(byte) = self.point_to_caret(g, x, y) {
-            // Ctrl+click follows a link instead of placing a caret; a plain
-            // click keeps editing the label, which source-first requires.
-            if ctrl
-                && self.link_hits.iter().any(|rect| rect.contains(x, y))
-                && let Some(url) = core::markdown::link_at(self.doc.text(), byte)
-            {
-                self.open_link(&url);
-                self.last_press = None;
-                return;
-            }
-            // Shift+click extends the selection from its anchor, so a range
-            // can be taken without dragging.
-            if shift {
-                let anchor = self.doc.selection().anchor;
-                self.doc.set_selection(Selection::new(anchor, byte));
-                self.commit_typing();
-                self.dragging = true;
-                self.caret_on = true;
-                self.last_press = None;
-                return;
-            }
-            // Repeated presses on the same spot select a word, then a line.
-            let now = Instant::now();
-            let streak = match self.last_press {
-                Some((at, previous, count))
-                    if previous == byte && now.duration_since(at) < double_click_interval() =>
-                {
-                    count.saturating_add(1).min(3)
+            let press = self.gestures.press(
+                &mut self.doc,
+                byte,
+                view::session::PressOptions {
+                    shift,
+                    ctrl,
+                    over_link: self.link_hits.iter().any(|rect| rect.contains(x, y)),
+                    now: Instant::now(),
+                    interval: double_click_interval(),
+                },
+            );
+            match press {
+                view::session::Press::OpenLink(url) => self.open_link(&url),
+                view::session::Press::Ignored => {}
+                view::session::Press::Caret | view::session::Press::Range => {
+                    // Like the iced editor, a click never scrolls: the pointer
+                    // is already over the target, and scrolling here used the
+                    // layout from before the reveal, so the line jumped under
+                    // the cursor.
+                    self.commit_typing();
+                    self.caret_on = true;
                 }
-                _ => 1,
-            };
-            self.last_press = Some((now, byte, streak));
-            if streak > 1 {
-                let text = self.doc.text();
-                let range = if streak == 2 {
-                    view::edit::word_range(text, byte)
-                } else {
-                    view::edit::line_range(text, byte)
-                };
-                self.doc
-                    .set_selection(Selection::new(range.start, range.end));
-                self.commit_typing();
-                self.dragging = true;
-                self.caret_on = true;
-                // Like the iced editor, a click never scrolls: the pointer is
-                // already over the target, and scrolling here used the layout
-                // from before the reveal, so the line jumped under the cursor.
-                return;
             }
-            self.doc.set_selection(Selection::caret(byte));
-            self.commit_typing();
-            self.dragging = true;
-            self.caret_on = true;
         }
     }
 
@@ -5664,18 +5080,14 @@ impl App {
             return previous != self.hover;
         }
         if let Some(grab) = self.scroll_drag {
-            if let Some((track, thumb, max)) = self.scrollbar_geometry() {
-                let travel = (track.h - thumb.h).max(1.0);
-                let ratio = ((y - track.y - grab) / travel).clamp(0.0, 1.0);
-                self.scroll = ratio * max;
+            if let Some(bar) = self.scrollbar_geometry() {
+                self.scroll = bar.drag(grab, y);
             }
             return true;
         }
         if let Some(grab) = self.sidebar_scroll_drag {
-            if let Some((track, thumb, max)) = self.sidebar_scrollbar() {
-                let travel = (track.h - thumb.h).max(1.0);
-                let ratio = ((y - track.y - grab) / travel).clamp(0.0, 1.0);
-                self.sidebar_scroll = ratio * max;
+            if let Some(bar) = self.sidebar_scrollbar() {
+                self.sidebar_scroll = bar.drag(grab, y);
             }
             return true;
         }
@@ -5686,14 +5098,14 @@ impl App {
         let mut repaint = previous != self.hover;
         let thumb_hover = self
             .scrollbar_geometry()
-            .is_some_and(|(_, thumb, _)| thumb.contains(x, y));
+            .is_some_and(|bar| bar.thumb.contains(x, y));
         if self.scroll_hover != thumb_hover {
             self.scroll_hover = thumb_hover;
             repaint = true;
         }
         let sidebar_thumb_hover = self
             .sidebar_scrollbar()
-            .is_some_and(|(_, thumb, _)| thumb.contains(x, y));
+            .is_some_and(|bar| bar.thumb.contains(x, y));
         if self.sidebar_scroll_hover != sidebar_thumb_hover {
             self.sidebar_scroll_hover = sidebar_thumb_hover;
             repaint = true;
@@ -5703,7 +5115,7 @@ impl App {
             self.link_hover = link_hover;
             repaint = true;
         }
-        if self.dragging {
+        if self.gestures.dragging() {
             let content = self.layout().content;
             let editor = self.layout().editor;
             // Auto-scroll proportionally to how far the pointer is dragged past
@@ -5725,8 +5137,7 @@ impl App {
             // projection reveals, so hit-test against the lines for it.
             self.ensure_lines();
             if let Some(byte) = self.point_to_caret(g, x, y) {
-                let anchor = self.doc.selection().anchor;
-                self.doc.set_selection(Selection::new(anchor, byte));
+                self.gestures.drag(&mut self.doc, byte);
                 self.caret_on = true;
             }
             repaint = true;
@@ -5735,7 +5146,7 @@ impl App {
     }
 
     pub fn mouse_up(&mut self) {
-        self.dragging = false;
+        self.gestures.release();
         self.scroll_drag = None;
         self.sidebar_scroll_drag = None;
         self.sidebar_drag = false;
@@ -5860,12 +5271,12 @@ impl App {
             self.restore_focus = self.focused;
             self.focused = false;
         }
-        self.dragging = false;
+        self.gestures.release();
+        self.gestures.reset_streak();
         self.scroll_drag = None;
         self.sidebar_scroll_drag = None;
         self.sidebar_drag = false;
         self.context = None;
-        self.last_press = None;
     }
 
     /// Whichever control currently holds the keyboard.
@@ -6091,35 +5502,22 @@ impl App {
                 }
                 '\u{8}' | '\u{7f}' if !control_down() => {
                     if let Some(find) = self.find.as_mut() {
-                        match find.focus {
-                            FindField::Find => {
-                                find.query.pop();
-                                find.current = 0;
-                            }
-                            FindField::Replace => {
-                                find.replace.pop();
-                            }
-                            FindField::None => {}
-                        }
+                        find.backspace(&self.doc);
                     }
-                    self.sync_matches();
                     self.find_select_current();
                 }
                 c if !c.is_control() => {
-                    let mut query_changed = false;
+                    let mut buf = [0u8; 4];
+                    let text = c.encode_utf8(&mut buf);
+                    let query_changed = self
+                        .find
+                        .as_ref()
+                        .is_some_and(|find| find.focus == FindField::Find);
                     if let Some(find) = self.find.as_mut() {
-                        match find.focus {
-                            FindField::Find => {
-                                find.query.push(c);
-                                find.current = 0;
-                                query_changed = true;
-                            }
-                            FindField::Replace => find.replace.push(c),
-                            FindField::None => {}
-                        }
+                        let field = find.focus;
+                        find.insert(&self.doc, field, text);
                     }
                     if query_changed {
-                        self.sync_matches();
                         self.find_select_current();
                     }
                 }
@@ -6212,14 +5610,8 @@ impl App {
             }
             Some(Focus::Find(field)) => {
                 if let Some(find) = self.find.as_mut() {
-                    if field == FindField::Replace {
-                        find.replace.push_str(text);
-                    } else {
-                        find.query.push_str(text);
-                        find.current = 0;
-                    }
+                    find.insert(&self.doc, field, text);
                 }
-                self.sync_matches();
                 self.find_select_current();
             }
             None => {}
@@ -6390,7 +5782,8 @@ impl App {
         // control holds the keyboard: Save, Open, New and the zoom keys fire
         // from the tree, the outline and every field alike. Editing commands
         // stay below the focus gate so a field keeps its own clipboard.
-        if ctrl {
+        // Ctrl+Alt is left to the editor's node commands below.
+        if ctrl && !alt {
             let command = if vk == VK_S.0 {
                 Some(if shift {
                     Command::SaveAs
@@ -6483,6 +5876,32 @@ impl App {
         }
         if vk == VK_DELETE.0 && shift && !ctrl {
             return Some(Command::Cut);
+        }
+        // Ctrl+Alt drives the block-level node commands: digits set the
+        // heading level (0 for body text), arrows promote/demote, U strips
+        // the block's syntax.
+        if ctrl && alt {
+            let handled = if vk == VK_0.0 || vk == VK_NUMPAD0.0 {
+                self.node(view::NodeCommand::SetHeading(None));
+                true
+            } else if (VK_1.0..=VK_6.0).contains(&vk) {
+                self.node(view::NodeCommand::SetHeading(Some((vk - VK_1.0 + 1) as u8)));
+                true
+            } else if vk == VK_UP.0 {
+                self.node(view::NodeCommand::PromoteHeading);
+                true
+            } else if vk == VK_DOWN.0 {
+                self.node(view::NodeCommand::DemoteHeading);
+                true
+            } else if vk == VK_U.0 {
+                self.node(view::NodeCommand::Unwrap);
+                true
+            } else {
+                false
+            };
+            if handled {
+                return None;
+            }
         }
         // Ctrl+Enter adds a table row / list item; Ctrl+Shift+Enter removes it.
         if vk == VK_RETURN.0 && ctrl {
@@ -6600,14 +6019,10 @@ impl App {
         self.context = None;
         self.tree_cursor = self.doc.path().map(Path::to_path_buf);
         if let Some(find) = self.find.as_mut() {
-            find.focus = FindField::None;
-            // Matches are byte ranges into the old buffer. A fresh document
-            // also starts at revision 0, so the revision check alone cannot
-            // tell they are stale; dropping them keeps highlights and
-            // Replace off the new text until it is searched again.
-            find.matches.clear();
-            find.current = 0;
-            find.matches_rev = u64::MAX;
+            // The matches are byte ranges into the old buffer; detaching them
+            // keeps highlights and Replace off the new text until it is
+            // searched again.
+            find.detach();
         }
         // A freshly opened document restarts at revision 0 and may share the
         // old one's selection, so the cache must be dropped: otherwise the
@@ -6627,6 +6042,22 @@ impl App {
             Inline::Link => view::edit::Inline::Link,
         };
         self.intent(view::Intent::Wrap(kind));
+    }
+
+    /// Apply a node-level command through the shared intent, re-projecting
+    /// when the document changed.
+    fn node(&mut self, command: view::NodeCommand) {
+        if view::edit::apply(
+            &mut self.doc,
+            &self.lines,
+            &self.rows,
+            view::Intent::Node(command),
+        )
+        .changed
+        {
+            self.ensure_lines();
+            self.scroll_to_caret();
+        }
     }
 
     /// Grow or shrink the base font size and re-lay out the document.
@@ -7294,6 +6725,10 @@ impl App {
             Command::Bold => self.wrap(Inline::Bold),
             Command::Italic => self.wrap(Inline::Italic),
             Command::Link => self.wrap(Inline::Link),
+            Command::Heading(level) => self.node(view::NodeCommand::SetHeading(level)),
+            Command::PromoteHeading => self.node(view::NodeCommand::PromoteHeading),
+            Command::DemoteHeading => self.node(view::NodeCommand::DemoteHeading),
+            Command::Unwrap => self.node(view::NodeCommand::Unwrap),
             Command::ZoomIn => self.zoom(1.0),
             Command::ZoomOut => self.zoom(-1.0),
             Command::ZoomReset => self.zoom(self.default_size - self.theme.fonts.size),
@@ -7304,6 +6739,9 @@ impl App {
                     "Ctrl+N / Ctrl+O / Ctrl+S          新建、打开、保存\n\
                      Ctrl+Shift+O / Ctrl+Shift+S       打开文件夹、另存为\n\
                      Ctrl+B / Ctrl+I / Ctrl+K          粗体、斜体、链接\n\
+                     Ctrl+Alt+1…6 / Ctrl+Alt+0         设置标题级别、正文\n\
+                     Ctrl+Alt+↑ / Ctrl+Alt+↓           升级、降级标题\n\
+                     Ctrl+Alt+U                        移除块格式\n\
                      Ctrl+F / Ctrl+H                   查找、替换\n\
                      Ctrl+Shift+F                      筛选文件\n\
                      F3 / Shift+F3                     下一处、上一处匹配\n\
@@ -7356,43 +6794,6 @@ fn spawn_theme_studio(theme_request: &Option<String>) -> bool {
 
 fn control_down() -> bool {
     unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 }
-}
-
-/// A Markdown file plus the metadata the tree can sort it by.
-struct FileEntry {
-    name: String,
-    path: PathBuf,
-    modified: Option<std::time::SystemTime>,
-    size: u64,
-}
-
-/// Order one folder's files. The metadata orders put the newest/largest first
-/// and fall back to the name, so equal keys keep a predictable order.
-fn sort_files(files: &mut [FileEntry], mode: SortMode, reverse: bool) {
-    files.sort_by(|a, b| {
-        let by_name = || {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then_with(|| a.name.cmp(&b.name))
-        };
-        let order = match mode {
-            SortMode::Name => by_name(),
-            SortMode::Modified => b.modified.cmp(&a.modified).then_with(by_name),
-            SortMode::Size => b.size.cmp(&a.size).then_with(by_name),
-        };
-        if reverse { order.reverse() } else { order }
-    });
-}
-
-/// Whether a file name is one the editor shows in the tree.
-fn is_markdown(name: &str) -> bool {
-    let Some((_, extension)) = name.rsplit_once('.') else {
-        return false;
-    };
-    ["md", "markdown", "txt"]
-        .iter()
-        .any(|known| extension.eq_ignore_ascii_case(known))
 }
 
 /// The badge tint for a porcelain status letter.
@@ -7592,14 +6993,6 @@ pub(crate) fn wrap_cols_for(width: f32, table_width: f32, base: f32, cells: Cell
     }
 }
 
-fn paint_rect(rect: Rect) -> view::paint::Rect {
-    view::paint::Rect::new(rect.x, rect.y, rect.w, rect.h)
-}
-
-fn app_rect(rect: view::paint::Rect) -> Rect {
-    Rect::new(rect.x, rect.y, rect.w, rect.h)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7760,7 +7153,7 @@ mod tests {
         let narrow = Layout::compute(1200.0, 800.0, 248.0, 0.0, &theme.metrics, false);
         let wide = Layout::compute(1200.0, 800.0, 248.0, 0.0, &theme.metrics, true);
         assert!(narrow.content.w < wide.content.w);
-        assert!(narrow.content.w <= MEASURE + 0.5);
+        assert!(narrow.content.w <= view::layout::MEASURE + 0.5);
         // The column is centred: the extra room splits evenly and the
         // scrollbar gutter is the only asymmetry, reserved on the right.
         let left = narrow.content.x - narrow.editor.x;
@@ -7833,5 +7226,29 @@ mod tests {
         app.set_sidebar_width(9999.0);
         assert!((app.theme.metrics.sidebar_width - SIDEBAR_MAX_W).abs() < f32::EPSILON);
         assert_eq!(app.session().sidebar_width, Some(SIDEBAR_MAX_W));
+    }
+
+    #[test]
+    fn heading_commands_set_promote_and_clear_the_level() {
+        let mut app = app();
+        app.doc.insert_text("Title", EditKind::Insert);
+        app.doc.set_selection(Selection::caret(2));
+        app.node(view::NodeCommand::SetHeading(Some(2)));
+        assert_eq!(app.doc.text(), "## Title");
+        assert_eq!(app.doc.selection().head, 5, "the caret keeps its text");
+        app.node(view::NodeCommand::PromoteHeading);
+        assert_eq!(app.doc.text(), "# Title");
+        app.node(view::NodeCommand::SetHeading(None));
+        assert_eq!(app.doc.text(), "Title");
+    }
+
+    #[test]
+    fn the_format_menu_exposes_the_node_commands() {
+        let rows = menu_rows(Menu::Format);
+        assert!(rows.contains(&MenuRow::Command(Command::Heading(Some(1)))));
+        assert!(rows.contains(&MenuRow::Command(Command::Heading(None))));
+        assert!(rows.contains(&MenuRow::Command(Command::PromoteHeading)));
+        assert!(rows.contains(&MenuRow::Command(Command::DemoteHeading)));
+        assert!(rows.contains(&MenuRow::Command(Command::Unwrap)));
     }
 }

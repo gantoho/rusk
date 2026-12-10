@@ -344,27 +344,61 @@ impl Line {
     }
 }
 
+/// Whether the editing surface currently reveals syntax around its caret.
+///
+/// This is presentation policy, not shell state: every UI backend derives the
+/// same reveal from the same two inputs (does the editor hold the keyboard,
+/// and where is the selection), so a shell switch cannot change how markers
+/// appear.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reveal {
+    /// The editor does not hold the keyboard: no block is active, so every
+    /// marker stays hidden.
+    #[default]
+    Hidden,
+    /// The selection whose enclosing constructs reveal their markers.
+    At(Selection),
+}
+
+impl Reveal {
+    #[must_use]
+    pub fn from_focus(focused: bool, selection: Selection) -> Self {
+        if focused {
+            Self::At(selection)
+        } else {
+            Self::Hidden
+        }
+    }
+
+    #[must_use]
+    pub fn selection(self) -> Option<Selection> {
+        match self {
+            Self::Hidden => None,
+            Self::At(selection) => Some(selection),
+        }
+    }
+}
+
 /// Build the display lines for the current document revision and selection.
 ///
 /// The result keeps **one display line per source line**; wrapping is a
 /// painting concern and is derived later by [`rows`].
 pub fn build(doc: &mut Document, theme: &theme::Theme, images: &dyn ImageSizing) -> Rendered {
-    let reveal = doc.selection();
-    build_with_reveal(doc, theme, images, Some(reveal))
+    let reveal = Reveal::At(doc.selection());
+    build_with_reveal(doc, theme, images, reveal)
 }
 
 /// Build the rendered lines, revealing syntax only around `reveal`.
 ///
-/// `None` means the editor does not hold the keyboard: no block is active, so
-/// every marker stays hidden. This mirrors the iced widget, where an unfocused
-/// editor has no active node. It matters when a document opens unfocused with
-/// its caret parked at the first block's content start: a heading would
-/// otherwise show its hashes without any caret on screen.
+/// [`Reveal::Hidden`] is what an editor without the keyboard reports: it
+/// matters when a document opens unfocused with its caret parked at the first
+/// block's content start, where a heading would otherwise show its hashes
+/// without any caret on screen.
 pub fn build_with_reveal(
     doc: &mut Document,
     theme: &theme::Theme,
     images: &dyn ImageSizing,
-    reveal: Option<Selection>,
+    reveal: Reveal,
 ) -> Rendered {
     let source = doc.text().to_owned();
     let mode = doc.mode();
@@ -392,7 +426,7 @@ pub fn build_with_reveal(
         ViewMode::Projection => projection_lines(
             &source,
             parsed,
-            reveal,
+            reveal.selection(),
             base,
             line_height,
             base_dir.as_deref(),
@@ -847,14 +881,14 @@ pub fn update(
         lines,
         visuals,
         card_fences,
-        Some(reveal),
+        Reveal::At(reveal),
     )
 }
 
-/// [`update`] with an explicit reveal selection.
+/// [`update`] with an explicit reveal state.
 ///
-/// `reveal` is `None` while the editor is unfocused: the caret position no
-/// longer echoes any syntax, so a freshly opened document renders fully even
+/// [`Reveal::Hidden`] is what an unfocused editor reports: the caret position
+/// no longer echoes any syntax, so a freshly opened document renders fully even
 /// though its selection sits at the first block's content start.
 #[allow(clippy::too_many_arguments)]
 pub fn update_with_reveal(
@@ -865,8 +899,9 @@ pub fn update_with_reveal(
     lines: &mut Vec<Line>,
     visuals: &mut Vec<Visual>,
     card_fences: &mut Vec<usize>,
-    reveal: Option<Selection>,
+    reveal: Reveal,
 ) -> bool {
+    let reveal = reveal.selection();
     let mode = doc.mode();
     let revision = doc.revision();
     let typing = doc.typing_line();

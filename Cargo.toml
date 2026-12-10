@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/core", "crates/theme", "crates/view", "crates/app", "crates/native"]
+members = [
+    "crates/core",
+    "crates/theme",
+    "crates/view",
+    "crates/workbench",
+    "crates/app",
+    "crates/native",
+]
 resolver = "2"
 
 [workspace.package]
@@ -13,6 +20,7 @@ repository = "https://github.com/gantoho/rusk"
 core = { path = "crates/core" }
 theme = { path = "crates/theme" }
 view = { path = "crates/view" }
+workbench = { path = "crates/workbench" }
 
 [profile.release]
 lto = "thin"

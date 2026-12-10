@@ -6,9 +6,10 @@ mod app;
 mod cli;
 mod clipboard_image;
 mod gfx;
-mod git;
 mod images;
 mod inspector;
+mod layout;
+mod menu;
 mod paint;
 mod platform;
 mod session;
@@ -1522,96 +1523,6 @@ fn paint(state: &mut Window) {
     unsafe {
         let _ = EndPaint(state.hwnd, &paintstruct);
     }
-}
-
-#[allow(dead_code)]
-unsafe fn show_menu(hwnd: HWND, index: usize) -> Option<Command> {
-    let menu = match unsafe { CreatePopupMenu() } {
-        Ok(menu) => menu,
-        Err(_) => return None,
-    };
-    let item = |id: usize, label: PCWSTR| unsafe {
-        let _ = AppendMenuW(menu, MF_STRING, id, label);
-    };
-    let separator = || unsafe {
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    };
-
-    match index {
-        0 => {
-            item(MENU_FILE_NEW, w!("New\tCtrl+N"));
-            item(MENU_FILE_OPEN, w!("Open…\tCtrl+O"));
-            item(MENU_FILE_OPEN_FOLDER, w!("Open Folder…\tCtrl+Shift+O"));
-            item(MENU_FILE_RENAME, w!("Rename…\tF2"));
-            separator();
-            item(MENU_FILE_SAVE, w!("Save\tCtrl+S"));
-            item(MENU_FILE_SAVE_AS, w!("Save As…\tCtrl+Shift+S"));
-            separator();
-            item(MENU_FILE_SETTINGS, w!("Settings…\tCtrl+,"));
-            separator();
-            item(MENU_FILE_EXIT, w!("Exit"));
-        }
-        1 => {
-            item(MENU_EDIT_UNDO, w!("Undo\tCtrl+Z"));
-            item(MENU_EDIT_REDO, w!("Redo\tCtrl+Y"));
-            separator();
-            item(MENU_EDIT_CUT, w!("Cut\tCtrl+X"));
-            item(MENU_EDIT_COPY, w!("Copy\tCtrl+C"));
-            item(MENU_EDIT_PASTE, w!("Paste\tCtrl+V"));
-            separator();
-            item(MENU_EDIT_SELECT_ALL, w!("Select All\tCtrl+A"));
-            separator();
-            item(MENU_EDIT_FIND, w!("Find\tCtrl+F"));
-            item(MENU_EDIT_REPLACE, w!("Replace\tCtrl+H"));
-        }
-        2 => {
-            item(MENU_EDIT_BOLD, w!("Bold\tCtrl+B"));
-            item(MENU_EDIT_ITALIC, w!("Italic\tCtrl+I"));
-            item(MENU_EDIT_LINK, w!("Link\tCtrl+K"));
-        }
-        3 => {
-            item(MENU_VIEW_SIDEBAR, w!("Toggle Sidebar"));
-            item(MENU_VIEW_MODE, w!("Toggle Source / Projection\tCtrl+M"));
-            separator();
-            item(MENU_VIEW_MEASURE, w!("Toggle Reading Width\tCtrl+Shift+M"));
-            item(MENU_VIEW_ZOOM_IN, w!("Zoom In\tCtrl++"));
-            item(MENU_VIEW_ZOOM_OUT, w!("Zoom Out\tCtrl+-"));
-            item(MENU_VIEW_ZOOM_RESET, w!("Reset Zoom\tCtrl+0"));
-            separator();
-            item(MENU_VIEW_SORT_NAME, w!("Sort Files by Name"));
-            item(MENU_VIEW_SORT_MODIFIED, w!("Sort Files by Modified"));
-            item(MENU_VIEW_SORT_SIZE, w!("Sort Files by Size"));
-            item(MENU_VIEW_REFRESH, w!("Refresh Files\tF5"));
-        }
-        4 => {
-            item(MENU_THEME_STUDIO, w!("Theme Studio…"));
-            item(MENU_THEME_LAB, w!("Theme Lab (Browser)…"));
-        }
-        _ => {
-            item(MENU_HELP_SHORTCUTS, w!("Keyboard Shortcuts"));
-            item(MENU_HELP_ABOUT, w!("About Rusk"));
-        }
-    }
-
-    let mut point = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut point);
-    }
-    let result = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-            point.x,
-            point.y,
-            None,
-            hwnd,
-            None,
-        )
-    };
-    unsafe {
-        let _ = DestroyMenu(menu);
-    }
-    command_for(result.0 as usize)
 }
 
 fn command_for(id: usize) -> Option<Command> {

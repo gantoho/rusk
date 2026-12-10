@@ -8,10 +8,12 @@ pub mod document;
 pub mod edit;
 pub mod markdown;
 pub mod nodes;
+pub mod ops;
 pub mod projection;
 pub mod search;
 pub mod selection;
 pub mod structure;
+pub mod syntax;
 pub mod text;
 pub mod transaction;
 
