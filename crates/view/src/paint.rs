@@ -3,7 +3,7 @@
 //! The shell no longer decides *what* the editor looks like: this module walks
 //! the rendered lines, wraps, block spans, selection and find matches and emits
 //! plain shapes (rectangles, lines, styled text, images) plus the hit boxes for
-//! tasks, fence badges and links. Any renderer — Direct2D, iced, a test canvas —
+//! tasks, fence badges and links. Any renderer — Direct2D, a test canvas —
 //! only has to replay [`Frame::shapes`] in order.
 //!
 //! Coordinates are window DIPs, exactly as the caller's viewport.
@@ -122,7 +122,7 @@ pub struct Editor<'a> {
     pub base: f32,
     pub line_height: f32,
     /// The card corner radius; quote bands derive theirs from it the way the
-    /// iced widget does: `(card_radius * 0.5).max(2.0)`.
+    /// reference widget does: `(card_radius * 0.5).max(2.0)`.
     pub card_radius: f32,
     pub mode: ViewMode,
     pub selection: Selection,
@@ -172,7 +172,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
         hits: Hits::default(),
     };
 
-    // A subtle tint behind the caret's own visual row, like the iced editor.
+    // A subtle tint behind the caret's own visual row, like the reference editor.
     // Unlike the block decorations, it spans the whole editor row: it marks the
     // active line rather than an object, so it runs past the prose column.
     if focus && selection.is_caret() && !lines.is_empty() {
@@ -197,7 +197,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
     }
 
     // Inline-code and math chips sit under the selection highlight. A card's
-    // own rows are already tinted as code, so the iced editor skips runs that
+    // own rows are already tinted as code, so the reference editor skips runs that
     // fall inside a code/front-matter/math card; otherwise a revealed fence
     // row paints an inline-code chip over its backticks. The card lines are
     // folded into one bitmap up front: testing every run against every visual
@@ -264,7 +264,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
     }
 
     // Find matches sit under the selection highlight, like the code chips;
-    // the iced widget draws them before the selection so an active selection
+    // the reference widget draws them before the selection so an active selection
     // covers its own matches. The current hit also gets a caret-coloured
     // outline so it stands out beyond opacity.
     for (match_index, &(start, end)) in matches.iter().enumerate() {
@@ -392,7 +392,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
                 if x2 > x1 {
                     // The engine's selection rects are as tall as the line
                     // itself; the previous 3 px inset shrank every highlight
-                    // below what the iced renderer draws.
+                    // below what the reference renderer draws.
                     frame.shapes.push(Shape::Fill {
                         rect: Rect::new(x1, y, x2 - x1, line.text_h),
                         radius: 2.0,
@@ -452,7 +452,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
         // inflates for faces taller than the line. The reference engine lays a
         // row out once around its tallest run, so one baseline is shared.
         //
-        // Headings are the exception: the iced shell paints them with a
+        // Headings are the exception: the reference shell paints them with a
         // centred text overlay instead of the engine, so they keep the plain
         // face-based shift.
         let shift = if line.kind.level().is_some() {
@@ -465,7 +465,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
             measure.baseline_shift_for(&line.text, size, line.text_h)
         };
         let mut gy = gy + shift;
-        // A task box is drawn on a taller face, and the iced engine puts every
+        // A task box is drawn on a taller face, and the reference engine puts every
         // run of a line on the tallest run's baseline. Without this the whole
         // row (box and text alike) sat one DIP above the reference.
         if mode == ViewMode::Projection
@@ -598,7 +598,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
                     continue;
                 }
                 let color = if mode == ViewMode::Projection && line.kind.level().is_some() {
-                    // The iced renderer paints a heading as one scaled run in a
+                    // The reference renderer paints a heading as one scaled run in a
                     // single colour: the `#` markers and any inline emphasis are
                     // covered by that overlay, so they must not tint separately.
                     base_color
@@ -629,7 +629,7 @@ pub fn editor(input: Editor<'_>) -> Frame {
                     color,
                 });
                 if run.style.link && !run.style.code && !run.style.image {
-                    // The iced engine measures its run boxes as 1.4 em tall and
+                    // The reference engine measures its run boxes as 1.4 em tall and
                     // draws the link rule 2 DIP above their bottom, so the rule
                     // sits clear of the descenders. The row box is far taller
                     // than the run, so derive the same spot from the face.
@@ -740,7 +740,7 @@ pub fn visuals_of(
         // A code card with no language badge spends its whole opener row on
         // blank padding. Trim that row down to the footer height so an
         // unlabelled block has equal space above and below its code, exactly
-        // like the iced editor.
+        // like the reference editor.
         let mut y = y;
         let mut height = height;
         if visual.kind == VisualKind::Code
@@ -879,7 +879,7 @@ pub fn visuals_of(
                 }
             }
             VisualKind::Quote(depth) => {
-                // The iced widget rounds the band with half the card radius,
+                // The reference widget rounds the band with half the card radius,
                 // floored at 2: `(card_radius * 0.5).max(2.0)`.
                 let radius = (card_radius * 0.5).max(2.0);
                 shapes.push(Shape::Fill {
@@ -984,7 +984,7 @@ fn line_extras(
         let card_x = x0 + inset;
         let label = language.as_str();
         let font_size = (line.size * 0.78).round();
-        // The iced widget sizes the chip from the 0.62 em label estimate and
+        // The reference widget sizes the chip from the 0.62 em label estimate and
         // only measures the face to centre the glyphs inside it, and it draws
         // the label on the monospace face (`ui.font`), not the UI face.
         let text_w = measure.width(label, font_size, false, false);
@@ -1003,7 +1003,7 @@ fn line_extras(
             width: 1.0,
             color: palette.card_border,
         });
-        // The iced widget centres the label's typographic box in the chip, so
+        // The reference widget centres the label's typographic box in the chip, so
         // start from a box `font_size` tall around the chip's middle and let
         // the backend move the baseline.
         let dy = measure.baseline_shift_for(label, font_size, font_size);
@@ -1091,7 +1091,7 @@ fn line_color(palette: &Palette, kind: Kind, level: Option<u8>) -> theme::Color 
             palette.heading[index]
         }
         // Code, metadata and quote bodies use the editor's default text
-        // colour, like the iced engine; only highlighted tokens tint.
+        // colour, like the reference engine; only highlighted tokens tint.
         Kind::Code | Kind::Meta | Kind::Quote => palette.text,
         Kind::Rule => palette.rule,
         Kind::Table | Kind::List | Kind::Body => palette.text,
@@ -1110,7 +1110,7 @@ fn run_color(
         palette.syntax
     } else if style.image {
         // An image (and its `[image] ` placeholder) borrows the editor's own
-        // image colour; the iced `format_style` checks `style.image` before
+        // image colour; the reference `format_style` checks `style.image` before
         // every other inline class.
         palette.image
     } else if style.code {
@@ -1118,7 +1118,7 @@ fn run_color(
     } else if style.link {
         palette.link
     } else if style.math {
-        // Math keeps the italic face but is tinted like inline code — the iced
+        // Math keeps the italic face but is tinted like inline code — the reference
         // renderer returns `color: Some(ui.editor.code)` for it.
         palette.inline_code
     } else if style.footnote {

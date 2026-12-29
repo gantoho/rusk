@@ -19,7 +19,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use super::LabEvent;
 use super::css::{self, Diagnostic};
 
-const PAGE: &str = include_str!("../../../app/assets/theme-lab.html");
+const PAGE: &str = include_str!("../../assets/theme-lab.html");
 const RECV_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The thread-side handle returned to [`super::Lab`].

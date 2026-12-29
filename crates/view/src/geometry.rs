@@ -27,7 +27,7 @@ pub enum Face {
 ///
 /// A task checkbox is a symbol glyph: the editor face advances `☐` and `☑` by
 /// different amounts (23 vs 31 DIP), so toggling an item shifted the text after
-/// the box. The iced shell pins the whole run to a face where both boxes share
+/// the box. The reference shell pins the whole run to a face where both boxes share
 /// one advance; the other shells follow so the drawn glyphs, the caret and the
 /// hit boxes all agree.
 #[must_use]
@@ -56,7 +56,7 @@ pub trait TextMeasure {
     /// Distance between the top of a line box and the glyph box, when the
     /// shell centres the face's ascent and descent inside `line_h`.
     ///
-    /// The iced shell's engine (`cosmic-text`) centres the glyph box in the
+    /// The reference shell's engine (`cosmic-text`) centres the glyph box in the
     /// line, while top-aligned DirectWrite text sits the half-leading higher.
     /// Faces taller than the line (headings) yield zero, so scaled text keeps
     /// its existing placement.
@@ -143,7 +143,7 @@ pub trait TextMeasure {
 ///
 /// `narrow` is the advance of one narrow cell in em, measured from the face the
 /// shell actually resolves. `width` is already the text column with the
-/// scrollbar gutter subtracted, so it spends the whole budget: the iced engine
+/// scrollbar gutter subtracted, so it spends the whole budget: the reference engine
 /// wraps against exactly this width.
 #[must_use]
 pub fn cell_columns(width: f32, base: f32, narrow: f32) -> f32 {
@@ -561,13 +561,13 @@ pub fn source_at<M: TextMeasure + ?Sized>(
     }
     // `content_y` already includes the padding above the first line; `pad_top`
     // only widens the click bound so a press in that padding lands on the
-    // nearest line, like the iced engine's click.
+    // nearest line, like the reference engine's click.
     if y < content_y - pad_top - 8.0 || y > content_y + content_h + 8.0 {
         return None;
     }
     let top = content_y - scroll;
     // Clamp above the first row and below the last one: a click in the padding
-    // still has to land on the nearest line, like the iced engine's click.
+    // still has to land on the nearest line, like the reference engine's click.
     let mut index = rows.rows.len() - 1;
     for (i, row) in rows.rows.iter().enumerate() {
         if y < top + row.top + row.height {

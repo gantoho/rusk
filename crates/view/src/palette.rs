@@ -85,14 +85,14 @@ pub struct Palette {
     pub status_muted: Color,
     pub status_accent: Color,
     pub status_border: Color,
-    /// Text inputs, resolved exactly like the iced `input_style`.
+    /// Text inputs, resolved exactly like the reference `input_style`.
     pub input_bg: Color,
     pub input_text: Color,
     pub input_placeholder: Color,
     pub input_border: Color,
     pub input_focus_border: Color,
     pub input_selection: Color,
-    /// Action buttons, resolved exactly like the iced `action_button`.
+    /// Action buttons, resolved exactly like the reference `action_button`.
     pub button_bg: Color,
     pub button_text: Color,
     pub button_border: Color,
@@ -112,7 +112,7 @@ pub fn resolve(theme: &Theme) -> Palette {
         .unwrap_or(shell.sidebar_bg);
     let tree = &theme.colors.regions.tree;
     let tree_bg = tree.background.unwrap_or(sidebar);
-    // Every region token falls back exactly like the iced shell resolves it.
+    // Every region token falls back exactly like the reference shell resolves it.
     let status = &theme.colors.regions.status_bar;
     let tabs = &theme.colors.regions.tabs;
     let input = &theme.colors.regions.input;
@@ -152,7 +152,7 @@ pub fn resolve(theme: &Theme) -> Palette {
         scroll_track: editor.scroll_track,
         scroll_thumb: editor.scroll_thumb,
         scroll_thumb_active: editor.scroll_thumb_active,
-        // The iced editor tints the selection colour itself: `background =
+        // The reference editor tints the selection colour itself: `background =
         // ui().editor.selection; background.a *= 0.4` for a plain hit and
         // `*= 0.85` for the active one, so find highlights track the theme's
         // selection instead of a fixed accent.

@@ -247,7 +247,7 @@ pub fn page_move(
 /// The source byte one **displayed** character to the left or right.
 ///
 /// Motion follows the projection, not the canonical bytes: hidden markers are
-/// crossed as if they had no width, exactly like the iced text engine. Walking
+/// crossed as if they had no width, exactly like the reference text engine. Walking
 /// stops as soon as the source head actually changes, so a structural prefix
 /// (a bullet or quote mark that snaps the caret to its end) cannot trap it.
 fn horizontal(lines: &[Line], head: usize, right: bool) -> Option<usize> {
@@ -364,7 +364,7 @@ fn vertical_by(
     // The editor face is monospaced and only the size changes between kinds, so
     // a character column maps to DIPs by the size ratio. Converting through
     // that ratio keeps the caret at the same screen column when the next row is
-    // a heading of a different size, like the iced engine's pixel column.
+    // a heading of a different size, like the reference engine's pixel column.
     let scale = if target_line.size > 0.0 {
         line.size / target_line.size
     } else {

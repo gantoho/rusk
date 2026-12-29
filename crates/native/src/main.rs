@@ -14,6 +14,7 @@ mod paint;
 mod platform;
 mod session;
 mod studio;
+mod text_input;
 mod theme_fields;
 mod theme_lab;
 mod theme_ui;
@@ -172,13 +173,13 @@ fn main() {
         .unwrap_or_else(|_| theme::LoadedTheme::builtin().theme);
 
     if theme_studio {
-        // The workbench gets a window of its own, the way the iced shell
+        // The workbench gets a window of its own, the way the reference shell
         // spawns `--theme-studio` as a separate process.
         if let Err(error) = unsafe { run_studio(theme, theme_request) } {
             platform::message(
                 HWND::default(),
-                "Rusk Theme Studio",
-                &format!("Rusk Theme Studio could not start: {error}"),
+                "Rusk 主题工作台",
+                &format!("Rusk 主题工作台无法启动：{error}"),
             );
         }
         return;
@@ -208,11 +209,7 @@ fn main() {
             remembered.sidebar_width,
         )
     } {
-        platform::message(
-            HWND::default(),
-            "Rusk",
-            &format!("Rusk could not start: {error}"),
-        );
+        platform::message(HWND::default(), "Rusk", &format!("Rusk 无法启动：{error}"));
     }
 }
 
@@ -361,10 +358,7 @@ fn window_icon(instance: HINSTANCE) -> HICON {
     if let Ok(icon) = unsafe { LoadIconW(Some(instance), name) } {
         return icon;
     }
-    let path = wide(&format!(
-        "{}/../app/assets/rusk.ico",
-        env!("CARGO_MANIFEST_DIR")
-    ));
+    let path = wide(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rusk.ico"));
     unsafe {
         LoadImageW(
             None,
@@ -389,7 +383,7 @@ struct StudioWindow {
     pal: theme_ui::Palette,
 }
 
-/// Run the Theme Studio as a standalone top-level window, the way the iced
+/// Run the Theme Studio as a standalone top-level window, the way the reference
 /// shell spawns `--theme-studio` as a separate process.
 unsafe fn run_studio(
     theme: theme::Theme,
@@ -437,7 +431,7 @@ unsafe fn run_studio(
         CreateWindowExW(
             WS_EX_APPWINDOW,
             class_name,
-            w!("Rusk Theme Studio"),
+            w!("Rusk 主题工作台"),
             WS_OVERLAPPEDWINDOW,
             0,
             0,
@@ -507,9 +501,9 @@ fn studio_dip(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
 /// Keep the native title bar in step with the draft's dirty state.
 fn sync_studio_title(state: &StudioWindow) {
     let title = if state.studio.dirty(&state.theme) {
-        "Rusk Theme Studio •"
+        "Rusk 主题工作台 •"
     } else {
-        "Rusk Theme Studio"
+        "Rusk 主题工作台"
     };
     unsafe {
         let _ = SetWindowTextW(state.hwnd, PCWSTR(wide(title).as_ptr()));
@@ -689,12 +683,13 @@ unsafe extern "system" fn studio_wndproc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
             // Alt with no chord belongs to the window menu, not the studio.
             if (lparam.0 & (1 << 29)) != 0 && !ctrl {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             let vk = wparam.0 as u16;
-            let action = state.studio.key(vk, ctrl, &mut state.theme);
+            let action = state.studio.key(vk, ctrl, shift, &mut state.theme);
             match action {
                 studio::Action::None => {}
                 studio::Action::Close => {
@@ -1388,7 +1383,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // actually clicked.
             sync_ime(state);
             unsafe {
-                // 530 ms per half-cycle gives the iced widget's 1.06 s caret
+                // 530 ms per half-cycle gives the reference widget's 1.06 s caret
                 // blink (`subsec_millis() % 1060 < 530`), not a flat second.
                 SetTimer(Some(hwnd), 1, 530, None);
                 SetTimer(

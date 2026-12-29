@@ -17,6 +17,7 @@
 //! a word does, how a block echoes itself — stays exactly the same.
 
 pub mod edit;
+pub mod export;
 pub mod find;
 pub mod geometry;
 pub mod highlight;
@@ -26,6 +27,7 @@ pub mod palette;
 pub mod render;
 pub mod scroll;
 pub mod session;
+pub mod text_field;
 
 pub use edit::{Inline, Intent, Motion, NodeCommand, Outcome};
 pub use geometry::{TextMeasure, caret_point, cell_columns, font_for, line_x, source_at};
@@ -37,3 +39,4 @@ pub use render::{
     update_with_reveal,
 };
 pub use scroll::Scrollbar;
+pub use text_field::TextField;

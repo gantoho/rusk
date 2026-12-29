@@ -9,6 +9,7 @@
 *.json text eol=lf
 *.lock text eol=lf
 *.html text eol=lf
+crates/view/tests/golden/*.txt text eol=lf
 
 *.png binary
 *.jpg binary

@@ -207,7 +207,7 @@ color = "#ffe9b0"
 
 | 现有常量 | 主题 token |
 | --- | --- |
-| 原 `app/theme.rs` 的 `WINDOW_BG`…`INK`（已迁移） | `colors.shell.*` |
+| 旧版硬编码色板的 `WINDOW_BG`…`INK`（已迁移） | `colors.shell.*` |
 | `editor.rs` 的 `BACKGROUND`、`TEXT`、`BOLD`、`EMPHASIS` | `colors.editor.*` |
 | `CARET`、`SELECTION`、`SYNTAX`、`CODE`、`CODE_BG`、`LINK` | `colors.editor.*` |
 | `CARD_BG`、`CARD_BORDER`、`RULE`、`IMAGE`、`BULLET` | `colors.editor.*` |
@@ -249,7 +249,7 @@ color = "#ffe9b0"
 
 ## 7. CLI
 
-GUI 启动前分流，CLI 路径不会初始化 iced。
+GUI 启动前分流，CLI 路径不会创建窗口。
 
 ```powershell
 rusk theme list                    # 名称、来源（builtin/project/global）、格式、路径
@@ -279,7 +279,7 @@ Schema 输出到 stdout。
 
 ### 8.1 设置（Settings）
 
-菜单栏「主题 → 设置…」打开。
+菜单栏「文件 → 设置…」打开。
 
 设置是一个**居中的模态对话框**，左侧是分类（主题 / 字体 / 外观 / 行为），右侧是
 当前分类的详情，底部是保存操作。对话框使用与主界面、主题工作台完全相同的主题
@@ -351,7 +351,7 @@ HTTP 服务，再用系统浏览器打开页面：
 - token 以 `--` 开头的 CSS 变量暴露：`shell.window_bg` → `--shell-window-bg`，
   点号与下划线统一换成连字符；颜色为 `#RRGGBB[AA]`，度量与字号/行高为数值（可带
   `px`）。未知变量只警告不静默丢弃；非法颜色或越界数值报错并保留上一个值。
-- 预览通过通道回到应用主线程，用与设置面板相同的 `theme_ui::install` 路径即时生效，
+- 预览通过通道回到应用主线程，用与设置面板相同的主题应用路径即时生效，
   **不写文件**；只有「保存 TOML」才落盘。实验室打开时若没有当前主题文件，会写入
   项目主题目录（无项目时写入全局目录），并移除 `extends` 以保证文件自包含。
 - 第一阶段只映射全部颜色 token 与现有度量/字体（圆角、卡片圆角、侧栏宽度、内容
@@ -368,31 +368,33 @@ token 名，并显示对比度警告；保存主题文件后自动热重载。
 ## 9. 代码结构
 
 ```
-crates/theme/            # 不依赖 iced
+crates/theme/            # 不依赖 GUI
   src/lib.rs             # 对外 API：Theme、load、list、validate、schema
   src/model.rs           # token 结构体与默认值（内置 dark / light）
   src/loader.rs          # TOML/JSON 解析、extends 合并、错误类型
   src/metrics.rs         # 对比度诊断
   src/schema.rs          # 内嵌 theme.schema.json
 
-crates/app/
-  src/theme_ui.rs        # Theme -> iced::Color/Font/尺寸的转换与样式缓存
+crates/native/
+  src/theme_ui.rs        # Theme -> Direct2D 颜色 / 字体与尺寸的转换与缓存
+  src/theme_fields.rs    # 可编辑颜色 token 的读写与区域回退
   src/inspector.rs       # 只读 Theme Inspector
-  src/settings.rs        # 设置对话框（主题 token 渲染）与颜色 token 表
+  src/app.rs             # 设置对话框（主题 token 渲染）与主界面主题应用
   src/studio.rs          # 独立主题工作台窗口（只读示例 + token 编辑）
   src/theme_lab/         # 浏览器主题实验室：CSS 变量映射、loopback 服务、内嵌页面
-  src/native_dialog.rs   # 系统原生颜色/字体对话框
+  src/platform.rs        # 系统原生颜色/字体对话框
   src/cli.rs             # theme 子命令与启动参数解析
+  assets/theme-lab.html  # 内嵌主题实验室页面
 ```
 
 - `crates/theme` 只依赖 `serde`、`toml`、`serde_json`，可在无 GUI 环境下测试与发布。
-- app 层删除硬编码色板，组件接收 `&Theme`；编辑器在主题变化时重建样式缓存与排版缓存。
-- 现有 iced 样式函数改为从主题取值，不再引用硬编码常量。
+- 原生外壳不含硬编码色板，绘制从当前 `Theme` 解析语义颜色；主题变化时重建样式与排版缓存。
+- `view` 只通过 `Palette` 读取颜色，不直接依赖具体绘制后端。
 
 ## 10. 迁移阶段与验收
 
-1. **模型落地**：新增 `crates/theme`，`builtin:dark` 按现有常量逐值写入；app 全量改读；
-   验收：截图与改造前一致，现有 app 61 + core 59 测试全绿，新增解析/合并/默认值测试。
+1. **模型落地**：新增 `crates/theme`，`builtin:dark` 按现有常量逐值写入；界面全量改读；
+   验收：截图与改造前一致，现有测试全绿，新增解析/合并/默认值测试。
 2. **加载链路**：双格式、目录发现、名称解析、`--theme`/`RUSK_THEME`、错误兜底；
    验收：临时目录测试覆盖优先级、同名覆盖、继承链与循环检测、坏文件回退。
 3. **热重载**：文件监听/轮询、去抖、状态栏错误；

@@ -6,7 +6,7 @@ use view::paint::Rect;
 use crate::menu::Menu;
 
 /// The single chrome row: title, menu and window controls share it, like the
-/// iced shell's 28 DIP bar.
+/// reference shell's 28 DIP bar.
 pub const TITLE_H: f32 = 28.0;
 pub(crate) const STATUS_H: f32 = 29.0;
 pub(crate) const FIND_H: f32 = 44.0;
@@ -20,7 +20,7 @@ pub(crate) const SIDEBAR_MAX_W: f32 = 480.0;
 /// header rule sits at 80, the filter field occupies 86–110 and the card
 /// begins 4 DIP under it.
 pub(crate) const FILES_TOP: f32 = 114.0;
-/// The Files rows: 28 DIP tall with a 1 DIP gap, the iced tree's rhythm.
+/// The Files rows: 28 DIP tall with a 1 DIP gap, the reference tree's rhythm.
 pub(crate) const TREE_ROW_H: f32 = 28.0;
 pub(crate) const TREE_ROW_GAP: f32 = 1.0;
 /// The Outline text indents 12 DIP per level from the card's edge, so a
@@ -67,7 +67,7 @@ impl Layout {
         let status = Rect::new(0.0, h - STATUS_H, w, STATUS_H);
         let sidebar_rect = Rect::new(0.0, body.y, sidebar.min(w), body.h);
         // The sidebar's 1px rule owns its own column, so the editor starts
-        // right after it — the same row the iced layout hands to the editor.
+        // right after it — the same row the reference layout hands to the editor.
         let editor_x = if sidebar > 0.0 {
             sidebar_rect.right() + 1.0
         } else {
@@ -80,7 +80,7 @@ impl Layout {
         let content = view::layout::column(editor, find_h, metrics, measure);
         let button = |index: f32| Rect::new(w - BUTTON_W * (index + 1.0), 0.0, BUTTON_W, TITLE_H);
         // The menu sits on the chrome row, 74 DIP in with 48 DIP cells and
-        // a 2 DIP gap — the iced menu bar's exact rhythm.
+        // a 2 DIP gap — the reference menu bar's exact rhythm.
         let menus = std::array::from_fn(|i| {
             (
                 Menu::ALL[i].label(),
@@ -88,7 +88,7 @@ impl Layout {
             )
         });
         // The tab strip lives inside the sidebar's top/left padding: three
-        // equal cells with 4 DIP gaps, files first like the iced shell.
+        // equal cells with 4 DIP gaps, files first like the reference shell.
         let inner_x = 10.0;
         let inner_w = (sidebar_rect.w - 20.0).max(0.0);
         let tab_w = ((inner_w - 8.0) / 3.0).max(0.0);

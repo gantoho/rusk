@@ -26,7 +26,7 @@ Math stays readable: $E = mc^2$. Footnotes look like this.[^note]
 3. The source is still exactly what you see in Source mode.
 
 - [x] Source-first document model
-- [x] Native GPU rendering
+- [x] Native Direct2D rendering
 - [ ] A round-trip serializer (there isn't one)
 
 > A quiet page, a canonical source, and nothing in between.
@@ -62,7 +62,7 @@ def project(source: str, caret: int) -> str:
 | :--- | :---: | --- |
 | Text buffer | `ropey` | O(log n) edits |
 | Markdown | `pulldown-cmark` | byte ranges for every event |
-| Render | `iced` / wgpu | native, no WebView |
+| Render | Win32 + Direct2D / DirectWrite | native, no WebView |
 | Source of truth | Markdown | no round-trip loss |
 
 ---

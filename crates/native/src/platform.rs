@@ -40,7 +40,7 @@ fn buffer_to_path(buffer: &[u16]) -> Option<PathBuf> {
 }
 
 pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "Markdown (*.md;*.markdown)\0*.md;*.markdown\0All files (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "Markdown (*.md;*.markdown)\0*.md;*.markdown\0所有文件 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
     let mut buffer = vec![0u16; 2048];
@@ -50,7 +50,7 @@ pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
     ofn.lpstrFilter = PCWSTR(filter.as_ptr());
     ofn.lpstrFile = PWSTR(buffer.as_mut_ptr());
     ofn.nMaxFile = buffer.len() as u32;
-    ofn.lpstrTitle = w!("Open Markdown");
+    ofn.lpstrTitle = w!("打开 Markdown");
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
         buffer_to_path(&buffer)
@@ -59,10 +59,14 @@ pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 
-pub fn save_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
-    let filter: Vec<u16> = "Markdown (*.md)\0*.md\0All files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+fn save_dialog_with(
+    hwnd: HWND,
+    title: PCWSTR,
+    filter_text: &str,
+    extension: PCWSTR,
+    suggested: &str,
+) -> Option<PathBuf> {
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
     let mut buffer = vec![0u16; 2048];
     let name: Vec<u16> = suggested
         .chars()
@@ -79,8 +83,8 @@ pub fn save_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
     ofn.lpstrFilter = PCWSTR(filter.as_ptr());
     ofn.lpstrFile = PWSTR(buffer.as_mut_ptr());
     ofn.nMaxFile = buffer.len() as u32;
-    ofn.lpstrTitle = w!("Save Markdown");
-    ofn.lpstrDefExt = w!("md");
+    ofn.lpstrTitle = title;
+    ofn.lpstrDefExt = extension;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
         buffer_to_path(&buffer)
@@ -89,30 +93,35 @@ pub fn save_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
     }
 }
 
+pub fn save_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
+    save_dialog_with(
+        hwnd,
+        w!("保存 Markdown"),
+        "Markdown (*.md)\0*.md\0所有文件 (*.*)\0*.*\0\0",
+        w!("md"),
+        suggested,
+    )
+}
+
+pub fn save_html_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
+    save_dialog_with(
+        hwnd,
+        w!("导出 HTML"),
+        "HTML (*.html)\0*.html\0所有文件 (*.*)\0*.*\0\0",
+        w!("html"),
+        suggested,
+    )
+}
+
 /// Pick a theme file to write. The caller adds the extension when needed.
 pub fn save_theme_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
-    let filter: Vec<u16> = "Rusk theme (*.toml)\0*.toml\0All files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let mut buffer = vec![0u16; 2048];
-    let name: Vec<u16> = suggested.encode_utf16().collect();
-    let count = name.len().min(buffer.len() - 1);
-    buffer[..count].copy_from_slice(&name[..count]);
-
-    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = PCWSTR(filter.as_ptr());
-    ofn.lpstrFile = PWSTR(buffer.as_mut_ptr());
-    ofn.nMaxFile = buffer.len() as u32;
-    ofn.lpstrTitle = w!("Save Theme");
-    ofn.lpstrDefExt = w!("toml");
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
-        buffer_to_path(&buffer)
-    } else {
-        None
-    }
+    save_dialog_with(
+        hwnd,
+        w!("保存主题"),
+        "Rusk 主题 (*.toml)\0*.toml\0所有文件 (*.*)\0*.*\0\0",
+        w!("toml"),
+        suggested,
+    )
 }
 
 /// The classic colour picker, seeded with `current`.
@@ -180,7 +189,7 @@ pub fn folder_dialog(hwnd: HWND) -> Option<PathBuf> {
     let browse = BROWSEINFOW {
         hwndOwner: hwnd,
         pszDisplayName: PWSTR(display.as_mut_ptr()),
-        lpszTitle: w!("Open Folder"),
+        lpszTitle: w!("打开文件夹"),
         ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
         ..Default::default()
     };

@@ -15,8 +15,10 @@ use crate::inspector;
 use crate::platform;
 use crate::studio;
 use crate::text::{self, Line};
+use crate::text_input::{char_at, field_key};
 use crate::theme_lab;
 use crate::theme_ui::{self, Palette};
+use view::TextField;
 use workbench::git;
 use workbench::tree::is_markdown;
 use workbench::{SortMode, TreeEntry};
@@ -70,7 +72,7 @@ pub enum SidebarTab {
     Git,
 }
 
-/// The word shown in the sort button, matching the iced menu's entries.
+/// The word shown in the sort button, matching the reference menu's entries.
 fn order_label(mode: SortMode) -> &'static str {
     match mode {
         SortMode::Name => "名称",
@@ -98,7 +100,7 @@ enum SortAction {
     Mode(SortMode),
 }
 
-/// The label of one sidebar tab, in the iced strip's order and wording.
+/// The label of one sidebar tab, in the reference strip's order and wording.
 fn tab_label(tab: SidebarTab) -> &'static str {
     match tab {
         SidebarTab::Files => "文件",
@@ -222,111 +224,38 @@ struct Composition {
 struct Rename {
     /// The entry being renamed.
     path: PathBuf,
-    /// The name typed so far.
-    value: String,
-    /// Caret position as a character index into `value`.
-    caret: usize,
-    /// The fixed end of the selected range, also a character index.
-    ///
-    /// Equal to `caret` when nothing is selected. Dragging from a press keeps
-    /// the press position fixed and moves only the caret.
-    anchor: usize,
-}
-
-impl Rename {
-    /// The selected character range, smaller end first.
-    fn selection(&self) -> std::ops::Range<usize> {
-        self.anchor.min(self.caret)..self.anchor.max(self.caret)
-    }
-
-    /// Byte offset of a character index, clamped to the string's end.
-    fn byte_at(&self, chars: usize) -> usize {
-        self.value
-            .char_indices()
-            .nth(chars)
-            .map_or(self.value.len(), |(byte, _)| byte)
-    }
-
-    /// Replace the selected characters (the caret when the range is empty)
-    /// and leave the caret after the inserted text.
-    fn replace_selection(&mut self, text: &str) {
-        let start = self.selection().start;
-        let range = self.byte_at(start)..self.byte_at(start + self.selection().len());
-        self.value.replace_range(range, text);
-        self.caret = start + text.chars().count();
-        self.anchor = self.caret;
-    }
-
-    /// Move the caret and, without `extend`, collapse the selection to it.
-    fn move_caret(&mut self, to: usize, extend: bool) {
-        self.caret = to;
-        if !extend {
-            self.anchor = to;
-        }
-    }
-
-    /// Remove the selected characters, or the one before the caret.
-    fn delete_backward(&mut self) {
-        if !self.selection().is_empty() {
-            self.replace_selection("");
-        } else if self.caret > 0 {
-            let range = self.byte_at(self.caret - 1)..self.byte_at(self.caret);
-            self.value.replace_range(range, "");
-            self.move_caret(self.caret - 1, false);
-        }
-    }
-
-    /// Remove the selected characters, or the one after the caret.
-    fn delete_forward(&mut self) {
-        if !self.selection().is_empty() {
-            self.replace_selection("");
-        } else if self.caret < self.value.chars().count() {
-            let range = self.byte_at(self.caret)..self.byte_at(self.caret + 1);
-            self.value.replace_range(range, "");
-        }
-    }
+    edit: TextField,
 }
 
 impl Rename {
     /// A fresh field for `value` with the name (or its stem) selected.
     fn new(path: PathBuf, value: String, select_stem: bool) -> Self {
-        let len = value.chars().count();
         // Selecting the stem leaves the extension in place, so typing renames
         // `notes.md` to `diary.md` without the user re-entering the suffix.
         let caret = if select_stem {
             value
                 .rfind('.')
                 .filter(|dot| *dot > 0)
-                .map_or(len, |dot| value[..dot].chars().count())
+                .map_or_else(|| value.chars().count(), |dot| value[..dot].chars().count())
         } else {
-            len
+            value.chars().count()
         };
         Self {
             path,
-            value,
-            caret,
-            anchor: 0,
+            edit: TextField::with_selection(value, 0, caret),
         }
     }
 }
 
-/// Character index for a UTF-16 hit-test position. A point in the trailing
-/// half of a glyph belongs after that character, which is what
-/// DirectWrite's `trailing` flag reports.
-fn char_at(value: &str, units: u32, trailing: bool) -> usize {
-    let mut index = 0;
-    let mut at = 0u32;
-    for ch in value.chars() {
-        if at >= units {
-            break;
-        }
-        at += ch.len_utf16() as u32;
-        index += 1;
-    }
-    if trailing {
-        index = (index + 1).min(value.chars().count());
-    }
-    index
+/// Follow `path` across a rename of `from` to `to`. A plain prefix string is
+/// not enough: renaming `notes` must not move `notes-old/file.md`.
+fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
 }
 
 /// One row of the Files tree's right-click menu.
@@ -432,6 +361,8 @@ struct Settings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pending {
     New,
+    /// Start a new document in a specific folder chosen by the tree menu.
+    NewIn(PathBuf),
     Open,
     Load(PathBuf),
     Close,
@@ -470,7 +401,7 @@ pub struct App {
     /// Outline headings, by source byte, whose sub-headings are folded away.
     collapsed: HashSet<usize>,
     /// The commit message typed in the Git tab.
-    git_message: String,
+    git_message: TextField,
     /// Constrain the text column to a comfortable reading measure.
     pub measure: bool,
     pub sidebar_scroll: f32,
@@ -534,12 +465,15 @@ pub struct App {
     /// Tree indices the Files filter leaves visible, in row order.
     tree_visible: Vec<usize>,
     /// The Files filter text and whether its box holds the keyboard.
-    filter: String,
+    filter: TextField,
     filter_focused: bool,
     /// Whether the tree rows hold the keyboard for arrow-key navigation.
     files_focused: bool,
     /// The row the keyboard cursor rests on.
     tree_cursor: Option<PathBuf>,
+    /// The last folder row toggled by a single press, so a double-click does
+    /// not expand and immediately collapse it again.
+    dir_click: Option<(PathBuf, Instant)>,
     /// The filter field, its clear button and the empty tree's open button.
     filter_rect: Rect,
     filter_clear: Rect,
@@ -673,7 +607,7 @@ impl App {
             refresh_btn: Rect::default(),
             status_pill: Rect::default(),
             collapsed: HashSet::new(),
-            git_message: String::new(),
+            git_message: TextField::default(),
             measure: false,
             sidebar_scroll: 0.0,
             sidebar_scroll_drag: None,
@@ -709,10 +643,11 @@ impl App {
             file_hits: Vec::new(),
             hover_name: None,
             tree_visible: Vec::new(),
-            filter: String::new(),
+            filter: TextField::default(),
             filter_focused: false,
             files_focused: false,
             tree_cursor: None,
+            dir_click: None,
             filter_rect: Rect::default(),
             filter_clear: Rect::default(),
             empty_open: Rect::default(),
@@ -896,7 +831,7 @@ impl App {
 
     /// Open the theme workbench with a sample preview.
     fn open_theme_studio(&mut self) {
-        // The iced shell opens the workbench as its own process so the
+        // The reference shell opens the workbench as its own process so the
         // editor stays live; mirror that, and keep the embedded panel only
         // as a fallback when the process cannot be spawned.
         if spawn_theme_studio(&self.theme_request) {
@@ -922,7 +857,7 @@ impl App {
     /// Start the browser theme lab on the current theme and open it.
     pub fn open_theme_lab(&mut self) {
         if self.lab.is_some() {
-            self.status = Some("Theme lab is already running".to_owned());
+            self.status = Some("主题实验室已在运行".to_owned());
             return;
         }
         let root = self.project_root();
@@ -934,13 +869,13 @@ impl App {
         match theme_lab::Lab::start(self.theme.clone(), path, root) {
             Ok(lab) => {
                 if let Err(error) = lab.open_browser() {
-                    self.status = Some(format!("Theme lab: {error}"));
+                    self.status = Some(format!("主题实验室：{error}"));
                 } else {
-                    self.status = Some("Theme lab opened in the browser".to_owned());
+                    self.status = Some("已在浏览器中打开主题实验室".to_owned());
                 }
                 self.lab = Some(lab);
             }
-            Err(error) => self.status = Some(format!("Theme lab failed: {error}")),
+            Err(error) => self.status = Some(format!("主题实验室启动失败：{error}")),
         }
     }
 
@@ -964,7 +899,7 @@ impl App {
                 theme_lab::LabEvent::Saved(path) => {
                     self.theme_request = Some(path.display().to_string());
                     self.note_theme_path();
-                    self.status = Some(format!("Theme saved: {}", path.display()));
+                    self.status = Some(format!("主题已保存：{}", path.display()));
                     changed = true;
                 }
             }
@@ -998,9 +933,9 @@ impl App {
                     settings.path = path;
                     settings.base = base;
                 }
-                self.status = Some(format!("Theme: {}", choice.label));
+                self.status = Some(format!("主题：{}", choice.label));
             }
-            Err(error) => self.status = Some(format!("Theme failed: {error}")),
+            Err(error) => self.status = Some(format!("主题加载失败：{error}")),
         }
     }
 
@@ -1043,11 +978,11 @@ impl App {
                 self.theme_request = Some(request.into_owned());
                 self.note_theme_path();
                 self.relayout();
-                self.status = Some(format!("Theme reloaded: {}", path.display()));
+                self.status = Some(format!("主题已重载：{}", path.display()));
                 true
             }
             Err(error) => {
-                self.status = Some(format!("Theme reload failed: {error}"));
+                self.status = Some(format!("主题重载失败：{error}"));
                 true
             }
         }
@@ -1084,7 +1019,7 @@ impl App {
                 let current = self.theme.fonts.ui_family.clone();
                 if let Some((family, _size)) = platform::font_dialog(hwnd, current.as_deref()) {
                     self.theme.fonts.ui_family = Some(family.clone());
-                    self.status = Some(format!("Interface font: {family}"));
+                    self.status = Some(format!("界面字体：{family}"));
                     self.relayout();
                 }
             }
@@ -1095,7 +1030,7 @@ impl App {
                     if points >= 6.0 {
                         self.theme.fonts.size = (points * 96.0 / 72.0).clamp(8.0, 48.0);
                     }
-                    self.status = Some(format!("Editor font: {family}"));
+                    self.status = Some(format!("编辑器字体：{family}"));
                     self.relayout();
                 }
             }
@@ -1151,12 +1086,12 @@ impl App {
                         && let Some(settings) = self.settings.as_mut()
                     {
                         settings.base = self.theme.clone();
-                        settings.status = Some(format!("Reloaded {}", path.display()));
+                        settings.status = Some(format!("已重载 {}", path.display()));
                     }
                 }
                 None => {
                     if let Some(settings) = self.settings.as_mut() {
-                        settings.status = Some("This theme is built in".to_owned());
+                        settings.status = Some("这是内置主题".to_owned());
                     }
                 }
             },
@@ -1172,7 +1107,7 @@ impl App {
                 if let Some(settings) = self.settings.as_mut() {
                     settings.entries = entries;
                     settings.selected = selected;
-                    settings.status = Some("Rescanned theme directories".to_owned());
+                    settings.status = Some("已重新扫描主题目录".to_owned());
                 }
             }
             SettingAction::OpenStudio => self.open_theme_studio(),
@@ -1186,7 +1121,7 @@ impl App {
                 self.default_size = self.theme.fonts.size;
                 self.relayout();
                 if let Some(settings) = self.settings.as_mut() {
-                    settings.status = Some("Reset to the opening theme".to_owned());
+                    settings.status = Some("已还原为打开时的主题".to_owned());
                 }
             }
             SettingAction::SaveProject => {
@@ -1203,13 +1138,13 @@ impl App {
     fn save_theme_into(&mut self, dir: Option<PathBuf>) {
         let Some(dir) = dir else {
             if let Some(settings) = self.settings.as_mut() {
-                settings.status = Some("No theme directory is available".to_owned());
+                settings.status = Some("没有可用的主题目录".to_owned());
             }
             return;
         };
         if let Err(error) = std::fs::create_dir_all(&dir) {
             if let Some(settings) = self.settings.as_mut() {
-                settings.status = Some(format!("Could not create {}: {error}", dir.display()));
+                settings.status = Some(format!("无法创建 {}：{error}", dir.display()));
             }
             return;
         }
@@ -1270,15 +1205,15 @@ impl App {
                 if let Some(settings) = self.settings.as_mut() {
                     settings.base = self.theme.clone();
                     settings.path = Some(path.clone());
-                    settings.status = Some(format!("Saved {}", path.display()));
+                    settings.status = Some(format!("已保存 {}", path.display()));
                 }
-                self.status = Some(format!("Saved {}", path.display()));
+                self.status = Some(format!("已保存 {}", path.display()));
             }
             Err(error) => {
                 if let Some(settings) = self.settings.as_mut() {
-                    settings.status = Some(format!("Save failed: {error}"));
+                    settings.status = Some(format!("保存失败：{error}"));
                 }
-                self.status = Some(format!("Save failed: {error}"));
+                self.status = Some(format!("保存失败：{error}"));
             }
         }
     }
@@ -1398,7 +1333,7 @@ impl App {
 
     fn max_scroll(&self) -> f32 {
         // The viewport already excludes the padding, so the content scrolls
-        // by its height minus that window — the iced `scroll_limit`.
+        // by its height minus that window — the reference `scroll_limit`.
         view::scroll::limit(self.layout().content.h, self.content_height())
     }
 
@@ -1410,7 +1345,7 @@ impl App {
     /// The scrollbar's clickable track and visible thumb, if the content
     /// overflows the viewport.
     ///
-    /// Mirrors the iced widget: a `scrollbar_width`-wide bar centred in the
+    /// Mirrors the reference widget: a `scrollbar_width`-wide bar centred in the
     /// `scrollbar_gutter` strip at the right edge, with a
     /// `scrollbar_min_thumb` minimum.
     fn scrollbar_geometry(&self) -> Option<view::Scrollbar> {
@@ -1511,12 +1446,13 @@ impl App {
             Focus::Editor => Some(self.caret_point(g)),
             Focus::Find(field) => {
                 let l = self.layout();
-                let text = if field == FindField::Replace {
-                    self.find.as_ref()?.replace.clone()
+                let find = self.find.as_ref()?;
+                let edit = if field == FindField::Replace {
+                    &find.replace
                 } else {
-                    self.find.as_ref()?.query.clone()
+                    &find.query
                 };
-                let width = g.measure(&self.preview(&text, Focus::Find(field)), 12.0, true, false);
+                let width = self.field_caret_x(g, edit, Focus::Find(field), 0.0, 12.0, false);
                 // Mirrors `draw_find_bar`: fields start 12px in, text sits 6px
                 // below the field's top.
                 let y = l.find.y + (FIND_H - 28.0) / 2.0 + 6.0;
@@ -1524,15 +1460,10 @@ impl App {
             }
             Focus::Git => {
                 let field = self.git_field?;
-                let width = g
-                    .measure(
-                        &self.preview(&self.git_message, Focus::Git),
-                        11.5,
-                        true,
-                        false,
-                    )
-                    .min(field.w - 16.0);
-                Some((field.x + 8.0 + width, field.y + 6.0))
+                let width = self
+                    .field_caret_x(g, &self.git_message, Focus::Git, field.x + 6.0, 12.0, false)
+                    .min(field.x + field.w - 6.0);
+                Some((width, field.y + 6.0))
             }
             Focus::Rename => {
                 let row = self.rename_rect?;
@@ -1544,17 +1475,20 @@ impl App {
                     .map_or(0, |entry| entry.depth);
                 let field = Rect::new(row.x + 4.0, row.y + 1.0, row.w - 8.0, row.h - 2.0);
                 let text_x = field.x + 6.0 + depth as f32 * 14.0;
-                let before: String = rename.value.chars().take(rename.caret).collect();
-                let width = g.measure(&self.preview(&before, Focus::Rename), 11.5, true, false);
-                Some((text_x + width, row.y + 6.0))
+                let bold = self
+                    .tree
+                    .iter()
+                    .find(|entry| entry.path == rename.path)
+                    .is_some_and(|entry| entry.is_dir);
+                let width = self.field_caret_x(g, &rename.edit, Focus::Rename, text_x, 11.5, bold);
+                Some((width, row.y + 6.0))
             }
             Focus::Filter | Focus::Files => {
                 let field = self.filter_rect;
-                let text = self.preview(&self.filter, Focus::Filter);
-                let width = g
-                    .measure(&text, 11.0, false, false)
-                    .min((field.w - 33.0).max(1.0));
-                Some((field.x + 25.0 + width, field.y + 4.0))
+                let width = self
+                    .field_caret_x(g, &self.filter, Focus::Filter, field.x + 25.0, 11.0, false)
+                    .min(field.right() - 8.0);
+                Some((width, field.y + 4.0))
             }
         }
     }
@@ -1583,9 +1517,12 @@ impl App {
                 }
             }
         } else {
-            // Like the iced explorer: a file opened on its own becomes the
+            // Like the reference explorer: a file opened on its own becomes the
             // tree's root and shows as a single row, rather than exposing the
             // whole directory around it.
+            if self.tree_root != path {
+                self.filter.clear();
+            }
             self.tree_root = path;
             self.expanded.clear();
             self.sidebar_scroll = 0.0;
@@ -1606,32 +1543,32 @@ impl App {
     /// Stage every change without committing.
     fn stage_git(&mut self) {
         let Some(root) = self.git.as_ref().map(|status| status.root.clone()) else {
-            self.status = Some("Not a Git repository".to_owned());
+            self.status = Some("当前工作区不在 Git 仓库中".to_owned());
             return;
         };
         match git::stage_all(&root) {
             Ok(()) => {
                 self.refresh_git();
-                self.status = Some("Staged all changes".to_owned());
+                self.status = Some("已暂存全部更改".to_owned());
             }
-            Err(error) => self.status = Some(format!("Stage failed: {error}")),
+            Err(error) => self.status = Some(format!("暂存失败：{error}")),
         }
     }
 
     /// Stage every change and commit it with the typed message.
     fn commit_git(&mut self) {
         let Some(root) = self.git.as_ref().map(|status| status.root.clone()) else {
-            self.status = Some("Not a Git repository".to_owned());
+            self.status = Some("当前工作区不在 Git 仓库中".to_owned());
             return;
         };
-        match git::commit(&root, &self.git_message) {
+        match git::commit(&root, self.git_message.text()) {
             Ok(()) => {
                 self.git_message.clear();
                 self.git_focused = false;
                 self.refresh_git();
-                self.status = Some("Committed".to_owned());
+                self.status = Some("已提交".to_owned());
             }
-            Err(error) => self.status = Some(format!("Commit failed: {error}")),
+            Err(error) => self.status = Some(format!("提交失败：{error}")),
         }
     }
 
@@ -1649,7 +1586,7 @@ impl App {
     fn refresh_files(&mut self) {
         self.rebuild_tree();
         self.refresh_git();
-        self.status = Some("Files refreshed".to_owned());
+        self.status = Some("文件已刷新".to_owned());
     }
 
     /// Choose a tree order; choosing the active order flips it.
@@ -1765,7 +1702,7 @@ impl App {
 
     /// The tree indices the filter leaves visible, in row order.
     fn visible_tree(&self) -> Vec<usize> {
-        workbench::tree::visible(&self.tree, &self.filter)
+        workbench::tree::visible(&self.tree, self.filter.text())
     }
 
     /// Row position of `path` in the current visible list.
@@ -1813,6 +1750,8 @@ impl App {
             find.focus = FindField::None;
         }
         self.filter_focused = true;
+        self.filter.select_all();
+        self.caret_on = true;
     }
 
     /// Step the keyboard cursor through the visible rows.
@@ -1946,7 +1885,7 @@ impl App {
     /// Show the find bar; `replace` opens the second field as well.
     ///
     /// Opening it takes the keyboard away from the document, exactly like the
-    /// iced shell, and `close_find` gives it back.
+    /// reference shell, and `close_find` gives it back.
     fn open_find(&mut self, replace: bool) {
         self.git_focused = false;
         self.focused = false;
@@ -1976,18 +1915,6 @@ impl App {
         self.hover = Hover::None;
         // The bar is gone, so the document takes the keyboard back.
         self.focus_editor();
-    }
-
-    /// Paste the clipboard into whichever find field holds the keyboard.
-    fn find_paste(&mut self, field: FindField) {
-        let text = platform::clipboard_get();
-        if text.is_empty() {
-            return;
-        }
-        if let Some(find) = self.find.as_mut() {
-            find.insert(&self.doc, field, &text);
-        }
-        self.find_select_current();
     }
 
     /// Recompute the matches of the current query and keep `current` in range.
@@ -2026,7 +1953,7 @@ impl App {
             return;
         };
         if !find.step(forward) {
-            self.status = Some("No matches".to_owned());
+            self.status = Some("没有匹配项".to_owned());
             return;
         }
         self.find_select_current();
@@ -2050,7 +1977,7 @@ impl App {
             .is_none_or(|find| find.matches.is_empty());
         if empty {
             if self.find.is_some() {
-                self.status = Some("No matches".to_owned());
+                self.status = Some("没有匹配项".to_owned());
             }
             return;
         }
@@ -2061,7 +1988,7 @@ impl App {
             .replace_all(&mut self.doc);
         self.ensure_lines();
         self.scroll_to_caret();
-        self.status = Some(format!("Replaced {count}"));
+        self.status = Some(format!("已替换 {count} 处"));
     }
 }
 impl App {
@@ -2121,12 +2048,9 @@ impl App {
         // offset bleeds into both rows and greys the edge.
         g.fill(0.0, TITLE_H - 1.0, l.w, 1.0, pal.border);
 
-        // The iced shell shows the app mark ahead of the title; the PNG ships
-        // with that crate and is read straight from the source tree.
-        let logo = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../app/assets/rusk.png"
-        ));
+        // The PNG ships with this crate and is read straight from the source
+        // tree so the executable can be run without an install step.
+        let logo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rusk.png"));
         g.draw_image(logo, 8.0, 6.0, 16.0, 16.0);
         g.text(
             "Rusk",
@@ -2227,7 +2151,7 @@ impl App {
                 g.round_fill(rect.x, rect.y, rect.w, rect.h, 6.0, bg);
             }
             // The label sits centred in its 48 DIP cell, measured first: the
-            // iced menu button centres its text, and a fixed offset drifts as
+            // reference menu button centres its text, and a fixed offset drifts as
             // soon as a label's width changes.
             let label = menu.label();
             let tw = g.measure(label, 11.0, true, false);
@@ -2378,7 +2302,7 @@ impl App {
     }
 
     /// The Files and Outline sidebars: the tab strip, the header row, the two
-    /// section rules and the card the tree scrolls inside, at the iced shell's
+    /// section rules and the card the tree scrolls inside, at the reference shell's
     /// anchors (tabs +14, rule +40, header +51, rule +80, card +91).
     fn draw_sidebar(&mut self, g: &mut Gfx, l: &Layout) {
         let pal = self.pal;
@@ -2428,7 +2352,7 @@ impl App {
         // The rule under the header closes the panel head.
         g.fill(inner_x, sidebar.y + 80.0, inner_w, 1.0, pal.tab_border);
 
-        // Files and Outline scroll inside their own card, like the iced tree
+        // Files and Outline scroll inside their own card, like the reference tree
         // container. The Git panel has no card: it starts right under the
         // header rule and runs to the sidebar's bottom padding.
         if self.sidebar_tab == SidebarTab::Git {
@@ -2523,38 +2447,53 @@ impl App {
         let text_x = field.x + 25.0;
         let clear_space = if self.filter.is_empty() { 8.0 } else { 26.0 };
         let text_w = (field.right() - text_x - clear_space).max(8.0);
-        if self.filter.is_empty() {
-            g.text(
-                "筛选文件",
-                11.0,
-                pal.input_placeholder,
-                text_x,
-                field.y + 4.0,
-                text_w,
-                16.0,
-                false,
-                false,
-            );
-        } else {
-            g.text(
-                &self.filter,
-                11.0,
-                pal.input_text,
-                text_x,
-                field.y + 4.0,
-                text_w,
-                16.0,
-                false,
-                false,
+        let preview = self.field_preview(&self.filter, Focus::Filter);
+        let selected = self.filter.selection();
+        if focused && !selected.is_empty() && self.composition.is_none() && self.window_focused {
+            let x0 = text_x
+                + g.measure(
+                    &self.filter.text()[..self.filter.byte_at(selected.start)],
+                    11.0,
+                    true,
+                    false,
+                );
+            let x1 = text_x
+                + g.measure(
+                    &self.filter.text()[..self.filter.byte_at(selected.end)],
+                    11.0,
+                    true,
+                    false,
+                );
+            let x0 = x0.min(text_x + text_w);
+            let x1 = x1.min(text_x + text_w);
+            g.fill(
+                x0,
+                field.y + 5.0,
+                (x1 - x0).max(1.0),
+                field.h - 10.0,
+                pal.selection,
             );
         }
+        let (shown, color) = if preview.is_empty() {
+            ("筛选文件", pal.input_placeholder)
+        } else {
+            (preview.as_str(), pal.input_text)
+        };
+        g.text(
+            shown,
+            11.0,
+            color,
+            text_x,
+            field.y + 4.0,
+            text_w,
+            16.0,
+            true,
+            false,
+        );
         if focused && self.window_focused && self.caret_on {
-            let shown = if self.filter.is_empty() {
-                String::new()
-            } else {
-                self.filter.clone()
-            };
-            let caret_x = text_x + g.measure(&shown, 11.0, false, false).min(text_w);
+            let caret_x = self
+                .field_caret_x(g, &self.filter, Focus::Filter, text_x, 11.0, false)
+                .min(text_x + text_w);
             g.line(
                 caret_x,
                 field.y + 6.0,
@@ -2766,7 +2705,7 @@ impl App {
         }
     }
 
-    /// The 文件 / 大纲 / Git strip and the rule under it, at the iced tab
+    /// The 文件 / 大纲 / Git strip and the rule under it, at the reference tab
     /// geometry: 26 DIP cells, 12 DIP labels, a 22 DIP indicator.
     fn draw_sidebar_tabs(&mut self, g: &mut Gfx, l: &Layout) {
         let pal = self.pal;
@@ -2987,7 +2926,7 @@ impl App {
             return;
         }
 
-        // Rows are 28 DIP tall with a 1 DIP gap — the iced tree's rhythm —
+        // Rows are 28 DIP tall with a 1 DIP gap — the reference tree's rhythm —
         // and the background spans the card's full width.
         let first_y = tree_y - self.sidebar_scroll;
         let current = self.doc.path().map(Path::to_path_buf);
@@ -3058,12 +2997,12 @@ impl App {
                 .is_some_and(|rename| rename.path == entry.path)
             {
                 self.rename_rect = Some(row);
-                let (value, caret) = self
+                let edit = self
                     .rename
                     .as_ref()
-                    .map(|rename| (rename.value.clone(), rename.caret))
+                    .map(|rename| rename.edit.clone())
                     .unwrap_or_default();
-                let selection = self.rename.as_ref().map(Rename::selection).unwrap_or(0..0);
+                let selection = edit.selection();
                 let field = Rect::new(row.x + 4.0, row.y + 2.0, row.w - 8.0, row.h - 4.0);
                 let radius = self.theme.metrics.radius;
                 g.round_fill(field.x, field.y, field.w, field.h, radius, pal.input_bg);
@@ -3080,21 +3019,15 @@ impl App {
                 // The IME preview redraws the text around the caret, so the
                 // plain value's offsets no longer line up with it.
                 if !selection.is_empty() && self.composition.is_none() {
-                    let start: String = value.chars().take(selection.start).collect();
-                    let end: String = value.chars().take(selection.end).collect();
+                    let start: String = edit.text().chars().take(selection.start).collect();
+                    let end: String = edit.text().chars().take(selection.end).collect();
                     let x0 = text_x + g.measure(&start, 11.5, true, entry.is_dir);
                     let x1 = text_x + g.measure(&end, 11.5, true, entry.is_dir);
                     g.fill(x0, y + 5.0, (x1 - x0).max(1.0), row_h - 10.0, pal.selection);
                 }
-                let before: String = value.chars().take(caret).collect();
-                let caret_x = text_x
-                    + g.measure(
-                        &self.preview(&before, Focus::Rename),
-                        11.5,
-                        true,
-                        entry.is_dir,
-                    );
-                let shown = self.preview_rename(&value, caret);
+                let caret_x =
+                    self.field_caret_x(g, &edit, Focus::Rename, text_x, 11.5, entry.is_dir);
+                let shown = self.field_preview(&edit, Focus::Rename);
                 g.text(
                     &shown,
                     11.5,
@@ -3112,7 +3045,7 @@ impl App {
                 continue;
             }
 
-            // indent → 14 DIP glyph cell → 4 DIP → name, the iced row's
+            // indent → 14 DIP glyph cell → 4 DIP → name, the reference row's
             // padding left: `4 + 12 * depth`.
             let indent = 4.0 + 12.0 * entry.depth as f32;
             let glyph_x = row.x + indent;
@@ -3337,7 +3270,7 @@ impl App {
         );
 
         // The composer sits on the panel's bottom padding: the message input
-        // over the two action buttons, like the iced column.
+        // over the two action buttons, like the reference column.
         let buttons_y = sidebar.bottom() - 33.0;
         let field = Rect::new(inner_x, buttons_y - 32.0, inner_w, 26.0);
         let list_top = y0 + 25.0;
@@ -3417,12 +3350,39 @@ impl App {
             pal.input_border
         };
         g.round_stroke(field.x, field.y, field.w, field.h, radius, border, 1.0);
-        let preview = self.preview(&self.git_message, Focus::Git);
+        let preview = self.field_preview(&self.git_message, Focus::Git);
         let (shown, color) = if preview.is_empty() {
             ("提交信息", pal.input_placeholder)
         } else {
             (preview.as_str(), pal.input_text)
         };
+        let selected = self.git_message.selection();
+        if self.git_focused
+            && !selected.is_empty()
+            && self.composition.is_none()
+            && self.window_focused
+        {
+            let x0 = field.x
+                + 6.0
+                + g.measure(
+                    &self.git_message.text()[..self.git_message.byte_at(selected.start)],
+                    12.0,
+                    true,
+                    false,
+                );
+            let x1 = field.x
+                + 6.0
+                + g.measure(
+                    &self.git_message.text()[..self.git_message.byte_at(selected.end)],
+                    12.0,
+                    true,
+                    false,
+                );
+            let right = field.right() - 6.0;
+            let x0 = x0.min(right);
+            let x1 = x1.min(right);
+            g.fill(x0, field.y + 5.0, (x1 - x0).max(1.0), 16.0, pal.selection);
+        }
         g.text(
             shown,
             12.0,
@@ -3431,23 +3391,18 @@ impl App {
             field.y + 5.0,
             (field.w - 12.0).max(8.0),
             16.0,
-            false,
+            true,
             false,
         );
         if self.window_focused && self.git_focused && self.caret_on {
-            let width = g
-                .measure(
-                    &self.preview(&self.git_message, Focus::Git),
-                    12.0,
-                    false,
-                    false,
-                )
-                .min(field.w - 12.0);
-            g.fill(field.x + 6.0 + width, field.y + 5.0, 1.0, 16.0, pal.caret);
+            let caret_x = self
+                .field_caret_x(g, &self.git_message, Focus::Git, field.x + 6.0, 12.0, false)
+                .min(field.right() - 6.0);
+            g.fill(caret_x, field.y + 5.0, 1.0, 16.0, pal.caret);
         }
         self.git_field = Some(field);
 
-        // [暂存全部][提交] — the iced action_button pair.
+        // [暂存全部][提交] — the reference action_button pair.
         let labels = [("暂存全部", Hover::GitStage), ("提交", Hover::GitCommit)];
         let mut x = inner_x;
         for (label, hover) in labels {
@@ -3497,7 +3452,7 @@ impl App {
 
         if self.doc.text().is_empty() {
             g.text(
-                "Start writing. Everything you type is Markdown, byte for byte.",
+                "开始写作。你输入的每个字符都会原样写回 Markdown 源码。",
                 self.base(),
                 pal.subtle,
                 content.x,
@@ -3589,9 +3544,9 @@ impl App {
 
         if find.show_replace {
             let all = Rect::new(cursor - 44.0, y, 44.0, h);
-            self.find_button(g, all, "All", FindHit::ReplaceAll);
+            self.find_button(g, all, "全部", FindHit::ReplaceAll);
             let replace = Rect::new(all.x - 52.0, y, 52.0, h);
-            self.find_button(g, replace, "Repl", FindHit::Replace);
+            self.find_button(g, replace, "替换", FindHit::Replace);
             cursor = replace.x - 8.0;
         }
 
@@ -3599,7 +3554,11 @@ impl App {
         self.find_button_active(
             g,
             toggle_replace,
-            if find.show_replace { "Hide" } else { "Repl…" },
+            if find.show_replace {
+                "收起"
+            } else {
+                "替换…"
+            },
             FindHit::ToggleReplace,
             find.show_replace,
         );
@@ -3631,18 +3590,18 @@ impl App {
                 (fields_w - find_w - 6.0).max(60.0),
                 h,
             );
-            self.find_field(g, find_rect, FindField::Find, &find.query, "Find", &count);
+            self.find_field(g, find_rect, FindField::Find, &find.query, "查找", &count);
             self.find_field(
                 g,
                 replace_rect,
                 FindField::Replace,
                 &find.replace,
-                "Replace",
+                "替换为",
                 "",
             );
         } else {
             let rect = Rect::new(fields_x, y, fields_w, h);
-            self.find_field(g, rect, FindField::Find, &find.query, "Find", &count);
+            self.find_field(g, rect, FindField::Find, &find.query, "查找", &count);
         }
     }
 
@@ -3690,14 +3649,14 @@ impl App {
         g: &mut Gfx,
         rect: Rect,
         field: FindField,
-        text: &str,
+        edit: &TextField,
         placeholder: &str,
         count: &str,
     ) {
         let pal = self.pal;
         let radius = self.theme.metrics.radius;
         let focused = self.find.as_ref().is_some_and(|find| find.focus == field);
-        // The iced find fields use the shared input style: the card fill and
+        // The reference find fields use the shared input style: the card fill and
         // a border that turns to the focus accent while the field is focused.
         g.round_fill(rect.x, rect.y, rect.w, rect.h, radius, pal.input_bg);
         let border = if focused {
@@ -3713,7 +3672,7 @@ impl App {
         };
         let text_x = rect.x + 8.0;
         let text_w = (rect.w - 16.0 - count_w).max(10.0);
-        let preview = self.preview(text, Focus::Find(field));
+        let preview = self.field_preview(edit, Focus::Find(field));
         let shown = if preview.is_empty() {
             placeholder
         } else {
@@ -3724,6 +3683,32 @@ impl App {
         } else {
             pal.input_text
         };
+        let selected = edit.selection();
+        if focused && !selected.is_empty() && self.composition.is_none() && self.window_focused {
+            let x0 = text_x
+                + g.measure(
+                    &edit.text()[..edit.byte_at(selected.start)],
+                    12.0,
+                    true,
+                    false,
+                );
+            let x1 = text_x
+                + g.measure(
+                    &edit.text()[..edit.byte_at(selected.end)],
+                    12.0,
+                    true,
+                    false,
+                );
+            let x0 = x0.min(text_x + text_w);
+            let x1 = x1.min(text_x + text_w);
+            g.fill(
+                x0,
+                rect.y + 6.0,
+                (x1 - x0).max(1.0),
+                rect.h - 12.0,
+                pal.selection,
+            );
+        }
         g.text(
             shown,
             12.0,
@@ -3753,10 +3738,10 @@ impl App {
             && self.input_focus() == Some(Focus::Find(field))
             && self.caret_on;
         if caret {
-            let width = g
-                .measure(&self.preview(text, Focus::Find(field)), 12.0, true, false)
-                .min(text_w);
-            g.fill(text_x + width, rect.y + 6.0, 1.5, rect.h - 12.0, pal.caret);
+            let x = self
+                .field_caret_x(g, edit, Focus::Find(field), text_x, 12.0, false)
+                .min(text_x + text_w);
+            g.fill(x, rect.y + 6.0, 1.5, rect.h - 12.0, pal.caret);
         }
         self.find_hits.push((FindHit::Field(field), rect));
     }
@@ -3826,7 +3811,7 @@ impl App {
         if !self.window_focused || !self.focused || !self.caret_on {
             return;
         }
-        // A range selection is covered by its own highlight band; the iced
+        // A range selection is covered by its own highlight band; the reference
         // widget only paints the caret bar for `Selection::Caret`.
         if !self.doc.selection().is_caret() {
             return;
@@ -3972,16 +3957,16 @@ impl App {
         }
 
         // Right: the mode pill flush right, then the notice and the caret
-        // position, each 12 DIP apart like the iced meta row.
+        // position, each 12 DIP apart like the reference meta row.
         let mut right = l.w - 12.0;
-        // The iced status bar maps the mode to its own Chinese wording
+        // The reference status bar maps the mode to its own Chinese wording
         // instead of `ViewMode::label()`.
         let mode = match self.doc.mode() {
             ViewMode::Source => "源码",
             ViewMode::Projection => "预览",
         };
         let mode_w = g.measure(mode, 11.0, true, false);
-        // The iced pill pads 10 DIP on each side; its 1 DIP border is painted
+        // The reference pill pads 10 DIP on each side; its 1 DIP border is painted
         // inside and does not add to the box, so the width is text + 20.
         let pill = Rect::new(right - (mode_w + 20.0), center - 11.5, mode_w + 20.0, 23.0);
         let pill_hover = self.hover == Hover::StatusPill;
@@ -4044,7 +4029,7 @@ impl App {
         };
         let pal = self.pal;
         let title = match pending {
-            Pending::New => "新建文档",
+            Pending::New | Pending::NewIn(_) => "新建文档",
             Pending::Open | Pending::Load(_) => "打开其他文件",
             Pending::Close => "退出 Rusk",
         };
@@ -4100,7 +4085,7 @@ impl App {
             false,
         );
 
-        // Right-aligned, in the order the iced card lays them out.
+        // Right-aligned, in the order the reference card lays them out.
         let button_h = 28.0;
         let button_y = card.bottom() - 18.0 - button_h;
         let buttons = [
@@ -4907,12 +4892,12 @@ impl App {
             || lower.starts_with("https://")
             || lower.starts_with("mailto:"))
         {
-            self.status = Some(format!("Cannot open link: {url}"));
+            self.status = Some(format!("无法打开链接：{url}"));
             return;
         }
         match platform::open_url(url) {
-            Ok(()) => self.status = Some(format!("Opened {url}")),
-            Err(error) => self.status = Some(format!("Cannot open link: {error}")),
+            Ok(()) => self.status = Some(format!("已打开 {url}")),
+            Err(error) => self.status = Some(format!("无法打开链接：{error}")),
         }
     }
 
@@ -4951,7 +4936,7 @@ impl App {
                     self.default_size = self.theme.fonts.size;
                     self.relayout();
                     self.theme_request = Some(path.display().to_string());
-                    self.status = Some(format!("Theme saved: {}", path.display()));
+                    self.status = Some(format!("主题已保存：{}", path.display()));
                 }
             }
             return;
@@ -5016,20 +5001,20 @@ impl App {
         if self.rename.is_some() && !self.rename_rect.is_some_and(|rect| rect.contains(x, y)) {
             self.cancel_rename();
         }
-        // Like the iced editor widget, the caret belongs to the document only
-        // while the press lands in its column. A press anywhere else (menu bar,
-        // sidebar, status bar) hands the keyboard away, and a press in the
-        // column first takes it back from the find and git fields. The caret
-        // itself only returns when the press reaches the text below, so
-        // dragging the scrollbar scrolls without lighting the caret.
-        if l.editor.contains(x, y) {
-            self.git_focused = false;
-            if let Some(find) = self.find.as_mut() {
-                find.focus = FindField::None;
-            }
-        } else {
-            self.focused = false;
+        // A press gives the keyboard to the control under it. Start from a
+        // clean slate so clicking the menu bar, a scrollbar, the status pill
+        // or another sidebar tab can never leave a field silently holding the
+        // keyboard. Controls that should take it back set their flag below.
+        // Find-bar buttons keep the active field focused.
+        if !(self.find.is_some() && l.find.contains(x, y))
+            && let Some(find) = self.find.as_mut()
+        {
+            find.focus = FindField::None;
         }
+        self.focused = false;
+        self.git_focused = false;
+        self.filter_focused = false;
+        self.files_focused = false;
         if self.open_menu.is_some() && self.menu_card.is_some_and(|card| card.contains(x, y)) {
             if let Some((_, command)) = self
                 .menu_hits
@@ -5060,7 +5045,7 @@ impl App {
         }
         if self.inspector.open && self.inspector.contains(x, y) {
             if let Some(text) = self.inspector.click(x, y) {
-                self.status = Some(format!("Copied {text}"));
+                self.status = Some(format!("已复制 {text}"));
             }
             return;
         }
@@ -5112,6 +5097,20 @@ impl App {
                     }
                     self.focused = false;
                     self.git_focused = true;
+                    self.caret_on = true;
+                    if let Some(field) = self.git_field {
+                        let (units, trailing) = g.hit(
+                            self.git_message.text(),
+                            12.0,
+                            true,
+                            false,
+                            (field.w - 12.0).max(8.0),
+                            x - (field.x + 6.0),
+                            y - (field.y + 5.0),
+                        );
+                        let caret = char_at(self.git_message.text(), units, trailing);
+                        self.git_message.move_to(caret, shift);
+                    }
                 } else if self.git_button.is_some_and(|rect| rect.contains(x, y)) {
                     self.commit_git();
                 } else if self.git_stage.is_some_and(|rect| rect.contains(x, y)) {
@@ -5123,7 +5122,7 @@ impl App {
                     .cloned()
                 {
                     self.git_focused = false;
-                    // Only Markdown rows open, like the iced change row.
+                    // Only Markdown rows open, like the reference change row.
                     let opens = path
                         .file_name()
                         .is_some_and(|name| is_markdown(&name.to_string_lossy()));
@@ -5170,6 +5169,21 @@ impl App {
             }
             if self.filter_rect.contains(x, y) {
                 self.focus_filter();
+                let field = self.filter_rect;
+                let clear_space = if self.filter.is_empty() { 8.0 } else { 26.0 };
+                let text_x = field.x + 25.0;
+                let text_w = (field.right() - text_x - clear_space).max(8.0);
+                let (units, trailing) = g.hit(
+                    self.filter.text(),
+                    11.0,
+                    true,
+                    false,
+                    text_w,
+                    x - text_x,
+                    y - (field.y + 4.0),
+                );
+                let caret = char_at(self.filter.text(), units, trailing);
+                self.filter.move_to(caret, shift);
                 return;
             }
             if self.empty_open.contains(x, y) && self.tree_root.is_none() {
@@ -5194,7 +5208,7 @@ impl App {
                 if let Some(caret) = self.rename_caret_at(g, x, y)
                     && let Some(rename) = self.rename.as_mut()
                 {
-                    rename.move_caret(caret, shift);
+                    rename.edit.move_to(caret, shift);
                     self.rename_drag = true;
                 }
                 return;
@@ -5209,29 +5223,74 @@ impl App {
                 let path = entry.path.clone();
                 let is_dir = entry.is_dir;
                 self.tree_cursor = Some(path.clone());
+                self.files_focused = true;
                 if is_dir {
-                    self.files_focused = true;
-                    self.toggle_dir(&path);
-                } else if self.doc.path() != Some(path.as_path())
-                    && self.confirm_discard(Pending::Load(path.clone()))
-                {
-                    self.load(path);
+                    let now = Instant::now();
+                    let repeated = self.dir_click.as_ref().is_some_and(|(last, at)| {
+                        last == &path && now.duration_since(*at) < double_click_interval()
+                    });
+                    if repeated {
+                        // The press was the second half of a double-click; the
+                        // first one already toggled the folder.
+                        self.dir_click = None;
+                    } else {
+                        self.dir_click = Some((path.clone(), now));
+                        self.toggle_dir(&path);
+                    }
+                } else {
+                    self.dir_click = None;
+                    if self.doc.path() != Some(path.as_path())
+                        && self.confirm_discard(Pending::Load(path.clone()))
+                    {
+                        self.load(path.clone());
+                        // The loaded document stays quiet, but the row the user
+                        // clicked keeps keyboard navigation for the next arrow.
+                        self.files_focused = true;
+                        self.tree_cursor = Some(path);
+                    }
                 }
             }
             return;
         }
         if self.find.is_some() && l.find.contains(x, y) {
-            if let Some(hit) = self
+            if let Some((hit, rect)) = self
                 .find_hits
                 .iter()
                 .find(|(_, rect)| rect.contains(x, y))
-                .map(|(hit, _)| *hit)
+                .map(|(hit, rect)| (*hit, *rect))
             {
                 match hit {
                     FindHit::Field(field) => {
                         self.focused = false;
+                        self.caret_on = true;
+                        let text = self
+                            .find
+                            .as_ref()
+                            .map(|find| {
+                                if field == FindField::Replace {
+                                    find.replace.text()
+                                } else {
+                                    find.query.text()
+                                }
+                            })
+                            .unwrap_or("");
+                        let (units, trailing) = g.hit(
+                            text,
+                            12.0,
+                            true,
+                            false,
+                            (rect.w - 16.0).max(10.0),
+                            x - (rect.x + 8.0),
+                            y - (rect.y + 5.0),
+                        );
+                        let caret = char_at(text, units, trailing);
                         if let Some(find) = self.find.as_mut() {
                             find.focus = field;
+                            if field == FindField::Replace {
+                                find.replace.move_to(caret, shift);
+                            } else {
+                                find.query.move_to(caret, shift);
+                            }
                         }
                     }
                     FindHit::ToggleCase => self.toggle_find_case(),
@@ -5315,7 +5374,7 @@ impl App {
                 view::session::Press::OpenLink(url) => self.open_link(&url),
                 view::session::Press::Ignored => {}
                 view::session::Press::Caret | view::session::Press::Range => {
-                    // Like the iced editor, a click never scrolls: the pointer
+                    // Like the reference editor, a click never scrolls: the pointer
                     // is already over the target, and scrolling here used the
                     // layout from before the reveal, so the line jumped under
                     // the cursor.
@@ -5357,7 +5416,7 @@ impl App {
             if let Some(caret) = self.rename_caret_at(g, x, y)
                 && let Some(rename) = self.rename.as_mut()
             {
-                rename.move_caret(caret, true);
+                rename.edit.move_to(caret, true);
             }
             return true;
         }
@@ -5385,7 +5444,7 @@ impl App {
             let content = self.layout().content;
             let editor = self.layout().editor;
             // Auto-scroll proportionally to how far the pointer is dragged past
-            // an edge, exactly like the iced editor: scrolling accelerates as
+            // an edge, exactly like the reference editor: scrolling accelerates as
             // the pointer moves further out.
             let over = if y < editor.y {
                 y - editor.y
@@ -5493,16 +5552,16 @@ impl App {
         }
         self.doc_mtime = modified;
         if self.doc.dirty() {
-            self.status = Some("File changed on disk; your edits are kept".to_owned());
+            self.status = Some("文件已在外部修改；已保留你的编辑".to_owned());
             return true;
         }
         match Document::open(&path) {
             Ok(doc) => {
                 self.doc = doc;
                 self.reset_view();
-                self.status = Some("Reloaded changes from disk".to_owned());
+                self.status = Some("已从磁盘重新载入".to_owned());
             }
-            Err(error) => self.status = Some(format!("Reload failed: {error}")),
+            Err(error) => self.status = Some(format!("重载失败：{error}")),
         }
         true
     }
@@ -5604,30 +5663,46 @@ impl App {
         self.caret_on = true;
     }
 
-    /// The in-progress composition shown on top of `text` when `focus` owns
-    /// the keyboard, so a field paints what the IME is about to commit.
-    fn preview(&self, text: &str, focus: Focus) -> String {
-        if self.input_focus() != Some(focus) {
-            return text.to_owned();
-        }
-        match &self.composition {
-            Some(composition) => format!("{}{}", text, composition.text),
-            None => text.to_owned(),
-        }
+    /// The field's text with the in-progress IME composition spliced in at the
+    /// caret, so the field paints exactly what a commit would insert.
+    fn field_preview(&self, field: &TextField, focus: Focus) -> String {
+        let composition = if self.input_focus() == Some(focus) {
+            self.composition.as_ref()
+        } else {
+            None
+        };
+        let Some(composition) = composition else {
+            return field.text().to_owned();
+        };
+        let caret = field.byte_at(field.caret());
+        format!(
+            "{}{}{}",
+            &field.text()[..caret],
+            composition.text,
+            &field.text()[caret..]
+        )
     }
 
-    /// The rename field's text with the composition inserted where the caret
-    /// sits, which is where the IME will drop it.
-    fn preview_rename(&self, value: &str, caret: usize) -> String {
-        if self.input_focus() != Some(Focus::Rename) {
-            return value.to_owned();
+    /// Screen X of a field's caret, including any IME composition that will
+    /// land at that position. Callers clamp the result to the field's visible
+    /// text width.
+    fn field_caret_x(
+        &self,
+        g: &mut Gfx,
+        field: &TextField,
+        focus: Focus,
+        x: f32,
+        size: f32,
+        bold: bool,
+    ) -> f32 {
+        let caret = field.byte_at(field.caret());
+        let mut before = field.text()[..caret].to_owned();
+        if self.input_focus() == Some(focus)
+            && let Some(composition) = &self.composition
+        {
+            before.push_str(&composition.text);
         }
-        let Some(composition) = &self.composition else {
-            return value.to_owned();
-        };
-        let before: String = value.chars().take(caret).collect();
-        let after: String = value.chars().skip(caret).collect();
-        format!("{}{}{}", before, composition.text, after)
+        x + g.measure(&before, size, true, bold)
     }
 
     /// The rename field's caret for a point inside its row, as a character
@@ -5642,7 +5717,7 @@ impl App {
         let bold = entry.is_some_and(|entry| entry.is_dir);
         let text_x = rect.x + 10.0 + depth as f32 * 14.0;
         let (units, trailing) = g.hit(
-            &rename.value,
+            rename.edit.text(),
             11.5,
             true,
             bold,
@@ -5650,7 +5725,7 @@ impl App {
             x - text_x,
             y - (rect.y + 6.0),
         );
-        Some(char_at(&rename.value, units, trailing))
+        Some(char_at(rename.edit.text(), units, trailing))
     }
 
     fn edit(&mut self, text: &str, kind: EditKind) {
@@ -5667,7 +5742,7 @@ impl App {
         }
     }
 
-    /// Apply an insertion the way the iced shell does: an empty code block
+    /// Apply an insertion the way the reference shell does: an empty code block
     /// keeps its closing fence on its own line, and a line that reads as a
     /// fence stays literal until the caret leaves it.
     fn apply_edit(&mut self, transaction: Transaction) -> bool {
@@ -5736,6 +5811,7 @@ impl App {
     }
 
     pub fn on_char(&mut self, c: char) {
+        self.caret_on = true;
         if let Some(studio) = self.studio.as_mut() {
             studio.on_char(c);
             return;
@@ -5755,25 +5831,18 @@ impl App {
                 {
                     // Typing over a selection replaces it, as in any field.
                     let mut buf = [0u8; 4];
-                    rename.replace_selection(c.encode_utf8(&mut buf));
+                    rename.edit.replace_selection(c.encode_utf8(&mut buf));
                 }
             }
             Some(Focus::Git) => match c {
                 '\r' => self.commit_git(),
-                '\u{8}' | '\u{7f}' => {
-                    self.git_message.pop();
+                c if !c.is_control() => {
+                    let mut buffer = [0u8; 4];
+                    self.git_message.insert(c.encode_utf8(&mut buffer));
                 }
-                c if !c.is_control() => self.git_message.push(c),
                 _ => {}
             },
             Some(Focus::Find(focus)) => match c {
-                '\r' => {
-                    if focus == FindField::Replace {
-                        self.replace_current();
-                    } else {
-                        self.find_step(true);
-                    }
-                }
                 '\t' => {
                     if let Some(find) = self.find.as_mut() {
                         find.focus = if focus == FindField::Find {
@@ -5783,35 +5852,27 @@ impl App {
                         };
                         if find.focus == FindField::Replace {
                             find.show_replace = true;
+                            find.replace.select_all();
+                        } else {
+                            find.query.select_all();
                         }
                     }
-                }
-                '\u{8}' | '\u{7f}' if !control_down() => {
-                    if let Some(find) = self.find.as_mut() {
-                        find.backspace(&self.doc);
-                    }
-                    self.find_select_current();
                 }
                 c if !c.is_control() => {
                     let mut buf = [0u8; 4];
                     let text = c.encode_utf8(&mut buf);
-                    let query_changed = self
-                        .find
-                        .as_ref()
-                        .is_some_and(|find| find.focus == FindField::Find);
                     if let Some(find) = self.find.as_mut() {
-                        let field = find.focus;
+                        let field = focus;
                         find.insert(&self.doc, field, text);
                     }
-                    if query_changed {
-                        self.find_select_current();
-                    }
+                    self.find_select_current();
                 }
                 _ => {}
             },
             Some(Focus::Filter) => {
                 if !c.is_control() {
-                    self.filter.push(c);
+                    let mut buffer = [0u8; 4];
+                    self.filter.insert(c.encode_utf8(&mut buffer));
                     self.sync_filter();
                 }
             }
@@ -5819,7 +5880,8 @@ impl App {
                 // Typing anywhere on the focused tree starts a filter, the way
                 // an explorer's type-ahead search does.
                 if !c.is_control() {
-                    self.filter.push(c);
+                    let mut buffer = [0u8; 4];
+                    self.filter.insert(c.encode_utf8(&mut buffer));
                     self.files_focused = false;
                     self.filter_focused = true;
                     self.sync_filter();
@@ -5878,12 +5940,14 @@ impl App {
             Some(Focus::Editor) => self.intent(view::Intent::InsertText(text.to_owned())),
             Some(Focus::Rename) => {
                 if let Some(rename) = self.rename.as_mut() {
-                    rename.replace_selection(text);
+                    rename.edit.replace_selection(text);
                 }
             }
-            Some(Focus::Git) => self.git_message.push_str(text),
+            Some(Focus::Git) => {
+                self.git_message.insert(text);
+            }
             Some(Focus::Filter) | Some(Focus::Files) => {
-                self.filter.push_str(text);
+                self.filter.insert(text);
                 self.files_focused = false;
                 self.filter_focused = true;
                 self.sync_filter();
@@ -5910,6 +5974,7 @@ impl App {
         alt: bool,
         hwnd: HWND,
     ) -> Option<Command> {
+        self.caret_on = true;
         if self.confirm.is_some() {
             let choice = if vk == VK_ESCAPE.0 {
                 Some(ConfirmChoice::Cancel)
@@ -5950,39 +6015,7 @@ impl App {
                 return None;
             }
             if let Some(rename) = self.rename.as_mut() {
-                let len = rename.value.chars().count();
-                let selection = rename.selection();
-                if ctrl && vk == VK_A.0 {
-                    // Select everything so typing replaces the whole name.
-                    rename.move_caret(0, false);
-                    rename.move_caret(len, true);
-                } else {
-                    match vk {
-                        v if v == VK_BACK.0 => rename.delete_backward(),
-                        v if v == VK_DELETE.0 => rename.delete_forward(),
-                        v if v == VK_LEFT.0 => {
-                            // A press on the arrow collapses a selection to its
-                            // near edge instead of moving past it.
-                            let to = if selection.is_empty() {
-                                rename.caret.saturating_sub(1)
-                            } else {
-                                selection.start
-                            };
-                            rename.move_caret(to, shift);
-                        }
-                        v if v == VK_RIGHT.0 => {
-                            let to = if selection.is_empty() {
-                                (rename.caret + 1).min(len)
-                            } else {
-                                selection.end
-                            };
-                            rename.move_caret(to, shift);
-                        }
-                        v if v == VK_HOME.0 => rename.move_caret(0, shift),
-                        v if v == VK_END.0 => rename.move_caret(len, shift),
-                        _ => {}
-                    }
-                }
+                field_key(&mut rename.edit, vk, ctrl, shift);
             }
             return None;
         }
@@ -6005,7 +6038,7 @@ impl App {
                     Some(path) => self.write_theme(path),
                     None => {
                         if let Some(settings) = self.settings.as_mut() {
-                            settings.status = Some("Use Save As to choose a theme file".to_owned());
+                            settings.status = Some("请使用「另存为」选择主题文件".to_owned());
                         }
                     }
                 }
@@ -6015,16 +6048,16 @@ impl App {
         if self.studio.is_some() {
             let action = {
                 let theme = &mut self.theme;
-                self.studio
-                    .as_mut()
-                    .map_or(studio::Action::None, |studio| studio.key(vk, ctrl, theme))
+                self.studio.as_mut().map_or(studio::Action::None, |studio| {
+                    studio.key(vk, ctrl, shift, theme)
+                })
             };
             match action {
                 studio::Action::Close => self.studio = None,
                 studio::Action::Saved(path) => {
                     self.theme_request = Some(path.to_string_lossy().into_owned());
                     self.note_theme_path();
-                    self.status = Some(format!("Saved {}", path.display()));
+                    self.status = Some(format!("已保存 {}", path.display()));
                 }
                 studio::Action::Changed | studio::Action::None => {}
             }
@@ -6057,7 +6090,7 @@ impl App {
             return None;
         }
         // The find bar's own keys: they fire wherever the keyboard is, the
-        // way the iced shell's global listener does.
+        // way the reference shell's global listener does.
         if self.find.is_some() {
             if vk == VK_ESCAPE.0 {
                 self.close_find();
@@ -6122,15 +6155,45 @@ impl App {
         // From here on only the document itself reaches the editing keys. A
         // field holding the keyboard keeps every keystroke for itself.
         if let Some(Focus::Find(field)) = self.input_focus() {
-            // Text lands in the field, so pasting has to land there too.
-            if ctrl && vk == VK_V.0 {
-                self.find_paste(field);
+            if vk == VK_RETURN.0 {
+                if field == FindField::Replace {
+                    if shift {
+                        self.find_step(true);
+                    } else {
+                        self.replace_current();
+                    }
+                } else if shift {
+                    self.find_step(false);
+                } else {
+                    self.find_step(true);
+                }
+                // Enter also arrives as WM_CHAR; the key-down already did the
+                // work, so consume that trailing character.
+                self.swallow_return = true;
+                return None;
+            }
+            let changed = self.find.as_mut().is_some_and(|find| {
+                let target = if field == FindField::Replace {
+                    &mut find.replace
+                } else {
+                    &mut find.query
+                };
+                field_key(target, vk, ctrl, shift)
+            });
+            if changed && field == FindField::Find {
+                if let Some(find) = self.find.as_mut() {
+                    find.current = 0;
+                    find.sync(&self.doc);
+                }
+                self.find_select_current();
             }
             return None;
         }
         if self.input_focus() == Some(Focus::Git) {
             if vk == VK_ESCAPE.0 {
-                self.git_focused = false;
+                self.focus_editor();
+            } else {
+                field_key(&mut self.git_message, vk, ctrl, shift);
             }
             return None;
         }
@@ -6143,13 +6206,8 @@ impl App {
                 v if v == VK_RETURN.0 => self.activate_visible(),
                 v if v == VK_UP.0 => self.move_tree_cursor(-1),
                 v if v == VK_DOWN.0 => self.move_tree_cursor(1),
-                v if v == VK_BACK.0 => {
-                    self.filter.pop();
-                    self.sync_filter();
-                }
                 _ => {
-                    if ctrl && vk == VK_V.0 {
-                        self.filter.push_str(&platform::clipboard_get());
+                    if field_key(&mut self.filter, vk, ctrl, shift) {
                         self.sync_filter();
                     }
                 }
@@ -6283,7 +6341,7 @@ impl App {
             self.intent(view::Intent::DeleteForward);
         } else if vk == VK_PRIOR.0 || vk == VK_NEXT.0 {
             // A page moves the caret, not just the viewport, exactly like the
-            // iced editor: the row count comes from the visible height.
+            // reference editor: the row count comes from the visible height.
             let line_height = (self.base() * self.theme.fonts.line_height).max(1.0);
             let page = (self.layout().content.h / line_height).floor().max(1.0) as usize;
             self.ensure_lines();
@@ -6372,7 +6430,7 @@ impl App {
         self.theme.fonts.size = size;
         self.relayout();
         self.scroll_to_caret();
-        self.status = Some(format!("Font size {size:.0}"));
+        self.status = Some(format!("字号 {size:.0}"));
     }
 
     pub fn load(&mut self, path: std::path::PathBuf) {
@@ -6382,14 +6440,17 @@ impl App {
                 self.stamp_document_mtime();
                 self.reset_view();
             }
-            Err(error) => self.status = Some(format!("Open failed: {error}")),
+            Err(error) => self.status = Some(format!("打开失败：{error}")),
         }
     }
 
-    /// Open a file dropped on the window, through the unsaved-changes gate.
-    /// Directories and other non-files are ignored.
+    /// Open a file or folder dropped on the window. A file goes through the
+    /// unsaved-changes gate; a folder becomes the sidebar root without
+    /// disturbing the document already open.
     pub fn drop_path(&mut self, path: PathBuf, _hwnd: HWND) {
-        if path.is_file()
+        if path.is_dir() {
+            self.open_folder(path);
+        } else if path.is_file()
             && self.doc.path() != Some(path.as_path())
             && self.confirm_discard(Pending::Load(path.clone()))
         {
@@ -6405,6 +6466,9 @@ impl App {
         self.sidebar_scroll = 0.0;
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Files;
+        // A filter belongs to the folder it was typed for. Carrying it into
+        // another workspace can make the whole new tree look empty.
+        self.filter.clear();
         if let Some(path) = self.doc.path() {
             let mut dir = path.parent();
             while let Some(current) = dir {
@@ -6423,12 +6487,12 @@ impl App {
     /// link on its own paragraph.
     fn insert_image(&mut self, image: crate::clipboard_image::Data) {
         let Some(path) = self.doc.path().map(Path::to_path_buf) else {
-            self.status = Some("Save the document before pasting an image".to_owned());
+            self.status = Some("请先保存文档，再粘贴图片".to_owned());
             return;
         };
         let directory = path.parent().unwrap_or(Path::new("")).join("assets");
         if let Err(error) = std::fs::create_dir_all(&directory) {
-            self.status = Some(format!("Cannot create the image folder: {error}"));
+            self.status = Some(format!("无法创建图片目录：{error}"));
             return;
         }
         let (extension, bytes) = match image {
@@ -6447,7 +6511,7 @@ impl App {
             suffix += 1;
         }
         if let Err(error) = std::fs::write(&file, &bytes) {
-            self.status = Some(format!("Cannot save the image: {error}"));
+            self.status = Some(format!("无法保存图片：{error}"));
             return;
         }
 
@@ -6476,13 +6540,13 @@ impl App {
         ));
         self.ensure_lines();
         self.scroll_to_caret();
-        self.status = Some("Image pasted".to_owned());
+        self.status = Some("已粘贴图片".to_owned());
     }
 
     /// Edit the open document's name in the tree.
     fn rename_document(&mut self) {
         let Some(path) = self.doc.path().map(Path::to_path_buf) else {
-            self.status = Some("Save the document before renaming it".to_owned());
+            self.status = Some("请先保存文档，再重命名".to_owned());
             return;
         };
         self.rename_path(path);
@@ -6562,7 +6626,7 @@ impl App {
         self.rename_drag = false;
         // The field is gone, so the document takes the keyboard back.
         self.focus_editor();
-        let name = rename.value.trim();
+        let name = rename.edit.text().trim();
         let original = rename
             .path
             .file_name()
@@ -6573,23 +6637,51 @@ impl App {
         }
         let target = rename.path.with_file_name(name);
         if target.exists() {
-            self.status = Some(format!("Already exists: {}", target.display()));
+            self.status = Some(format!("同名文件已存在：{}", target.display()));
             return;
         }
         match std::fs::rename(&rename.path, &target) {
             Ok(()) => {
-                if self.doc.path() == Some(rename.path.as_path()) {
-                    self.doc.relocate(target.clone());
+                let mut document_moved = false;
+                if let Some(path) = self.doc.path().map(Path::to_path_buf)
+                    && let Some(moved) = moved_path(&path, &rename.path, &target)
+                {
+                    self.doc.relocate(moved);
+                    document_moved = true;
+                }
+                if document_moved {
                     self.stamp_document_mtime();
                 }
-                // A renamed folder keeps its expanded state under the new path.
-                if rename.path.is_dir() && self.expanded.remove(&rename.path) {
-                    self.expanded.insert(target.clone());
+                // Everything the UI remembers about the old subtree follows
+                // the folder, not just the folder's own expanded flag.
+                if let Some(root) = self.tree_root.clone()
+                    && let Some(moved) = moved_path(&root, &rename.path, &target)
+                {
+                    self.tree_root = Some(moved);
+                }
+                let expanded = std::mem::take(&mut self.expanded);
+                for path in expanded {
+                    self.expanded
+                        .insert(moved_path(&path, &rename.path, &target).unwrap_or(path));
+                }
+                if let Some(cursor) = self.tree_cursor.clone()
+                    && let Some(moved) = moved_path(&cursor, &rename.path, &target)
+                {
+                    self.tree_cursor = Some(moved);
+                } else if self.tree_cursor.as_deref() == Some(rename.path.as_path()) {
+                    self.tree_cursor = Some(target.clone());
                 }
                 self.refresh_tree();
-                self.status = Some("Renamed".to_owned());
+                if document_moved {
+                    // Relative links in the document resolve against its new
+                    // folder, so drop the cached projection and image paths.
+                    text::invalidate(&mut self.render_cache);
+                    self.lines_rev = u64::MAX;
+                    self.ensure_lines();
+                }
+                self.status = Some("已重命名".to_owned());
             }
-            Err(error) => self.status = Some(format!("Rename failed: {error}")),
+            Err(error) => self.status = Some(format!("重命名失败：{error}")),
         }
     }
 
@@ -6620,16 +6712,17 @@ impl App {
             target
         };
         if target.exists() {
-            self.status = Some(format!("Already exists: {}", target.display()));
+            self.status = Some(format!("同名文件已存在：{}", target.display()));
             return;
         }
         match std::fs::write(&target, b"") {
             Ok(()) => {
                 self.refresh_tree();
                 self.load(target);
-                self.status = Some("New document".to_owned());
+                self.status = Some("已新建文档".to_owned());
+                self.focus_editor();
             }
-            Err(error) => self.status = Some(format!("Create failed: {error}")),
+            Err(error) => self.status = Some(format!("创建失败：{error}")),
         }
     }
 
@@ -6649,18 +6742,30 @@ impl App {
         }
         match std::fs::create_dir(&target) {
             Ok(()) => {
-                self.expanded.insert(target);
+                self.expanded.insert(target.clone());
                 self.refresh_tree();
-                self.status = Some("New folder".to_owned());
+                self.status = Some("已新建文件夹".to_owned());
+                self.rename_path(target);
             }
-            Err(error) => self.status = Some(format!("Create failed: {error}")),
+            Err(error) => self.status = Some(format!("创建失败：{error}")),
         }
     }
 
     /// Delete a file or folder after confirmation.
     pub fn delete_path(&mut self, path: PathBuf, hwnd: HWND) {
-        let prompt = format!("Delete {}?\n\nThis cannot be undone.", path.display());
-        if !platform::confirm(hwnd, "Delete", &prompt) {
+        let closes_document = self.doc.path().is_some_and(|doc| doc.starts_with(&path));
+        let warning = if closes_document && self.doc.dirty() {
+            "\n\n此位置有正在编辑且尚未保存的文档，继续删除将丢失这些更改。"
+        } else if closes_document {
+            "\n\n删除后，正在从此位置打开的文档将被关闭。"
+        } else {
+            ""
+        };
+        let prompt = format!(
+            "确定删除 {} 吗？{warning}\n\n此操作无法撤销。",
+            path.display()
+        );
+        if !platform::confirm(hwnd, "删除", &prompt) {
             return;
         }
         let result = if path.is_dir() {
@@ -6670,16 +6775,17 @@ impl App {
         };
         match result {
             Ok(()) => {
-                if self.doc.path() == Some(path.as_path()) {
+                if closes_document {
                     self.doc = Document::default();
                     self.stamp_document_mtime();
-                    self.status = Some("Deleted the open document".to_owned());
+                    self.reset_view();
+                    self.status = Some("已删除；当前文档已关闭".to_owned());
                 } else {
-                    self.status = Some("Deleted".to_owned());
+                    self.status = Some("已删除".to_owned());
+                    self.refresh_tree();
                 }
-                self.refresh_tree();
             }
-            Err(error) => self.status = Some(format!("Delete failed: {error}")),
+            Err(error) => self.status = Some(format!("删除失败：{error}")),
         }
     }
 
@@ -6693,7 +6799,7 @@ impl App {
     pub fn copy_path(&mut self, path: &Path) {
         let text = path.display().to_string();
         platform::clipboard_set(&text);
-        self.status = Some("Copied path".to_owned());
+        self.status = Some("已复制路径".to_owned());
     }
 
     /// Right-click inside the studio resets a colour token.
@@ -6775,8 +6881,16 @@ impl App {
                     }
                 });
                 match dir {
-                    Some(dir) => self.new_document_in(&dir),
-                    None => self.new_document(hwnd),
+                    Some(dir) => {
+                        if self.confirm_discard(Pending::NewIn(dir.clone())) {
+                            self.new_document_in(&dir);
+                        }
+                    }
+                    None => {
+                        if self.confirm_discard(Pending::New) {
+                            self.new_document(hwnd);
+                        }
+                    }
                 }
             }
             ContextAction::NewFolder => {
@@ -6811,6 +6925,10 @@ impl App {
     /// Create a uniquely named empty Markdown file in `dir`, open it and put
     /// its name in an inline rename so it can be typed over at once.
     fn new_document_in(&mut self, dir: &Path) {
+        // Renaming a fresh file in place only makes sense when a folder tree
+        // is on screen; for a standalone file the document just opens beside
+        // it, matching the old shell's behaviour.
+        let show_tree = self.tree_root.as_deref().is_some_and(Path::is_dir);
         let mut target = dir.join("未命名.md");
         let mut suffix = 2;
         while target.exists() {
@@ -6819,12 +6937,17 @@ impl App {
         }
         match std::fs::write(&target, b"") {
             Ok(()) => {
-                self.refresh_tree();
                 self.load(target.clone());
-                self.status = Some("New document".to_owned());
-                self.rename_path(target);
+                self.status = Some("已新建文档".to_owned());
+                if show_tree {
+                    self.rename_path(target);
+                } else {
+                    // No inline name field is about to take the keyboard, so
+                    // the new document should accept typing straight away.
+                    self.focus_editor();
+                }
             }
-            Err(error) => self.status = Some(format!("Create failed: {error}")),
+            Err(error) => self.status = Some(format!("创建失败：{error}")),
         }
     }
 
@@ -6848,21 +6971,62 @@ impl App {
         match self.doc.save_to(path) {
             Ok(()) => {
                 self.stamp_document_mtime();
-                self.status = Some("Saved".to_owned());
+                self.status = Some("已保存".to_owned());
                 self.refresh_tree();
             }
-            Err(error) => self.status = Some(format!("Save failed: {shown}: {error}")),
+            Err(error) => self.status = Some(format!("保存失败：{shown}：{error}")),
+        }
+    }
+
+    /// Export the current Markdown as a standalone, themed HTML document.
+    fn export_html(&mut self, hwnd: HWND) {
+        let suggested = self.doc.path().and_then(Path::file_stem).map_or_else(
+            || "未命名.html".to_owned(),
+            |stem| format!("{}.html", stem.to_string_lossy()),
+        );
+        let Some(path) = platform::save_html_dialog(hwnd, &suggested) else {
+            return;
+        };
+        let path = if path.extension().is_none() {
+            path.with_extension("html")
+        } else {
+            path
+        };
+        if self.doc.path() == Some(path.as_path()) {
+            self.status = Some("不能覆盖当前 Markdown 文档".to_owned());
+            return;
+        }
+        let title = self.doc.path().and_then(Path::file_stem).map_or_else(
+            || "Rusk".to_owned(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        let html = view::export::html_document(&title, self.doc.text(), &self.theme);
+        match std::fs::write(&path, html) {
+            Ok(()) => self.status = Some(format!("已导出 HTML：{}", path.display())),
+            Err(error) => self.status = Some(format!("导出 HTML 失败：{error}")),
         }
     }
 
     /// Start an empty document, beside the current file when there is one.
     fn new_document(&mut self, hwnd: HWND) {
-        let anchor = self
-            .doc
-            .path()
-            .map(Path::to_path_buf)
-            .or_else(|| self.tree_root.clone())
-            .or_else(|| std::env::current_dir().ok());
+        // Prefer the open workspace; otherwise a new file belongs next to the
+        // current document. Both cases create a uniquely named file in place
+        // instead of making the user choose a path before they can type.
+        let directory = self
+            .tree_root
+            .clone()
+            .filter(|root| root.is_dir())
+            .or_else(|| {
+                self.doc
+                    .path()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            });
+        if let Some(directory) = directory {
+            self.new_document_in(&directory);
+            return;
+        }
+        let anchor = std::env::current_dir().ok();
         if let Some(anchor) = anchor {
             self.new_file_beside(&anchor, hwnd);
         } else {
@@ -6913,6 +7077,7 @@ impl App {
         }
         match pending {
             Pending::New => self.new_document(hwnd),
+            Pending::NewIn(dir) => self.new_document_in(&dir),
             Pending::Open => {
                 if let Some(path) = platform::open_dialog(hwnd) {
                     self.load(path);
@@ -6954,14 +7119,15 @@ impl App {
                         .path()
                         .map(|path| path.display().to_string())
                         .unwrap_or_default();
-                    self.status = Some(format!("Save failed: {path}: {error}"));
+                    self.status = Some(format!("保存失败：{path}：{error}"));
                 } else {
                     self.stamp_document_mtime();
-                    self.status = Some("Saved".to_owned());
+                    self.status = Some("已保存".to_owned());
                     self.refresh_git();
                 }
             }
             Command::SaveAs => self.save_as(hwnd),
+            Command::ExportHtml => self.export_html(hwnd),
             Command::Settings => self.open_settings(),
             Command::OpenStudio => self.open_theme_studio(),
             Command::OpenThemeLab => self.open_theme_lab(),
@@ -7016,7 +7182,15 @@ impl App {
                 if !text.is_empty() {
                     self.edit(&text, EditKind::Paste);
                 } else if let Some(image) = crate::clipboard_image::read() {
-                    self.insert_image(image);
+                    // Images live in an `assets` folder beside the document.
+                    // Ask for a path first instead of rejecting the paste, so
+                    // pasting into a fresh document works in one step.
+                    if self.doc.path().is_none() {
+                        self.save_as(hwnd);
+                    }
+                    if self.doc.path().is_some() {
+                        self.insert_image(image);
+                    }
                 }
             }
             Command::Find => self.open_find(false),
@@ -7099,10 +7273,6 @@ fn spawn_theme_studio(theme_request: &Option<String>) -> bool {
     // Never flash a console window beside the editor.
     command.creation_flags(0x0800_0000);
     command.spawn().is_ok()
-}
-
-fn control_down() -> bool {
-    unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 }
 }
 
 /// The badge tint for a porcelain status letter.
@@ -7310,6 +7480,232 @@ mod tests {
         App::new(Document::default(), theme::LoadedTheme::builtin().theme)
     }
 
+    fn temp_dir(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rusk-native-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        dir
+    }
+
+    #[test]
+    fn new_documents_are_created_in_place_and_get_a_unique_name() {
+        let dir = temp_dir("new-doc");
+        std::fs::write(dir.join("未命名.md"), "already here").expect("seed file");
+        let mut app = app();
+        app.sidebar_open = true;
+        app.tree_root = Some(dir.clone());
+        app.refresh_tree();
+
+        app.new_document_in(&dir);
+
+        let target = dir.join("未命名 2.md");
+        assert_eq!(app.doc.path(), Some(target.as_path()));
+        assert_eq!(app.doc.text(), "");
+        let rename = app.rename.as_ref().expect("inline rename");
+        assert_eq!(rename.edit.text(), "未命名 2.md");
+        assert_eq!(rename.edit.selection(), 0.."未命名 2".chars().count());
+        assert!(app.sidebar_open);
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn new_document_next_to_a_standalone_file_does_not_force_a_rename() {
+        let dir = temp_dir("standalone-new");
+        let original = dir.join("note.md");
+        std::fs::write(&original, "# note").expect("seed document");
+        let doc = Document::open(&original).expect("open document");
+        let mut app = App::new(doc, theme::LoadedTheme::builtin().theme);
+
+        app.new_document(HWND(std::ptr::null_mut()));
+
+        assert_eq!(app.doc.path(), Some(dir.join("未命名.md").as_path()));
+        assert!(app.rename.is_none());
+        assert!(app.editor_focused());
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn context_new_document_respects_unsaved_changes() {
+        let dir = temp_dir("dirty-new");
+        let original = dir.join("note.md");
+        std::fs::write(&original, "# note").expect("seed document");
+        let doc = Document::open(&original).expect("open document");
+        let mut app = App::new(doc, theme::LoadedTheme::builtin().theme);
+        app.focus_editor();
+        app.edit("!", EditKind::Insert);
+        let hwnd = HWND(std::ptr::null_mut());
+
+        app.run_context(ContextAction::NewDoc, Some(dir.clone()), hwnd);
+        assert!(matches!(app.confirm, Some(Pending::NewIn(_))));
+        assert_eq!(app.doc.path(), Some(original.as_path()));
+        app.resolve_confirm(ConfirmChoice::Cancel, hwnd);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.doc.path(), Some(original.as_path()));
+
+        app.run_context(ContextAction::NewDoc, Some(dir.clone()), hwnd);
+        app.resolve_confirm(ConfirmChoice::Discard, hwnd);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.doc.path(), Some(dir.join("未命名.md").as_path()));
+        assert!(dir.join("未命名.md").is_file());
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn renaming_a_folder_follows_the_open_document_and_tree_state() {
+        let dir = temp_dir("folder-rename");
+        let old_folder = dir.join("old");
+        std::fs::create_dir_all(&old_folder).expect("old folder");
+        let old_file = old_folder.join("note.md");
+        std::fs::write(&old_file, "# note").expect("seed document");
+        let doc = Document::open(&old_file).expect("open document");
+        let mut app = App::new(doc, theme::LoadedTheme::builtin().theme);
+        app.open_folder(dir.clone());
+
+        app.rename_path(old_folder.clone());
+        app.rename
+            .as_mut()
+            .expect("rename field")
+            .edit
+            .set_text("new");
+        app.commit_rename();
+
+        let new_file = dir.join("new").join("note.md");
+        assert_eq!(app.doc.path(), Some(new_file.as_path()));
+        assert!(new_file.is_file());
+        assert!(!old_folder.exists());
+        assert_eq!(app.tree_root, Some(dir.clone()));
+        assert!(app.expanded.contains(&dir.join("new")));
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn creating_a_folder_starts_its_inline_rename() {
+        let dir = temp_dir("new-folder");
+        let mut app = app();
+        app.open_folder(dir.clone());
+
+        app.new_folder_beside(&dir);
+
+        let created = dir.join("新建文件夹");
+        assert!(created.is_dir());
+        let rename = app.rename.as_ref().expect("inline rename");
+        assert_eq!(rename.path, created);
+        assert_eq!(rename.edit.text(), "新建文件夹");
+        assert!(app.sidebar_open);
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn dropping_a_folder_opens_it_as_the_workspace() {
+        let dir = temp_dir("drop-folder");
+        let mut app = app();
+
+        app.drop_path(dir.clone(), HWND(std::ptr::null_mut()));
+
+        assert_eq!(app.tree_root, Some(dir.clone()));
+        assert!(app.sidebar_open);
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+        assert!(app.rename.is_none());
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn moved_path_only_follows_whole_path_components() {
+        assert_eq!(
+            moved_path(
+                Path::new("root/a/note.md"),
+                Path::new("root/a"),
+                Path::new("root/z")
+            ),
+            Some(PathBuf::from("root/z/note.md"))
+        );
+        assert_eq!(
+            moved_path(
+                Path::new("root/a-old/note.md"),
+                Path::new("root/a"),
+                Path::new("root/z")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn find_fields_replace_the_seeded_selection_and_support_tab_and_replace() {
+        let mut app = App::new(
+            Document::from_text("alpha x alpha"),
+            theme::LoadedTheme::builtin().theme,
+        );
+        app.doc.set_selection(Selection::new(0, 5));
+        app.open_find(false);
+        let find = app.find.as_ref().expect("find bar");
+        assert_eq!(find.query.text(), "alpha");
+        assert_eq!(find.query.selection(), 0..5);
+        assert_eq!(find.matches.len(), 2);
+
+        app.on_char('x');
+        let find = app.find.as_ref().expect("find bar");
+        assert_eq!(find.query.text(), "x", "typing replaces the seeded word");
+        assert_eq!(find.matches.len(), 1);
+
+        app.on_char('\t');
+        assert_eq!(
+            app.find.as_ref().expect("find bar").focus,
+            FindField::Replace
+        );
+        app.on_char('y');
+        let hwnd = HWND(std::ptr::null_mut());
+        app.key(VK_RETURN.0, false, false, false, hwnd);
+        assert_eq!(app.doc.text(), "alpha y alpha");
+        assert_eq!(app.find.as_ref().expect("find bar").query.text(), "x");
+
+        app.key(VK_BACK.0, false, false, false, hwnd);
+        assert_eq!(app.find.as_ref().expect("find bar").replace.text(), "");
+        app.key(VK_ESCAPE.0, false, false, false, hwnd);
+        assert!(app.find.is_none());
+    }
+
+    #[test]
+    fn find_enter_and_shift_enter_follow_the_documented_actions() {
+        let mut app = App::new(
+            Document::from_text("x x x"),
+            theme::LoadedTheme::builtin().theme,
+        );
+        app.open_find(false);
+        app.on_char('x');
+        assert_eq!(app.find.as_ref().expect("find bar").current, 0);
+        let hwnd = HWND(std::ptr::null_mut());
+
+        app.key(VK_RETURN.0, false, false, false, hwnd);
+        // Windows also delivers the Enter as WM_CHAR; it must not step twice.
+        app.on_char('\r');
+        assert_eq!(app.find.as_ref().expect("find bar").current, 1);
+
+        app.on_char('\t');
+        app.on_char('y');
+        app.key(VK_RETURN.0, false, false, false, hwnd);
+        app.on_char('\r');
+        assert_eq!(app.doc.text(), "x y x");
+
+        app.key(VK_RETURN.0, false, true, false, hwnd);
+        app.on_char('\r');
+        assert_eq!(app.doc.text(), "x y x", "Shift+Enter only moves");
+        assert_eq!(app.find.as_ref().expect("find bar").current, 0);
+    }
+
     #[test]
     fn typed_spaces_reach_the_display_immediately() {
         // The projection re-adds the blanks pulldown drops at the end of a
@@ -7343,29 +7739,29 @@ mod tests {
         let hwnd = HWND(std::ptr::null_mut());
 
         // A fresh file field has the stem selected, extension untouched.
-        assert_eq!(app.rename.as_ref().unwrap().selection(), 0..5);
+        assert_eq!(app.rename.as_ref().unwrap().edit.selection(), 0..5);
 
         // Typing replaces the selection instead of appending to it.
         app.on_char('d');
-        assert_eq!(app.rename.as_ref().unwrap().value, "d.md");
-        assert_eq!(app.rename.as_ref().unwrap().caret, 1);
+        assert_eq!(app.rename.as_ref().unwrap().edit.text(), "d.md");
+        assert_eq!(app.rename.as_ref().unwrap().edit.caret(), 1);
 
         app.on_char('i');
-        assert_eq!(app.rename.as_ref().unwrap().value, "di.md");
+        assert_eq!(app.rename.as_ref().unwrap().edit.text(), "di.md");
 
         // Ctrl+A selects the whole name, and Backspace removes it.
         app.key(VK_A.0, true, false, false, hwnd);
-        assert_eq!(app.rename.as_ref().unwrap().selection(), 0..5);
+        assert_eq!(app.rename.as_ref().unwrap().edit.selection(), 0..5);
         app.key(VK_BACK.0, false, false, false, hwnd);
-        assert_eq!(app.rename.as_ref().unwrap().value, "");
+        assert_eq!(app.rename.as_ref().unwrap().edit.text(), "");
 
         app.on_char('a');
         app.on_char('b');
         // Shift+Left grows a selection; a plain Left collapses it.
         app.key(VK_LEFT.0, false, true, false, hwnd);
-        assert_eq!(app.rename.as_ref().unwrap().selection(), 1..2);
+        assert_eq!(app.rename.as_ref().unwrap().edit.selection(), 1..2);
         app.key(VK_LEFT.0, false, false, false, hwnd);
-        assert_eq!(app.rename.as_ref().unwrap().selection(), 1..1);
+        assert_eq!(app.rename.as_ref().unwrap().edit.selection(), 1..1);
 
         // Escape drops the field without touching the name.
         app.key(VK_ESCAPE.0, false, false, false, hwnd);
@@ -7413,21 +7809,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn a_trailing_hit_lands_after_the_character() {
-        assert_eq!(char_at("notes.md", 0, false), 0);
-        // The right half of the first glyph means the caret sits after it.
-        assert_eq!(char_at("notes.md", 0, true), 1);
-        assert_eq!(char_at("notes.md", 3, false), 3);
-        assert_eq!(char_at("notes.md", 3, true), 4);
-        // Clicking past the end stays at the end.
-        assert_eq!(char_at("notes.md", 8, true), 8);
-
-        // A surrogate pair is two UTF-16 units but one character.
-        assert_eq!(char_at("a😀b", 1, true), 2);
-        assert_eq!(char_at("a😀b", 3, false), 2);
     }
 
     #[test]
@@ -7597,13 +7978,13 @@ mod tests {
         app.open_folder(docs);
         assert!(app.tree.len() >= 2);
 
-        app.filter = "arch".to_owned();
+        app.filter = TextField::new("arch");
         app.sync_filter();
         assert_eq!(app.tree_visible.len(), 1);
         let kept = &app.tree[app.tree_visible[0]];
         assert_eq!(kept.name, "ARCHITECTURE.md");
 
-        app.filter = "no-such-document".to_owned();
+        app.filter = TextField::new("no-such-document");
         app.sync_filter();
         assert!(app.tree_visible.is_empty());
 

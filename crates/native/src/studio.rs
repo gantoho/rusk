@@ -13,8 +13,10 @@ use crate::app::Rect;
 use crate::gfx::Gfx;
 use crate::platform;
 use crate::text::{self, Line};
+use crate::text_input::field_key;
 use crate::theme_fields::{ColorField, FIELDS, group_title};
 use crate::theme_ui::Palette;
+use view::TextField;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 
 const SAMPLE: &str = include_str!("../../../samples/full-markdown.md");
@@ -33,7 +35,7 @@ struct MetricField {
 
 static METRICS: &[MetricField] = &[
     MetricField {
-        label: "Control radius",
+        label: "控件圆角",
         min: 0.0,
         max: 24.0,
         step: 1.0,
@@ -42,7 +44,7 @@ static METRICS: &[MetricField] = &[
         set: |theme, value| theme.metrics.radius = value,
     },
     MetricField {
-        label: "Card radius",
+        label: "卡片圆角",
         min: 0.0,
         max: 32.0,
         step: 1.0,
@@ -51,7 +53,7 @@ static METRICS: &[MetricField] = &[
         set: |theme, value| theme.metrics.card_radius = value,
     },
     MetricField {
-        label: "Sidebar width",
+        label: "侧栏宽度",
         min: 160.0,
         max: 480.0,
         step: 10.0,
@@ -60,7 +62,7 @@ static METRICS: &[MetricField] = &[
         set: |theme, value| theme.metrics.sidebar_width = value,
     },
     MetricField {
-        label: "Content padding x",
+        label: "正文左右边距",
         min: 0.0,
         max: 120.0,
         step: 2.0,
@@ -69,7 +71,7 @@ static METRICS: &[MetricField] = &[
         set: |theme, value| theme.metrics.content_padding_x = value,
     },
     MetricField {
-        label: "Content padding top",
+        label: "正文顶部边距",
         min: 0.0,
         max: 120.0,
         step: 2.0,
@@ -78,7 +80,7 @@ static METRICS: &[MetricField] = &[
         set: |theme, value| theme.metrics.content_padding_top = value,
     },
     MetricField {
-        label: "Content padding bottom",
+        label: "正文底部边距",
         min: 0.0,
         max: 120.0,
         step: 2.0,
@@ -87,7 +89,7 @@ static METRICS: &[MetricField] = &[
         set: |theme, value| theme.metrics.content_padding_bottom = value,
     },
     MetricField {
-        label: "Scrollbar width",
+        label: "滚动条宽度",
         min: 2.0,
         max: 16.0,
         step: 1.0,
@@ -96,7 +98,7 @@ static METRICS: &[MetricField] = &[
         set: |theme, value| theme.metrics.scrollbar_width = value,
     },
     MetricField {
-        label: "Font size",
+        label: "字号",
         min: 8.0,
         max: 48.0,
         step: 1.0,
@@ -105,7 +107,7 @@ static METRICS: &[MetricField] = &[
         set: |theme, value| theme.fonts.size = value,
     },
     MetricField {
-        label: "Line height",
+        label: "行高",
         min: 1.0,
         max: 3.0,
         step: 0.1,
@@ -341,10 +343,10 @@ pub struct Studio {
     scroll: f32,
     status: Option<String>,
     hover: Option<Rect>,
-    search: String,
+    search: TextField,
     search_focus: bool,
     /// The draft theme name, applied when the field loses focus or saves.
-    name: String,
+    name: TextField,
     name_focus: bool,
     tab: PreviewTab,
     /// The left panel inspector, and the component it describes.
@@ -420,9 +422,9 @@ impl Studio {
             scroll: 0.0,
             status: None,
             hover: None,
-            search: String::new(),
+            search: TextField::default(),
             search_focus: false,
-            name,
+            name: TextField::new(name),
             name_focus: false,
             tab: PreviewTab::Document,
             panel_tab: PanelTab::Style,
@@ -495,9 +497,9 @@ impl Studio {
         );
 
         let title = if self.dirty(theme) {
-            "Theme Studio •"
+            "主题工作台 •"
         } else {
-            "Theme Studio"
+            "主题工作台"
         };
         g.text(
             title,
@@ -638,7 +640,7 @@ impl Studio {
 
         let warnings = theme::contrast_warnings(theme);
         let detail = if !warnings.is_empty() {
-            format!("Contrast: {} warning(s)", warnings.len())
+            format!("对比度：{} 项警告", warnings.len())
         } else {
             self.path
                 .as_deref()
@@ -676,8 +678,34 @@ impl Studio {
         let (text, color) = if self.name.is_empty() {
             ("主题名称", pal.subtle)
         } else {
-            (self.name.as_str(), pal.text)
+            (self.name.text(), pal.text)
         };
+        let selected = self.name.selection();
+        if self.name_focus && !selected.is_empty() {
+            let x0 = rect.x
+                + 8.0
+                + g.measure(
+                    &self.name.text()[..self.name.byte_at(selected.start)],
+                    11.0,
+                    true,
+                    false,
+                );
+            let x1 = rect.x
+                + 8.0
+                + g.measure(
+                    &self.name.text()[..self.name.byte_at(selected.end)],
+                    11.0,
+                    true,
+                    false,
+                );
+            g.fill(
+                x0.min(rect.right() - 8.0),
+                rect.y + 6.0,
+                (x1 - x0).max(1.0),
+                rect.h - 12.0,
+                pal.selection,
+            );
+        }
         g.text(
             text,
             11.0,
@@ -690,9 +718,10 @@ impl Studio {
             false,
         );
         if self.name_focus {
-            let width = g.measure(&self.name, 11.0, true, false);
+            let prefix = &self.name.text()[..self.name.byte_at(self.name.caret())];
+            let width = g.measure(prefix, 11.0, true, false);
             g.fill(
-                rect.x + 8.0 + width,
+                (rect.x + 8.0 + width).min(rect.right() - 8.0),
                 rect.y + 6.0,
                 1.5,
                 rect.h - 12.0,
@@ -774,7 +803,7 @@ impl Studio {
         }
         let name_x = self.tab_map.right() + 12.0;
         g.text(
-            &self.name,
+            self.name.text(),
             10.5,
             pal.muted,
             name_x,
@@ -802,8 +831,34 @@ impl Studio {
         let (text, color) = if self.search.is_empty() {
             ("搜索主题字段…", pal.subtle)
         } else {
-            (self.search.as_str(), pal.text)
+            (self.search.text(), pal.text)
         };
+        let selected = self.search.selection();
+        if self.search_focus && !selected.is_empty() {
+            let x0 = rect.x
+                + 8.0
+                + g.measure(
+                    &self.search.text()[..self.search.byte_at(selected.start)],
+                    10.5,
+                    true,
+                    false,
+                );
+            let x1 = rect.x
+                + 8.0
+                + g.measure(
+                    &self.search.text()[..self.search.byte_at(selected.end)],
+                    10.5,
+                    true,
+                    false,
+                );
+            g.fill(
+                x0.min(rect.right() - 8.0),
+                rect.y + 6.0,
+                (x1 - x0).max(1.0),
+                rect.h - 12.0,
+                pal.selection,
+            );
+        }
         g.text(
             text,
             10.5,
@@ -816,9 +871,10 @@ impl Studio {
             false,
         );
         if self.search_focus {
-            let width = g.measure(&self.search, 10.5, true, false);
+            let prefix = &self.search.text()[..self.search.byte_at(self.search.caret())];
+            let width = g.measure(prefix, 10.5, true, false);
             g.fill(
-                rect.x + 8.0 + width,
+                (rect.x + 8.0 + width).min(rect.right() - 8.0),
                 rect.y + 6.0,
                 1.5,
                 rect.h - 12.0,
@@ -1214,7 +1270,7 @@ impl Studio {
         let status_y = frame.bottom() - status_h;
         g.fill(frame.x, status_y, frame.w, status_h, pal.status_bg);
         g.text(
-            "Ln 1, Col 1 · Markdown · UTF-8",
+            "第 1 行，第 1 列 · Markdown · UTF-8",
             9.0,
             pal.muted,
             frame.x + 12.0,
@@ -1289,7 +1345,7 @@ impl Studio {
             true,
         );
         g.text(
-            "A native Markdown editor",
+            "原生 Markdown 编辑器",
             10.5,
             pal.text,
             ex,
@@ -1443,7 +1499,7 @@ impl Studio {
         self.reset_component = Rect::default();
         g.push_clip(area.x, area.y, area.w, area.h);
         let mut y = area.y - self.scroll;
-        let query = self.search.trim().to_lowercase();
+        let query = self.search.text().trim().to_lowercase();
         let focus = self.focus;
         // Metrics and fonts only make sense when no token filter is active.
         let matches = |text: &str| {
@@ -1462,7 +1518,7 @@ impl Studio {
         };
         if focus.is_none() {
             g.text(
-                "NUMBERS",
+                "数值",
                 10.0,
                 pal.subtle,
                 area.x + 4.0,
@@ -1534,11 +1590,11 @@ impl Studio {
         }
 
         y += 6.0;
-        let fonts_visible = matches("Interface font") || matches("Editor font") || matches("font");
+        let fonts_visible = matches("界面字体") || matches("编辑器字体") || matches("字体");
         if fonts_visible {
             if y + HEADER_H >= area.y && y <= area.bottom() {
                 g.text(
-                    "FONTS",
+                    "字体",
                     10.0,
                     pal.subtle,
                     area.x + 4.0,
@@ -1552,7 +1608,11 @@ impl Studio {
             y += HEADER_H;
         }
         for ui in [true, false] {
-            let label = if ui { "Interface font" } else { "Editor font" };
+            let label = if ui {
+                "界面字体"
+            } else {
+                "编辑器字体"
+            };
             if !matches(label) {
                 continue;
             }
@@ -1630,7 +1690,7 @@ impl Studio {
         if warnings.is_empty() {
             if y + ROW_H >= area.y && y <= area.bottom() {
                 g.text(
-                    "No contrast warnings",
+                    "无对比度警告",
                     10.5,
                     pal.subtle,
                     area.x + 4.0,
@@ -1644,7 +1704,7 @@ impl Studio {
         } else {
             if y + HEADER_H >= area.y && y <= area.bottom() {
                 g.text(
-                    "WARNINGS",
+                    "对比度警告",
                     10.0,
                     pal.subtle,
                     area.x + 4.0,
@@ -1743,7 +1803,7 @@ impl Studio {
         let field = &FIELDS[index];
         field.reset(theme, &self.base);
         self.relayout(theme);
-        self.status = Some(format!("{} reset", field.key));
+        self.status = Some(format!("{} 已重置", field.key));
         true
     }
 
@@ -1864,6 +1924,9 @@ impl Studio {
             return Action::Close;
         }
         if self.name_rect.contains(x, y) {
+            if !self.name_focus {
+                self.name.select_all();
+            }
             self.name_focus = true;
             self.search_focus = false;
             return Action::None;
@@ -1873,6 +1936,9 @@ impl Studio {
             self.apply_name(theme);
         }
         if self.search_rect.contains(x, y) {
+            if !self.search_focus {
+                self.search.select_all();
+            }
             self.search_focus = true;
             return Action::None;
         }
@@ -1980,11 +2046,11 @@ impl Studio {
         }
         if self.reset.contains(x, y) {
             *theme = self.base.clone();
-            self.name = self.base.meta.name.clone();
+            self.name.set_text(self.base.meta.name.clone());
             self.focus = None;
             self.scroll = 0.0;
             self.relayout(theme);
-            self.status = Some("Reset to the opening theme".to_owned());
+            self.status = Some("已还原为打开时的主题".to_owned());
             return Action::Changed;
         }
         if let Some((_, ui)) = self
@@ -2008,7 +2074,7 @@ impl Studio {
                     }
                 }
                 self.relayout(theme);
-                self.status = Some(format!("Font set to {family}"));
+                self.status = Some(format!("字体已设为 {family}"));
                 return Action::Changed;
             }
             return Action::None;
@@ -2042,13 +2108,13 @@ impl Studio {
             if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
                 let text = format!("{}: {}", field.key, color_hex(current));
                 platform::clipboard_set(&text);
-                self.status = Some(format!("Copied {text}"));
+                self.status = Some(format!("已复制 {text}"));
                 return Action::Changed;
             }
             if let Some(color) = platform::color_dialog(hwnd, current) {
                 field.set(theme, color);
                 self.relayout(theme);
-                self.status = Some(format!("{} changed", field.key));
+                self.status = Some(format!("{} 已修改", field.key));
                 return Action::Changed;
             }
             return Action::None;
@@ -2084,9 +2150,9 @@ impl Studio {
 
     /// Keep the draft theme's name in sync with the name field.
     fn apply_name(&mut self, theme: &mut Theme) {
-        let name = self.name.trim();
+        let name = self.name.text().trim();
         if name.is_empty() {
-            self.name = theme.meta.name.clone();
+            self.name.set_text(theme.meta.name.clone());
         } else {
             theme.meta.name = name.to_owned();
         }
@@ -2099,13 +2165,13 @@ impl Studio {
             return Action::None;
         };
         if let Err(error) = std::fs::create_dir_all(&dir) {
-            self.status = Some(format!("Save failed: {error}"));
+            self.status = Some(format!("保存失败：{error}"));
             return Action::None;
         }
-        let stem = if self.name.trim().is_empty() {
+        let stem = if self.name.text().trim().is_empty() {
             "theme".to_owned()
         } else {
-            theme::slug(&self.name)
+            theme::slug(self.name.text())
         };
         let path = dir.join(format!("{stem}.toml"));
         let mut snapshot = theme.clone();
@@ -2115,14 +2181,14 @@ impl Studio {
         snapshot.meta.extends = None;
         match theme::save_file(&path, &snapshot) {
             Ok(()) => {
-                self.name = snapshot.meta.name.clone();
+                self.name.set_text(snapshot.meta.name.clone());
                 self.base = snapshot;
                 self.path = Some(path.clone());
                 self.status = Some(format!("已保存到{label}：{}", path.display()));
                 Action::Saved(path)
             }
             Err(error) => {
-                self.status = Some(format!("Save failed: {error}"));
+                self.status = Some(format!("保存失败：{error}"));
                 Action::None
             }
         }
@@ -2135,7 +2201,7 @@ impl Studio {
         };
         let mut snapshot = theme.clone();
         if snapshot.meta.name.trim().is_empty() {
-            snapshot.meta.name = self.name.trim().to_owned();
+            snapshot.meta.name = self.name.text().trim().to_owned();
         }
         if snapshot.meta.name.trim().is_empty() {
             snapshot.meta.name = path
@@ -2147,26 +2213,22 @@ impl Studio {
         snapshot.meta.extends = None;
         match theme::save_file(&path, &snapshot) {
             Ok(()) => {
-                self.name = snapshot.meta.name.clone();
+                self.name.set_text(snapshot.meta.name.clone());
                 self.base = snapshot;
-                self.status = Some(format!("Saved {}", path.display()));
+                self.status = Some(format!("已保存 {}", path.display()));
                 Action::Saved(path)
             }
             Err(error) => {
-                self.status = Some(format!("Save failed: {error}"));
+                self.status = Some(format!("保存失败：{error}"));
                 Action::None
             }
         }
     }
 
     /// Handle a key press while the studio is open.
-    pub fn key(&mut self, vk: u16, ctrl: bool, theme: &mut Theme) -> Action {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_F, VK_RETURN};
+    pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, theme: &mut Theme) -> Action {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F, VK_RETURN};
         if self.name_focus {
-            if vk == VK_BACK.0 {
-                self.name.pop();
-                return Action::None;
-            }
             if vk == VK_ESCAPE.0 {
                 self.name_focus = false;
                 return Action::None;
@@ -2180,16 +2242,26 @@ impl Studio {
                 }
                 return Action::None;
             }
-        }
-        if self.search_focus {
-            if vk == VK_BACK.0 {
-                self.search.pop();
+            if ctrl && vk == VK_F.0 {
+                self.name_focus = false;
+                self.search_focus = true;
+                self.search.select_all();
                 return Action::None;
             }
+            field_key(&mut self.name, vk, ctrl, shift);
+            return Action::None;
+        }
+        if self.search_focus {
             if vk == VK_ESCAPE.0 {
                 self.search_focus = false;
                 return Action::None;
             }
+            if ctrl && vk == VK_F.0 {
+                self.search.select_all();
+                return Action::None;
+            }
+            crate::text_input::field_key(&mut self.search, vk, ctrl, shift);
+            return Action::None;
         }
         if vk == VK_ESCAPE.0 {
             return Action::Close;
@@ -2197,6 +2269,7 @@ impl Studio {
         if ctrl && vk == VK_F.0 {
             self.search_focus = true;
             self.name_focus = false;
+            self.search.select_all();
             return Action::None;
         }
         Action::None
@@ -2208,9 +2281,11 @@ impl Studio {
             return;
         }
         if self.name_focus {
-            self.name.push(c);
+            let mut buffer = [0u8; 4];
+            self.name.insert(c.encode_utf8(&mut buffer));
         } else if self.search_focus {
-            self.search.push(c);
+            let mut buffer = [0u8; 4];
+            self.search.insert(c.encode_utf8(&mut buffer));
         }
     }
 
@@ -2229,7 +2304,7 @@ impl Studio {
         }
         let mut snapshot = theme.clone();
         if snapshot.meta.name.trim().is_empty() {
-            snapshot.meta.name = self.name.trim().to_owned();
+            snapshot.meta.name = self.name.text().trim().to_owned();
         }
         if snapshot.meta.name.trim().is_empty() {
             snapshot.meta.name = path
@@ -2241,14 +2316,14 @@ impl Studio {
         snapshot.meta.extends = None;
         match theme::save_file(&path, &snapshot) {
             Ok(()) => {
-                self.name = snapshot.meta.name.clone();
+                self.name.set_text(snapshot.meta.name.clone());
                 self.base = snapshot;
                 self.path = Some(path.clone());
-                self.status = Some(format!("Saved {}", path.display()));
+                self.status = Some(format!("已保存 {}", path.display()));
                 Action::Saved(path)
             }
             Err(error) => {
-                self.status = Some(format!("Save failed: {error}"));
+                self.status = Some(format!("保存失败：{error}"));
                 Action::None
             }
         }

@@ -6,7 +6,7 @@
 //! merged onto those defaults, so a theme only needs to override what differs.
 //!
 //! The crate deliberately has no GUI dependency: it can be exercised, validated
-//! and published without starting iced.
+//! and published without creating a window.
 
 mod color;
 mod loader;

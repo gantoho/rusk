@@ -1,6 +1,6 @@
 //! Turns the canonical Markdown source into display lines.
 //!
-//! This is the native port of the iced live preview. The document is never
+//! This is the native port of the original live preview. The document is never
 //! rewritten: `core::nodes::segment` partitions it into nodes, each node echoes
 //! itself according to its [`EchoStrategy`], and `core::projection::project`
 //! turns the node under the caret into display pieces. Every display byte keeps
@@ -87,7 +87,7 @@ impl Run {
     /// Whether the run is drawn on the italic face.
     ///
     /// Emphasis and math both slant now that the native shell measures and
-    /// paints through DirectWrite; the iced-era colour-only treatment is gone.
+    /// paints through DirectWrite; the earlier colour-only treatment is gone.
     /// Measuring and painting must agree on this, or the caret drifts away
     /// from the glyphs it belongs to.
     #[must_use]
@@ -155,7 +155,7 @@ pub const IMAGE_PAD: f32 = 10.0;
 
 /// A painted decoration that spans whole display lines.
 ///
-/// Mirrors the iced `BlockVisual`: cards, quote bands, table grids and rules
+/// Mirrors the reference `BlockVisual`: cards, quote bands, table grids and rules
 /// are drawn behind the text from these spans instead of being painted per
 /// line, so a rounded card never shows seams between rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +270,7 @@ impl Line {
         // A display row with no pieces is only its terminating newline: a
         // hidden fence line or a hidden link definition. Every display byte on
         // that row belongs to the newline, which sits at the end of the source
-        // line. The iced engine maps a click there (its projected row contains
+        // line. The reference engine maps a click there (its projected row contains
         // just `\n`), and that is what lets a click on an empty-language
         // opener's blank row land *after* the backticks, where the fence
         // becomes editable, instead of before them.
@@ -321,7 +321,7 @@ impl Line {
                 // run. When that run is inside a construct (`code` at the end
                 // of a line), the caret lands just before the hidden closing
                 // marker, which reveals it and leaves the caret right after the
-                // glyphs: `` `code|` ``. That is the boundary echo the iced
+                // glyphs: `` `code|` ``. That is the boundary echo the reference
                 // engine has; snapping to the line end instead would silently
                 // step the caret past the construct.
                 return mapped;
@@ -1388,7 +1388,7 @@ impl Assembler<'_> {
 
 /// Collect the block-level decorations for the rendered lines.
 ///
-/// Mirrors the iced builder: every structured block contributes one visual
+/// Mirrors the reference builder: every structured block contributes one visual
 /// span, quote bands are merged across touching lines, and a nested card is
 /// still covered by its quote.
 fn build_visuals(
@@ -1803,10 +1803,10 @@ fn push_row(
 /// Split one display line into visual rows at `cols` monospace cells. Atomic
 /// segments (list markers, image captions, separators) are never cut in half;
 /// breaks follow `cosmic-text`'s `WordOrGlyph` filling, so the native rows land
-/// where the iced engine's rows land.
+/// where the reference engine's rows land.
 ///
 /// A blank that would trail a row is kept on that row: it paints nothing, so
-/// the ink matches the iced engine (which drops it) while the row byte ranges
+/// the ink matches the reference engine (which drops it) while the row byte ranges
 /// stay contiguous.
 fn wrap_ranges(line: &Line, wrap: Wrap) -> Vec<Range<usize>> {
     let text = &line.text;
@@ -1981,7 +1981,7 @@ fn meta(
     let mut fence_range = None;
     let mut fence_headerless = false;
     let mut quote_depth = 0;
-    // Rounded to whole DIPs, like the iced editor: a fractional row height
+    // Rounded to whole DIPs, like the reference editor: a fractional row height
     // puts every other baseline on a half pixel and blurs the glyphs.
     let mut text_h = (base * line_height).round();
 
@@ -2043,7 +2043,7 @@ fn meta(
                 let (language, hint, range) = code_label_info(block, source, info);
                 // Only a caret inside the language bytes (or on the bare fence
                 // of an untagged block) turns the opener row into editable
-                // text; the badge has to yield to it, exactly like the iced
+                // text; the badge has to yield to it, exactly like the reference
                 // editor. A merely active block is not enough.
                 let editing = active.is_some_and(|selection| {
                     let head = selection.head.min(source.len());
@@ -2094,7 +2094,7 @@ fn meta(
         }
     }
 
-    // A picture sits above its caption row, like the iced editor: the source
+    // A picture sits above its caption row, like the reference editor: the source
     // line keeps one display line and the bitmap gets the reserved rows above
     // it. The padding is part of the row so the painted area matches the
     // bitmap exactly.
@@ -2148,7 +2148,7 @@ fn finish_line(display: DisplayLine, _source: &str, start: usize, end: usize, in
             // clickable, and it is the piece the caret cannot sit inside.
             // A plain bullet must not claim the range: `face_for` would pin
             // it to the symbol face and the body's mono runs (and the row's
-            // baseline) would drift from the iced reference.
+            // baseline) would drift from the reference layout.
             task_range = Some(from..to);
         }
         segs.push(Seg {
@@ -3451,7 +3451,7 @@ pub fn resolve_image_url(base_dir: Option<&Path>, url: &str) -> Option<PathBuf> 
 
 /// The on-screen size of an image at the nominal reading measure.
 ///
-/// The height is quantised to the same 2..24 display rows the iced editor
+/// The height is quantised to the same 2..24 display rows the reference editor
 /// reserves, so a proportional scrollbar and caret motion see the same block
 /// extent. The card's padding is subtracted here because the caption row and
 /// the padding are added back by [`Line::text_offset`].
@@ -4124,7 +4124,7 @@ mod tests {
     fn a_blank_opener_row_maps_a_click_after_the_fence() {
         // An idle opener row has no display pieces, so its only display cell is
         // the terminating newline. A click there must land at the end of the
-        // source line — after the fence run — like the iced engine's projected
+        // source line — after the fence run — like the reference engine's projected
         // row. Landing before the backticks would make an empty-language block
         // impossible to label by clicking, and would turn the fence into
         // literal text if the user then typed.
@@ -4171,7 +4171,7 @@ mod tests {
 
     #[test]
     fn image_height_is_quantised_to_display_rows() {
-        // A tall picture is capped at the iced editor's 24 reserved rows.
+        // A tall picture is capped at the reference editor's 24 reserved rows.
         let (width, height) = fit_image(720, 800, 24.0);
         assert!((height - 556.0).abs() < 0.01, "24 rows minus the padding");
         assert!(

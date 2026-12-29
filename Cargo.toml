@@ -4,7 +4,6 @@ members = [
     "crates/theme",
     "crates/view",
     "crates/workbench",
-    "crates/app",
     "crates/native",
 ]
 resolver = "2"

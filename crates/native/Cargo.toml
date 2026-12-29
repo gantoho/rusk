@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "rusk-native"
+name = "rusk"
 path = "src/main.rs"
 
 [dependencies]

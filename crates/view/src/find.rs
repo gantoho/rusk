@@ -8,6 +8,8 @@
 use core::transaction::EditKind;
 use core::{Document, Selection, Transaction};
 
+use crate::TextField;
+
 /// Which control of the find bar owns the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -22,8 +24,8 @@ pub enum Field {
 /// bar and, usually, the keyboard.
 #[derive(Clone, Debug)]
 pub struct Find {
-    pub query: String,
-    pub replace: String,
+    pub query: TextField,
+    pub replace: TextField,
     pub focus: Field,
     pub show_replace: bool,
     /// Match only when the case agrees, off by default.
@@ -39,9 +41,15 @@ pub struct Find {
 impl Find {
     #[must_use]
     pub fn new(query: String, replace: bool) -> Self {
+        let mut query = TextField::new(query);
+        if replace {
+            query.move_to(0, false);
+        } else {
+            query.select_all();
+        }
         Self {
             query,
-            replace: String::new(),
+            replace: TextField::default(),
             focus: if replace { Field::Replace } else { Field::Find },
             show_replace: replace,
             case_sensitive: false,
@@ -55,6 +63,11 @@ impl Find {
     pub fn open(&mut self, replace: bool) {
         self.show_replace |= replace;
         self.focus = if replace { Field::Replace } else { Field::Find };
+        match self.focus {
+            Field::Find => self.query.select_all(),
+            Field::Replace => self.replace.select_all(),
+            Field::None => {}
+        }
     }
 
     /// Whether the matches were computed before the document last changed.
@@ -77,7 +90,7 @@ impl Find {
     /// Recompute the matches of the query and keep `current` in range.
     pub fn sync(&mut self, doc: &Document) {
         self.matches = doc
-            .find_all(&self.query, self.case_sensitive)
+            .find_all(self.query.text(), self.case_sensitive)
             .into_iter()
             .map(|range| (range.start, range.end))
             .collect();
@@ -109,11 +122,13 @@ impl Find {
     pub fn insert(&mut self, doc: &Document, field: Field, text: &str) {
         match field {
             Field::Find => {
-                self.query.push_str(text);
+                self.query.insert(text);
                 self.current = 0;
                 self.sync(doc);
             }
-            Field::Replace => self.replace.push_str(text),
+            Field::Replace => {
+                self.replace.insert(text);
+            }
             Field::None => {}
         }
     }
@@ -122,12 +137,12 @@ impl Find {
     pub fn backspace(&mut self, doc: &Document) {
         match self.focus {
             Field::Find => {
-                self.query.pop();
+                self.query.delete_backward();
                 self.current = 0;
                 self.sync(doc);
             }
             Field::Replace => {
-                self.replace.pop();
+                self.replace.delete_backward();
             }
             Field::None => {}
         }
@@ -170,7 +185,7 @@ impl Find {
         };
         let changed = doc.apply_transaction(Transaction::replace(
             start..end,
-            self.replace.clone(),
+            self.replace.text().to_owned(),
             EditKind::Replace,
         ));
         self.sync(doc);
@@ -179,7 +194,7 @@ impl Find {
 
     /// Replace every match and return how many were replaced.
     pub fn replace_all(&mut self, doc: &mut Document) -> usize {
-        let count = doc.replace_all(&self.query, &self.replace, self.case_sensitive);
+        let count = doc.replace_all(self.query.text(), self.replace.text(), self.case_sensitive);
         self.sync(doc);
         count
     }

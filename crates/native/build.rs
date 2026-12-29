@@ -10,7 +10,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=rusk.rc");
-    println!("cargo:rerun-if-changed=../app/assets/rusk.ico");
+    println!("cargo:rerun-if-changed=assets/rusk.ico");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS");
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV");

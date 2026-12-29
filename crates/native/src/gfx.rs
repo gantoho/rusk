@@ -24,22 +24,22 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// The fallback family the iced shell's shaper resolves CJK punctuation to.
+/// The fallback family the reference shell's shaper resolves CJK punctuation to.
 ///
-/// `cosmic-text` (which backs the iced editor) falls back to DengXian for the
+/// `cosmic-text` (which backed the previous editor) falls back to DengXian for the
 /// CJK punctuation blocks, where each mark advances a full em. DirectWrite's
 /// default fallback picks a narrower face for those same characters, so every
 /// mixed line renders a little short and the row breaks drift away from the
-/// iced shell. Pinning the two punctuation blocks to the same family keeps the
+/// reference shell. Pinning the two punctuation blocks to the same family keeps the
 /// measured width — and therefore the caret, hits and wrapping — identical.
 const FALLBACK_CJK: &str = "DengXian";
 
-/// The face the iced shell resolves CJK ideographs to.
+/// The face the reference shell resolves CJK ideographs to.
 ///
 /// It is a different family from the punctuation fallback: `cosmic-text` picks
 /// Microsoft YaHei UI for the ideograph blocks. DirectWrite's system fallback
 /// instead lands on SimSun, whose bold strokes are thinner and whose ink box is
-/// shorter, so every bold heading looked smaller than the iced shell's. Pinning
+/// shorter, so every bold heading looked smaller than the reference shell's. Pinning
 /// the ideograph blocks to the same family equalises the glyphs *and* the hhea
 /// metrics the baseline maths reads.
 const FALLBACK_IDEO: &str = "Microsoft YaHei UI";
@@ -127,10 +127,10 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
 pub const DEFAULT_MONO: &str = "Consolas";
 /// The UI face used when the theme names none.
 pub const DEFAULT_UI: &str = "Microsoft YaHei UI";
-/// The face the iced shell pins task checkboxes to, where `☐` and `☑` share one
+/// The face the reference shell pins task checkboxes to, where `☐` and `☑` share one
 /// advance width.
 pub const DEFAULT_SYMBOL: &str = "Segoe UI Symbol";
-/// The icon face Windows ships for chrome glyphs. The iced shell draws its
+/// The icon face Windows ships for chrome glyphs. The reference shell draws its
 /// tree chevrons, file marks and refresh button from this same family, so the
 /// native shell has to resolve it too or every icon lands as tofu.
 pub const DEFAULT_ICON: &str = "Segoe MDL2 Assets";
@@ -276,7 +276,7 @@ pub struct Gfx {
     /// Measured cell metrics of `mono`, cleared whenever the face changes.
     cells: Option<Cells>,
     /// Half-leading per text size and line height, keyed by size in sixteenths
-    /// of a DIP, the face and the line height in sixteenths of a DIP. The iced
+    /// of a DIP, the face and the line height in sixteenths of a DIP. The reference
     /// engine centres the glyph box in the line; this is the extra top space
     /// that recovers when the face or theme changes.
     leading: HashMap<(u32, u8, u32), f32>,
@@ -313,7 +313,7 @@ pub struct Gfx {
     widths: HashMap<u64, f32>,
     /// Typographic ascent and descent of a family, in em fractions.
     typo: HashMap<String, Option<(f32, f32)>>,
-    /// The fallback map pinned to the iced shell's CJK punctuation family.
+    /// The fallback map pinned to the reference shell's CJK punctuation family.
     fallback: Option<IDWriteFontFallback>,
     dpi: f32,
     size_px: (u32, u32),
@@ -956,7 +956,7 @@ impl Gfx {
     /// font's own design metrics.
     ///
     /// The layout line metrics split the same total differently — DirectWrite
-    /// folds the line gap into the ascent — while the iced engine lays text
+    /// folds the line gap into the ascent — while the reference engine lays text
     /// out with the face metrics and centres the rest. Reading the face keeps
     /// both shells on the same baseline.
     fn face_extent_of(&mut self, family: &str, size: f32) -> Option<(f32, f32)> {
@@ -1383,7 +1383,7 @@ impl view::geometry::TextMeasure for Gfx {
             // the remaining leading. DirectWrite draws at the layout
             // baseline, so only the difference has to move the glyphs. A
             // heading's face is taller than its line box, so the correction is
-            // negative there and must not be clamped: the iced shell centres
+            // negative there and must not be clamped: the reference shell centres
             // those glyphs in the box, which lifts them above the row top.
             Some((ascent, descent)) => (line_h - (ascent + descent)) / 2.0 + ascent - layout_ascent,
             None => (line_h - (layout_ascent + layout_descent)) / 2.0,
