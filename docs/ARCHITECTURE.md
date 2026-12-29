@@ -1,6 +1,6 @@
 # Rusk 架构
 
-Rusk 的目标不是“渲染 Markdown”，而是在不破坏源码唯一性的前提下得到尽可能直接的原位编辑体验。本文记录当前实现（Win32 + Direct2D 原生外壳，复用无 GUI 依赖的 `core` / `theme` / `view` / `workbench`）的不变量、数据流与关键算法。
+Rusk 的目标不是“渲染 Markdown”，而是在不破坏源码唯一性的前提下得到尽可能直接的原位编辑体验。本文记录当前实现（Win32 + Direct2D 原生外壳，复用无 GUI 依赖的 `core` / `view` / `workbench`）的不变量、数据流与关键算法。
 
 ## 1. 核心不变式
 
@@ -59,38 +59,31 @@ native::paint / gfx：Direct2D 回放 + DirectWrite 文字绘制
   - `ops.rs`：面向节点的统一命令层（标题设置 / 升降级、解包、任务框等），全部生成事务写回源码。
   - `structure.rs`：Enter / Tab / Ctrl+Enter 等结构编辑事务，以及暂定围栏行的提交与空代码块插入规整。
   - `edit.rs`：纯单文档编辑事务（删词、任务框切换、行内标记包裹），只依赖源码与选区。
-  - `text.rs`：纯字节文本算法（词边界、双击词范围、三击行范围），无主题与排版依赖。
+  - `text.rs`：纯字节文本算法（词边界、双击词范围、三击行范围），无外观与排版依赖。
   - `search.rs`：源码级查找（精确与 Unicode 折叠的大小写不敏感）、当前命中定位与前后步进；UI 只保留当前命中索引。
-- `crates/theme`（包名 `theme`）：无 GUI 依赖的主题模型。
-  - `model.rs`：语义 token（颜色 / 字体 / 尺寸）、区域覆盖与内置深/浅色默认值。
-  - `color.rs`：颜色类型、`#RRGGBB[AA]` 解析与序列化。
-  - `loader.rs`：TOML/JSON 解析、区域合并、语义校验与完整主题写回。
-  - `metrics.rs`：WCAG 对比度诊断。
 - `crates/view`（包名 `view`）：无 GUI 依赖的编辑区域核心，供任何外壳复用。
+  - `theme.rs`：只内置暗黑 / 明亮两套固定外观（颜色、字体与尺寸），没有加载、编辑或保存主题的机制。
   - `render.rs`：把源码投影成显示行、视觉折行与块级装饰（卡片 / 引用带 / 表格 / 图片占位），并保留源码 ↔ 显示字节映射。
   - `geometry.rs`：经 `TextMeasure` 注入字形度量，决定光标坐标、命中测试、选区端点与滚动可见性。
   - `edit.rs`：`Intent`（移动 / 输入 / 删除 / 结构编辑 / 行内标记 / 任务框）→ `Outcome`，统一编辑操作方式；删词、任务框与行内标记复用 `core::edit`。
   - `paint.rs`：把行、折行、块级装饰、选区、查找命中、链接下划线、任务框与围栏徽标变成后端无关的 `Shape` 显示列表，并返回可点击命中框；任何 UI 只需按序回放。
-  - `palette.rs`：把 `theme::Theme`（含区域覆盖）解析成编辑区语义颜色，保证换 UI 后颜色含义不变。
+  - `palette.rs`：把内置外观解析成编辑区语义颜色，保证换 UI 后颜色含义不变。
   - `highlight.rs`：fenced code 的轻量语法着色；图片仅通过 `ImageSizing` 询问尺寸，解码留在外壳。
   - `find.rs`、`layout.rs`、`scroll.rs`、`session.rs`：查找会话、阅读列布局、滚动限制与鼠标手势，全部只依赖源码 / 显示数据，不依赖平台。
-  - `text_field.rs`：单行输入框的共享编辑模型（光标、选区、按词移动、剪贴板、撤销 / 重做），供查找、筛选、提交信息、重命名与主题工作台输入复用。
-  - `export.rs`：把规范 Markdown 渲染成带当前主题配色与排版的自包含 HTML；导出前将编辑器专属的 `==高亮==` 转为 `<mark>`。
+  - `text_field.rs`：单行输入框的共享编辑模型（光标、选区、按词移动、剪贴板、撤销 / 重做），供查找、筛选、提交信息与重命名输入复用。
+  - `export.rs`：把规范 Markdown 渲染成带当前外观配色与排版的自包含 HTML；导出前将编辑器专属的 `==高亮==` 转为 `<mark>`。
 - `crates/workbench`（包名 `workbench`）：无 GUI 依赖的文件树与 Git 工作区模型。
   - `tree.rs`：目录读取、过滤、排序与文件树行数据。
   - `git.rs`：通过 `git status` 读取分支与变更并保留文件状态码，提供暂存与提交动作。
 - `crates/native`（包名 `native`，二进制名 `rusk`）：Win32 + Direct2D 外壳，是当前唯一的产品界面。
-  - `main.rs`：Win32 窗口类、消息循环、自绘标题栏命中、IME、高 DPI、拖放、快捷键与主题工作台独立进程。
-  - `app.rs`：应用状态、菜单、设置、侧栏、查找 / 替换、重命名、Git 面板、状态栏与全部界面编排；绘制前按 revision / 选区 / 焦点 / 模式调用 `view::render::update_with_reveal`，再把 `view::paint::editor` 的 `Frame` 交给 `paint.rs` 回放。
+  - `main.rs`：Win32 窗口类、消息循环、自绘标题栏命中、IME、高 DPI、拖放与全局快捷键。
+  - `app.rs`：应用状态、菜单、侧栏、查找 / 替换、重命名、Git 面板、状态栏与全部界面编排；绘制前按 revision / 选区 / 焦点 / 模式调用 `view::render::update_with_reveal`，再把 `view::paint::editor` 的 `Frame` 交给 `paint.rs` 回放。
   - `paint.rs`：把 `view::paint::Shape` 原样映射到 Direct2D 绘制调用。
   - `gfx.rs`：Direct2D / DirectWrite 设备、画笔、文字格式与字体回退缓存。
-  - `text_input.rs`：把 Win32 虚拟键映射到共享 `TextField` 的编辑动作，并接入系统剪贴板；主界面与主题工作台共用。
-  - `theme_ui.rs`、`theme_fields.rs`：主题 token → Direct2D 颜色、字体与尺寸。
-  - `studio.rs`、`theme_lab/`：主题工作台与浏览器主题实验室；`theme_lab/` 内嵌同一份页面资源并通过 loopback 服务同步预览。
-  - `inspector.rs`、`platform.rs`、`images.rs`、`session.rs`、`clipboard_image.rs`：主题检查器、系统对话框 / 剪贴板、WIC 图片与 WinInet 远程图片、会话恢复与剪贴板图片。
-  - `cli.rs`：`theme list/check/new/schema` 无窗口子命令。
+  - `text_input.rs`：把 Win32 虚拟键映射到共享 `TextField` 的编辑动作，并接入系统剪贴板。
+  - `platform.rs`、`images.rs`、`session.rs`、`clipboard_image.rs`：文件对话框 / 剪贴板、WIC 图片与 WinInet 远程图片、会话恢复与剪贴板图片。
 
-`core` 不含任何 GUI 类型；`theme` 与 `workbench` 也不依赖平台；`view` 不含任何 GUI 类型，也不自行判断 Markdown 语义（复用 `core` 的解析与投影）；`native` 只负责事件映射、字形度量，以及按 `view::paint` 的显示列表执行绘制。布局、命中测试、光标、编辑意图与显示列表只有 `view` 一份实现，外壳不再复制编辑算法。
+`core` 不含任何 GUI 类型；`workbench` 也不依赖平台；`view` 不含任何 GUI 类型，也不自行判断 Markdown 语义（复用 `core` 的解析与投影）；`native` 只负责事件映射、字形度量，以及按 `view::paint` 的显示列表执行绘制。布局、命中测试、光标、编辑意图与显示列表只有 `view` 一份实现，外壳不再复制编辑算法。
 
 ## 4. 文本与事务
 
@@ -234,7 +227,7 @@ MapSeg {
 
 ### 字体与中文
 
-- 编辑器默认使用 `Consolas` 等宽字体，界面（菜单栏、侧栏、状态栏）默认使用 `Microsoft YaHei UI`；主题可覆盖字体家族、字号与行高。
+- 编辑器默认使用 `Consolas` 等宽字体，界面（菜单栏、侧栏、状态栏）默认使用 `Microsoft YaHei UI`；两套内置外观共用字体与版式，缩放只改当前字号。
 - `Gfx` 显式配置 DirectWrite 的字体回退：CJK 标点固定到 `DengXian`，表意文字固定到 `Microsoft YaHei UI`，其余脚本继续走系统回退链，避免同一段中西混排因字体回退不同而改变宽度与行高。
 - 粗体、斜体按文字风格请求对应字形；没有粗体 / 斜体 glyph 的 CJK 字体仍通过同一回退链保持字号一致。
 
@@ -263,11 +256,11 @@ MapSeg {
 
 ## 11. 外壳
 
-- `native/src/main.rs` 创建 Win32 窗口、Direct2D / DirectWrite 设备和消息循环；窗口使用自绘标题栏与窗口按钮，并处理高 DPI、拖放、IME 与全局快捷键。`app.rs` 持有文档、主题、视图缓存、侧栏、查找、Git、设置、确认卡片与主题工作台等状态。
+- `native/src/main.rs` 创建 Win32 窗口、Direct2D / DirectWrite 设备和消息循环；窗口使用自绘标题栏与窗口按钮，并处理高 DPI、拖放、IME 与全局快捷键。`app.rs` 持有文档、当前外观、视图缓存、侧栏、查找、Git 与确认卡片等状态。
 - 状态栏显示文件名、未保存标记、行列位置、模式胶囊与 Git 分支；侧栏提供 `文件` / `大纲` / `Git` 三个 tab，文件树支持过滤、排序、右键新建 / 重命名 / 删除 / 定位与在资源管理器中显示，大纲支持折叠。
-- 菜单栏完全自绘（文件 / 编辑 / 格式 / 视图 / 主题 / 帮助），菜单命令与快捷键统一由 `native/src/menu.rs` 定义；格式菜单根据当前语法节点提供标题设置 / 升降级、加粗、斜体、链接与解包等操作。查找 / 替换栏、确认对话框、重命名框与右键菜单都使用同一套主题和焦点管理。
-- 命令行第一个非选项参数会在启动时作为文件打开，并自动在侧栏中定位；上次打开的文件、文件夹、主题与侧栏宽度保存在会话中。
-- 主题设置是主窗口内的模态面板；主题工作台优先在独立进程窗口中打开（失败时退回内嵌覆盖层）；浏览器主题实验室只监听 `127.0.0.1` 并通过一次性 token 与主进程通信。`--theme-dev` 打开只读主题检查器并自动重载主题文件。
+- 菜单栏完全自绘（文件 / 编辑 / 格式 / 视图 / 帮助），菜单命令与快捷键统一由 `native/src/menu.rs` 定义；格式菜单根据当前语法节点提供标题设置 / 升降级、加粗、斜体、链接与解包等操作。查找 / 替换栏、确认对话框、重命名框与右键菜单都使用同一套外观和焦点管理。
+- 命令行第一个非选项参数会在启动时作为文件打开，并自动在侧栏中定位；上次打开的文件、文件夹、暗黑/明亮选择与侧栏宽度保存在会话中。
+- 视图菜单与 `Ctrl+Shift+L` 只在暗黑、明亮两套内置外观之间切换并记住选择；没有设置面板、主题文件或主题编辑工具。`--light` / `--dark` 可覆盖本次启动外观。
 
 ## 12. 渲染时机（规范）
 
@@ -303,9 +296,8 @@ cargo test --workspace
 
 - `core`：UTF-8 安全编辑、字素移动、行列换算、事务逆操作与重叠拒绝、块解析、声明键、未闭合 fence 的字面量化、节点切分与回显策略、投影映射、撤销合并、解析缓存、结构编辑事务、删词 / 任务框 / 行内包裹、源码级查找。
 - `view`：渲染与回显、视觉折行、源码 ↔ 显示 ↔ 屏幕几何映射、`Intent` 应用与显示列表。
-- `theme`：内置主题、TOML / JSON 解析、继承合并、校验与对比度。
 - `workbench`：文件树读取、过滤、排序与 Git 状态解析。
-- `native`：外壳接线（菜单与命令、输入法、布局、侧栏、剪贴板图片、远程图片、主题实验室与主题工作台）。
+- `native`：外壳接线（菜单与命令、输入法、布局、侧栏、剪贴板图片、远程图片、外观切换、会话与 HTML 导出入口）。
 
 `crates/view/tests/frame_golden.rs` 对投影帧与揭示帧做文本化黄金帧比对（`UPDATE_GOLDEN=1` 可重建）；没有像素级截图测试，视觉验证仍通过实际运行完成。
 

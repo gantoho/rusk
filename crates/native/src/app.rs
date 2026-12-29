@@ -11,14 +11,12 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::gfx::{Cells, Gfx};
-use crate::inspector;
 use crate::platform;
-use crate::studio;
 use crate::text::{self, Line};
 use crate::text_input::{char_at, field_key};
-use crate::theme_lab;
-use crate::theme_ui::{self, Palette};
 use view::TextField;
+use view::palette::Palette;
+use view::theme::{Appearance, Color, Theme};
 use workbench::git;
 use workbench::tree::is_markdown;
 use workbench::{SortMode, TreeEntry};
@@ -52,7 +50,7 @@ fn ellipsize(g: &mut Gfx, text: &str, size: f32, ui: bool, bold: bool, max: f32)
 }
 
 /// The drop-down card under one top-level menu.
-fn menu_card_rect(menus: &[(&'static str, Rect); 6], menu: Menu) -> Rect {
+fn menu_card_rect(menus: &[(&'static str, Rect); 5], menu: Menu) -> Rect {
     let (_, bar) = menus[menu.index()];
     let mut height = 8.0;
     for row in menu_rows(menu) {
@@ -190,8 +188,6 @@ pub enum Hover {
     GitStage,
     GitCommit,
     Find(FindHit),
-    Setting(usize),
-    Inspector(usize),
     /// The Files filter box and its clear button.
     Filter,
     FilterClear,
@@ -297,65 +293,6 @@ struct ContextMenu {
     target: Option<PathBuf>,
 }
 
-/// One theme the settings panel can switch to.
-#[derive(Clone)]
-struct ThemeChoice {
-    label: String,
-    /// A name or path accepted by `theme::load`.
-    request: String,
-    source: &'static str,
-    path: Option<PathBuf>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
-    Appearance,
-    Behavior,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingAction {
-    ApplyTheme(usize),
-    PickUiFont,
-    PickEditorFont,
-    StepFontSize(bool),
-    StepLineHeight(bool),
-    StepSidebar(bool),
-    StepPaddingX(bool),
-    StepPaddingTop(bool),
-    StepRadius(bool),
-    StepCardRadius(bool),
-    ToggleAutoReload,
-    ReloadTheme,
-    RefreshThemes,
-    OpenStudio,
-    Tab(SettingsTab),
-    ResetDraft,
-    SaveProject,
-    SaveGlobal,
-    SaveAs,
-    Save,
-    Close,
-}
-
-/// The in-app settings overlay.
-#[derive(Clone)]
-struct Settings {
-    tab: SettingsTab,
-    entries: Vec<ThemeChoice>,
-    selected: usize,
-    /// The theme the panel opened with, used by Reset and the dirty mark.
-    base: theme::Theme,
-    /// The file this theme came from, when it has one.
-    path: Option<PathBuf>,
-    auto_reload: bool,
-    scroll: f32,
-    max_scroll: f32,
-    status: Option<String>,
-    /// Click targets produced by the last paint.
-    hits: Vec<(Rect, SettingAction)>,
-}
-
 /// What the editor was about to do when unsaved edits got in the way. The
 /// card resolves it once the user picks a button.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -377,7 +314,8 @@ pub enum ConfirmChoice {
 
 pub struct App {
     pub doc: Document,
-    pub theme: theme::Theme,
+    pub appearance: Appearance,
+    pub theme: Theme,
     pub pal: Palette,
     /// Font size the theme started with, used by Zoom Reset.
     default_size: f32,
@@ -502,34 +440,20 @@ pub struct App {
     /// Link underline hit areas, for hover feedback.
     link_hits: Vec<Rect>,
     composition: Option<Composition>,
-    settings: Option<Settings>,
-    /// The theme workbench overlay.
-    studio: Option<studio::Studio>,
-    /// The browser theme lab, when it is running.
-    lab: Option<theme_lab::Lab>,
     /// What the editor was about to do when unsaved edits got in the way.
     confirm: Option<Pending>,
     /// The three buttons of the unsaved-changes card, for hit testing.
     confirm_hits: Vec<(Rect, ConfirmChoice)>,
     /// Set when the card resolved to closing; the shell posts `WM_CLOSE`.
     pub close_requested: bool,
-    /// The theme selected at startup or in the settings panel.
-    theme_request: Option<String>,
     /// The top-level menu whose drop-down is open.
     open_menu: Option<Menu>,
     /// Rows of the open drop-down, for hit testing.
     menu_hits: Vec<(Rect, Command)>,
     /// The card of the open drop-down.
     menu_card: Option<Rect>,
-    /// The token browser opened from the Theme menu.
-    pub inspector: inspector::Inspector,
     /// A command chosen in the menu, for the window loop to dispatch.
     pending: Option<Command>,
-    /// Reapply the theme file when it changes on disk.
-    auto_reload: bool,
-    /// The theme file last loaded, and its modification time.
-    reload_path: Option<PathBuf>,
-    reload_mtime: Option<std::time::SystemTime>,
     /// The open document's modification time at its last load or save, so an
     /// edit made elsewhere can be noticed.
     doc_mtime: Option<std::time::SystemTime>,
@@ -547,8 +471,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(mut doc: Document, theme: theme::Theme) -> Self {
-        let pal = theme_ui::resolve(&theme);
+    pub fn new(mut doc: Document, appearance: Appearance) -> Self {
+        let theme = appearance.theme();
+        let pal = view::palette::resolve(&theme);
         let default_size = theme.fonts.size;
         let size = (1200.0, 800.0);
         let layout = Layout::compute(
@@ -590,6 +515,7 @@ impl App {
         let typing = doc.typing_line();
         let mut app = Self {
             doc,
+            appearance,
             theme,
             pal,
             default_size,
@@ -670,21 +596,13 @@ impl App {
             lang_hits: Vec::new(),
             link_hits: Vec::new(),
             composition: None,
-            settings: None,
-            studio: None,
-            lab: None,
             confirm: None,
             confirm_hits: Vec::new(),
             close_requested: false,
-            theme_request: None,
             open_menu: None,
             menu_hits: Vec::new(),
             menu_card: None,
-            inspector: inspector::Inspector::new(),
             pending: None,
-            auto_reload: true,
-            reload_path: None,
-            reload_mtime: None,
             doc_mtime: None,
             status_seen: None,
             status_deadline: None,
@@ -734,258 +652,9 @@ impl App {
         self.clamp_scroll();
     }
 
-    /// Remember which theme the window was started with.
-    pub fn set_theme_request(&mut self, request: Option<String>) {
-        self.theme_request = request;
-        self.note_theme_path();
-    }
-
-    /// Remember the file behind the current theme so edits can be reloaded.
-    fn note_theme_path(&mut self) {
-        let path = self
-            .theme_request
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|path| path.is_file());
-        self.reload_mtime = path
-            .as_deref()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .and_then(|meta| meta.modified().ok());
-        self.reload_path = path;
-    }
-
-    pub fn settings_open(&self) -> bool {
-        self.settings.is_some()
-    }
-
     /// Take the command chosen in the menu, if any.
     pub fn take_pending_command(&mut self) -> Option<Command> {
         self.pending.take()
-    }
-
-    fn project_root(&self) -> Option<PathBuf> {
-        let start = self.tree_root.as_deref().or_else(|| self.doc.path())?;
-        theme::project_root(start)
-    }
-
-    /// Built-in themes first, then the files found in the project and user
-    /// theme directories.
-    fn theme_choices(root: Option<&Path>) -> Vec<ThemeChoice> {
-        let mut choices = vec![
-            ThemeChoice {
-                label: "Rusk Dark".to_owned(),
-                request: "builtin:dark".to_owned(),
-                source: "builtin",
-                path: None,
-            },
-            ThemeChoice {
-                label: "Rusk Light".to_owned(),
-                request: "builtin:light".to_owned(),
-                source: "builtin",
-                path: None,
-            },
-        ];
-        for info in theme::list(root) {
-            choices.push(ThemeChoice {
-                label: info.name,
-                request: info.path.to_string_lossy().into_owned(),
-                source: info.source.as_str(),
-                path: Some(info.path),
-            });
-        }
-        choices
-    }
-
-    fn open_settings(&mut self) {
-        self.studio = None;
-        let entries = Self::theme_choices(self.project_root().as_deref());
-        let selected = self
-            .theme_request
-            .as_ref()
-            .and_then(|request| entries.iter().position(|choice| &choice.request == request))
-            .unwrap_or(0);
-        self.settings = Some(Settings {
-            tab: SettingsTab::Appearance,
-            entries,
-            selected,
-            base: self.theme.clone(),
-            path: self.reload_path.clone(),
-            auto_reload: self.auto_reload,
-            scroll: 0.0,
-            max_scroll: 0.0,
-            status: None,
-            hits: Vec::new(),
-        });
-    }
-
-    fn close_settings(&mut self) {
-        self.settings = None;
-        self.hover = Hover::None;
-    }
-
-    /// Open the theme workbench at startup for `--theme-dev`.
-    pub fn open_studio_at_startup(&mut self) {
-        // Dev mode keeps the workbench embedded, beside the inspector.
-        self.open_studio_embedded();
-    }
-
-    /// Open the theme workbench with a sample preview.
-    fn open_theme_studio(&mut self) {
-        // The reference shell opens the workbench as its own process so the
-        // editor stays live; mirror that, and keep the embedded panel only
-        // as a fallback when the process cannot be spawned.
-        if spawn_theme_studio(&self.theme_request) {
-            return;
-        }
-        self.open_studio_embedded();
-    }
-
-    fn open_studio_embedded(&mut self) {
-        self.settings = None;
-        let path = self
-            .theme_request
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|path| path.is_file());
-        self.studio = Some(studio::Studio::new(
-            &self.theme,
-            path,
-            self.tree_root.clone(),
-        ));
-    }
-
-    /// Start the browser theme lab on the current theme and open it.
-    pub fn open_theme_lab(&mut self) {
-        if self.lab.is_some() {
-            self.status = Some("主题实验室已在运行".to_owned());
-            return;
-        }
-        let root = self.project_root();
-        let path = self
-            .theme_request
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|path| path.is_file());
-        match theme_lab::Lab::start(self.theme.clone(), path, root) {
-            Ok(lab) => {
-                if let Err(error) = lab.open_browser() {
-                    self.status = Some(format!("主题实验室：{error}"));
-                } else {
-                    self.status = Some("已在浏览器中打开主题实验室".to_owned());
-                }
-                self.lab = Some(lab);
-            }
-            Err(error) => self.status = Some(format!("主题实验室启动失败：{error}")),
-        }
-    }
-
-    /// Apply any theme the lab pushed since the last check. `true` means the
-    /// editor needs a repaint.
-    pub fn poll_lab(&mut self) -> bool {
-        let Some(lab) = self.lab.as_ref() else {
-            return false;
-        };
-        let events = lab.drain();
-        let mut changed = false;
-        for event in events {
-            match event {
-                theme_lab::LabEvent::Theme(theme) => {
-                    self.theme = *theme;
-                    self.pal = theme_ui::resolve(&self.theme);
-                    self.default_size = self.theme.fonts.size;
-                    self.relayout();
-                    changed = true;
-                }
-                theme_lab::LabEvent::Saved(path) => {
-                    self.theme_request = Some(path.display().to_string());
-                    self.note_theme_path();
-                    self.status = Some(format!("主题已保存：{}", path.display()));
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-
-    /// Resolve and switch to the theme at `index`, keeping the overlay open.
-    fn apply_theme(&mut self, index: usize) {
-        let Some(choice) = self
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.entries.get(index))
-            .cloned()
-        else {
-            return;
-        };
-        let root = self.project_root();
-        match theme::load(Some(&choice.request), root.as_deref()) {
-            Ok(loaded) => {
-                self.theme = loaded.theme;
-                self.pal = theme_ui::resolve(&self.theme);
-                self.default_size = self.theme.fonts.size;
-                self.theme_request = Some(choice.request);
-                self.note_theme_path();
-                self.relayout();
-                let path = self.reload_path.clone();
-                let base = self.theme.clone();
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.selected = index;
-                    settings.path = path;
-                    settings.base = base;
-                }
-                self.status = Some(format!("主题：{}", choice.label));
-            }
-            Err(error) => self.status = Some(format!("主题加载失败：{error}")),
-        }
-    }
-
-    /// The settings card and one rectangle per theme row.
-    /// The centred settings card.
-    fn settings_card(&self, l: &Layout) -> Rect {
-        let w = 780.0_f32.min((l.w - 40.0).max(360.0));
-        let h = 700.0_f32.min((l.h - 40.0).max(300.0));
-        Rect::new((l.w - w) / 2.0, (l.h - h) / 2.0, w, h)
-    }
-
-    /// Reload the theme file when it changed on disk.
-    pub fn poll_theme(&mut self) -> bool {
-        // While the lab is open its unsaved preview owns the theme; reloading
-        // the file underneath it would revert the preview on every tick.
-        if !self.auto_reload || self.settings.is_some() || self.lab.is_some() {
-            return false;
-        }
-        let Some(path) = self.reload_path.clone() else {
-            return false;
-        };
-        let mtime = std::fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok();
-        if mtime.is_none() || mtime == self.reload_mtime {
-            return false;
-        }
-        self.reload_mtime = mtime;
-        self.reload_theme_file(&path)
-    }
-
-    fn reload_theme_file(&mut self, path: &Path) -> bool {
-        let root = self.project_root();
-        let request = path.to_string_lossy();
-        match theme::load(Some(request.as_ref()), root.as_deref()) {
-            Ok(loaded) => {
-                self.theme = loaded.theme;
-                self.pal = theme_ui::resolve(&self.theme);
-                self.default_size = self.theme.fonts.size;
-                self.theme_request = Some(request.into_owned());
-                self.note_theme_path();
-                self.relayout();
-                self.status = Some(format!("主题已重载：{}", path.display()));
-                true
-            }
-            Err(error) => {
-                self.status = Some(format!("主题重载失败：{error}"));
-                true
-            }
-        }
     }
 
     /// Clear a status message once it has been visible long enough.
@@ -1003,218 +672,6 @@ impl App {
             self.status = None;
             self.status_seen = None;
             self.status_deadline = None;
-        }
-    }
-
-    fn apply_setting(&mut self, action: SettingAction, hwnd: HWND) {
-        match action {
-            SettingAction::ApplyTheme(index) => self.apply_theme(index),
-            SettingAction::Tab(tab) => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.tab = tab;
-                    settings.scroll = 0.0;
-                }
-            }
-            SettingAction::PickUiFont => {
-                let current = self.theme.fonts.ui_family.clone();
-                if let Some((family, _size)) = platform::font_dialog(hwnd, current.as_deref()) {
-                    self.theme.fonts.ui_family = Some(family.clone());
-                    self.status = Some(format!("界面字体：{family}"));
-                    self.relayout();
-                }
-            }
-            SettingAction::PickEditorFont => {
-                let current = self.theme.fonts.mono_family.clone();
-                if let Some((family, points)) = platform::font_dialog(hwnd, current.as_deref()) {
-                    self.theme.fonts.mono_family = Some(family.clone());
-                    if points >= 6.0 {
-                        self.theme.fonts.size = (points * 96.0 / 72.0).clamp(8.0, 48.0);
-                    }
-                    self.status = Some(format!("编辑器字体：{family}"));
-                    self.relayout();
-                }
-            }
-            SettingAction::StepFontSize(plus) => {
-                let step = if plus { 1.0 } else { -1.0 };
-                self.theme.fonts.size = (self.theme.fonts.size + step).clamp(8.0, 48.0);
-                self.relayout();
-            }
-            SettingAction::StepLineHeight(plus) => {
-                let step = if plus { 0.1 } else { -0.1 };
-                let value = ((self.theme.fonts.line_height + step) * 10.0).round() / 10.0;
-                self.theme.fonts.line_height = value.clamp(1.0, 3.0);
-                self.relayout();
-            }
-            SettingAction::StepSidebar(plus) => {
-                let step = if plus { 10.0 } else { -10.0 };
-                self.theme.metrics.sidebar_width =
-                    (self.theme.metrics.sidebar_width + step).clamp(160.0, 480.0);
-                self.relayout();
-            }
-            SettingAction::StepPaddingX(plus) => {
-                let step = if plus { 2.0 } else { -2.0 };
-                self.theme.metrics.content_padding_x =
-                    (self.theme.metrics.content_padding_x + step).clamp(0.0, 120.0);
-                self.relayout();
-            }
-            SettingAction::StepPaddingTop(plus) => {
-                let step = if plus { 2.0 } else { -2.0 };
-                self.theme.metrics.content_padding_top =
-                    (self.theme.metrics.content_padding_top + step).clamp(0.0, 120.0);
-                self.relayout();
-            }
-            SettingAction::StepRadius(plus) => {
-                let step = if plus { 1.0 } else { -1.0 };
-                self.theme.metrics.radius = (self.theme.metrics.radius + step).clamp(0.0, 24.0);
-                self.relayout();
-            }
-            SettingAction::StepCardRadius(plus) => {
-                let step = if plus { 1.0 } else { -1.0 };
-                self.theme.metrics.card_radius =
-                    (self.theme.metrics.card_radius + step).clamp(0.0, 32.0);
-                self.relayout();
-            }
-            SettingAction::ToggleAutoReload => {
-                self.auto_reload = !self.auto_reload;
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.auto_reload = self.auto_reload;
-                }
-            }
-            SettingAction::ReloadTheme => match self.reload_path.clone() {
-                Some(path) => {
-                    if self.reload_theme_file(&path)
-                        && let Some(settings) = self.settings.as_mut()
-                    {
-                        settings.base = self.theme.clone();
-                        settings.status = Some(format!("已重载 {}", path.display()));
-                    }
-                }
-                None => {
-                    if let Some(settings) = self.settings.as_mut() {
-                        settings.status = Some("这是内置主题".to_owned());
-                    }
-                }
-            },
-            SettingAction::RefreshThemes => {
-                let entries = Self::theme_choices(self.project_root().as_deref());
-                let selected = self
-                    .theme_request
-                    .as_ref()
-                    .and_then(|request| {
-                        entries.iter().position(|choice| &choice.request == request)
-                    })
-                    .unwrap_or(0);
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.entries = entries;
-                    settings.selected = selected;
-                    settings.status = Some("已重新扫描主题目录".to_owned());
-                }
-            }
-            SettingAction::OpenStudio => self.open_theme_studio(),
-            SettingAction::ResetDraft => {
-                let base = match self.settings.as_ref() {
-                    Some(settings) => settings.base.clone(),
-                    None => return,
-                };
-                self.theme = base;
-                self.pal = theme_ui::resolve(&self.theme);
-                self.default_size = self.theme.fonts.size;
-                self.relayout();
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.status = Some("已还原为打开时的主题".to_owned());
-                }
-            }
-            SettingAction::SaveProject => {
-                let dir = self.project_root().map(|root| theme::project_dir(&root));
-                self.save_theme_into(dir);
-            }
-            SettingAction::SaveGlobal => self.save_theme_into(theme::global_dir()),
-            SettingAction::SaveAs => self.save_theme_as(hwnd),
-            SettingAction::Save => self.save_theme(hwnd),
-            SettingAction::Close => self.close_settings(),
-        }
-    }
-
-    fn save_theme_into(&mut self, dir: Option<PathBuf>) {
-        let Some(dir) = dir else {
-            if let Some(settings) = self.settings.as_mut() {
-                settings.status = Some("没有可用的主题目录".to_owned());
-            }
-            return;
-        };
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            if let Some(settings) = self.settings.as_mut() {
-                settings.status = Some(format!("无法创建 {}：{error}", dir.display()));
-            }
-            return;
-        }
-        let mut name = self.theme.meta.name.trim().to_owned();
-        if name.is_empty() {
-            name = "theme".to_owned();
-        }
-        let path = dir.join(format!("{}.toml", theme::slug(&name)));
-        self.write_theme(path);
-    }
-
-    fn save_theme(&mut self, hwnd: HWND) {
-        let path = self
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.path.clone())
-            .or_else(|| self.reload_path.clone());
-        match path {
-            Some(path) => self.write_theme(path),
-            None => self.save_theme_as(hwnd),
-        }
-    }
-
-    fn save_theme_as(&mut self, hwnd: HWND) {
-        let suggested = self
-            .reload_path
-            .as_deref()
-            .and_then(|path| path.file_name())
-            .and_then(|name| name.to_str())
-            .unwrap_or("theme.toml")
-            .to_owned();
-        let Some(mut path) = platform::save_theme_dialog(hwnd, &suggested) else {
-            return;
-        };
-        if path.extension().is_none() {
-            path.set_extension("toml");
-        }
-        self.write_theme(path);
-    }
-
-    fn write_theme(&mut self, path: PathBuf) {
-        let mut snapshot = self.theme.clone();
-        if snapshot.meta.name.trim().is_empty() {
-            snapshot.meta.name = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("theme")
-                .to_owned();
-        }
-        snapshot.meta.extends = None;
-        match theme::save_file(&path, &snapshot) {
-            Ok(()) => {
-                self.theme = snapshot;
-                self.pal = theme_ui::resolve(&self.theme);
-                self.theme_request = Some(path.to_string_lossy().into_owned());
-                self.note_theme_path();
-                self.relayout();
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.base = self.theme.clone();
-                    settings.path = Some(path.clone());
-                    settings.status = Some(format!("已保存 {}", path.display()));
-                }
-                self.status = Some(format!("已保存 {}", path.display()));
-            }
-            Err(error) => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.status = Some(format!("保存失败：{error}"));
-                }
-                self.status = Some(format!("保存失败：{error}"));
-            }
         }
     }
 
@@ -2009,9 +1466,6 @@ impl App {
             self.draw_sidebar(g, &l);
         }
         self.draw_editor(g, &l);
-        if self.inspector.open {
-            self.inspector.draw(g, l.editor, &self.theme, &self.pal);
-        }
         if self.find.is_some() {
             self.draw_find_bar(g, &l);
         }
@@ -2030,14 +1484,8 @@ impl App {
         {
             self.draw_tooltip(g, &l, &name);
         }
-        if self.settings.is_some() {
-            self.draw_settings(g, &l);
-        }
         if self.confirm.is_some() {
             self.draw_confirm(g, &l);
-        }
-        if let Some(studio) = self.studio.as_mut() {
-            studio.draw(g, l.w, l.h, &self.theme, &self.pal);
         }
     }
 
@@ -2074,7 +1522,7 @@ impl App {
                 g.fill(rect.x, rect.y, rect.w, rect.h, bg);
             }
             let ink = if self.hover == hover && close {
-                theme::Color::rgb(1.0, 1.0, 1.0)
+                Color::rgb(1.0, 1.0, 1.0)
             } else if self.hover == hover {
                 pal.text
             } else {
@@ -2179,7 +1627,7 @@ impl App {
             card.w,
             card.h,
             10.0,
-            theme::Color::rgba(0.0, 0.0, 0.0, 0.30),
+            Color::rgba(0.0, 0.0, 0.0, 0.30),
         );
         g.round_fill(card.x, card.y, card.w, card.h, 8.0, pal.editor_bg);
         g.fill(card.x + 8.0, card.y, card.w - 16.0, 1.0, pal.border);
@@ -2259,7 +1707,7 @@ impl App {
             card.w,
             card.h,
             10.0,
-            theme::Color::rgba(0.0, 0.0, 0.0, 0.30),
+            Color::rgba(0.0, 0.0, 0.0, 0.30),
         );
         g.round_fill(card.x, card.y, card.w, card.h, 8.0, pal.editor_bg);
         g.round_stroke(card.x, card.y, card.w, card.h, 8.0, pal.border, 1.0);
@@ -2614,7 +2062,7 @@ impl App {
             card.w,
             card.h,
             10.0,
-            theme::Color::rgba(0.0, 0.0, 0.0, 0.30),
+            Color::rgba(0.0, 0.0, 0.0, 0.30),
         );
         g.round_fill(card.x, card.y, card.w, card.h, 8.0, pal.editor_bg);
         g.round_stroke(card.x, card.y, card.w, card.h, 8.0, pal.border, 1.0);
@@ -3107,7 +2555,7 @@ impl App {
                 g.text(
                     &label,
                     8.5,
-                    theme::Color::rgb(1.0, 1.0, 1.0),
+                    Color::rgb(1.0, 1.0, 1.0),
                     badge.x + (badge.w - lw) * 0.5,
                     badge.y + 1.5,
                     lw + 1.0,
@@ -3185,7 +2633,7 @@ impl App {
             w,
             h,
             6.0,
-            theme::Color::rgba(0.0, 0.0, 0.0, 0.25),
+            Color::rgba(0.0, 0.0, 0.0, 0.25),
         );
         g.round_fill(x, y, w, h, 6.0, self.pal.editor_bg);
         g.round_stroke(x, y, w, h, 6.0, self.pal.border, 1.0);
@@ -4021,7 +3469,6 @@ impl App {
         );
     }
 
-    /// The settings overlay: a dimmed page with a theme picker card.
     /// The centred card that gates an action on unsaved edits.
     fn draw_confirm(&mut self, g: &mut Gfx, l: &Layout) {
         let Some(pending) = self.confirm.as_ref() else {
@@ -4039,7 +3486,7 @@ impl App {
             "保存"
         };
 
-        g.fill(0.0, 0.0, l.w, l.h, theme::Color::rgba(0.0, 0.0, 0.0, 0.45));
+        g.fill(0.0, 0.0, l.w, l.h, Color::rgba(0.0, 0.0, 0.0, 0.45));
         let w = 360.0_f32.min((l.w - 40.0).max(240.0));
         let h = 124.0;
         let card = Rect::new((l.w - w) / 2.0, (l.h - h) / 2.0, w, h);
@@ -4049,7 +3496,7 @@ impl App {
             card.w,
             card.h,
             12.0,
-            theme::Color::rgba(0.0, 0.0, 0.0, 0.3),
+            Color::rgba(0.0, 0.0, 0.0, 0.3),
         );
         g.round_fill(card.x, card.y, card.w, card.h, 12.0, pal.card_border);
         g.round_fill(
@@ -4100,651 +3547,16 @@ impl App {
             let rect = Rect::new(right - width, button_y, width, button_h);
             right = rect.x - 8.0;
             let hovered = rect.contains(self.pointer.0, self.pointer.1);
-            settings_action(g, pal, rect, label, hovered, primary);
+            confirm_action(g, pal, rect, label, hovered, primary);
             hits.push((rect, choice));
         }
         hits.reverse();
         self.confirm_hits = hits;
     }
-
-    fn draw_settings(&mut self, g: &mut Gfx, l: &Layout) {
-        let Some(settings) = self.settings.as_ref() else {
-            return;
-        };
-        let pal = self.pal;
-        let tab = settings.tab;
-        let selected = settings.selected;
-        let auto_reload = self.auto_reload;
-        let scroll = settings.scroll;
-        let path = settings.path.clone();
-        let panel_status = settings.status.clone();
-        let dirty = self.theme != settings.base;
-        let entries: Vec<(String, &'static str, Option<PathBuf>)> = settings
-            .entries
-            .iter()
-            .map(|choice| (choice.label.clone(), choice.source, choice.path.clone()))
-            .collect();
-        let theme_name = self.theme.meta.name.clone();
-        let status = self.status.clone().or(panel_status);
-        let hover = self.hover;
-        let is_hover = |index: usize| hover == Hover::Setting(index);
-        let mut hits: Vec<(Rect, SettingAction)> = Vec::new();
-
-        g.fill(0.0, 0.0, l.w, l.h, theme::Color::rgba(0.0, 0.0, 0.0, 0.45));
-        let panel = self.settings_card(l);
-        g.round_fill(
-            panel.x + 2.0,
-            panel.y + 6.0,
-            panel.w,
-            panel.h,
-            12.0,
-            theme::Color::rgba(0.0, 0.0, 0.0, 0.28),
-        );
-        g.round_fill(panel.x, panel.y, panel.w, panel.h, 12.0, pal.border);
-        g.round_fill(
-            panel.x + 1.0,
-            panel.y + 1.0,
-            panel.w - 2.0,
-            panel.h - 2.0,
-            11.0,
-            pal.window_bg,
-        );
-
-        g.text(
-            "设置",
-            16.0,
-            pal.text,
-            panel.x + 28.0,
-            panel.y + 18.0,
-            panel.w - 120.0,
-            24.0,
-            false,
-            true,
-        );
-
-        let close = Rect::new(panel.right() - 46.0, panel.y + 16.0, 30.0, 30.0);
-        let index = hits.len();
-        if is_hover(index) {
-            g.round_fill(close.x, close.y, close.w, close.h, 6.0, pal.hover);
-        }
-        g.text(
-            "×",
-            18.0,
-            pal.muted,
-            close.x + 9.0,
-            close.y + 3.0,
-            16.0,
-            20.0,
-            true,
-            false,
-        );
-        hits.push((close, SettingAction::Close));
-
-        let tab_y = panel.y + 52.0;
-        for (offset, (label, value)) in [
-            ("外观", SettingsTab::Appearance),
-            ("行为", SettingsTab::Behavior),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let rect = Rect::new(panel.x + 28.0 + offset as f32 * 92.0, tab_y, 84.0, 28.0);
-            let index = hits.len();
-            let active = tab == value;
-            if active {
-                g.round_fill(rect.x, rect.y, rect.w, rect.h, 6.0, pal.pressed);
-            } else if is_hover(index) {
-                g.round_fill(rect.x, rect.y, rect.w, rect.h, 6.0, pal.hover);
-            }
-            let width = g.measure(label, 12.0, true, active);
-            g.text(
-                label,
-                12.0,
-                if active { pal.text } else { pal.muted },
-                rect.x + (rect.w - width) / 2.0,
-                rect.y + 5.0,
-                width + 2.0,
-                18.0,
-                true,
-                active,
-            );
-            if active {
-                g.fill(
-                    rect.x + 10.0,
-                    rect.bottom() - 2.0,
-                    rect.w - 20.0,
-                    2.0,
-                    pal.accent,
-                );
-            }
-            hits.push((rect, SettingAction::Tab(value)));
-        }
-
-        let content = Rect::new(
-            panel.x + 28.0,
-            panel.y + 94.0,
-            panel.w - 56.0,
-            panel.h - 164.0,
-        );
-        let footer = panel.y + panel.h - 62.0;
-        g.push_clip(content.x, content.y, content.w, content.h);
-        let mut y = content.y - scroll;
-        let x = content.x;
-        let w = content.w;
-
-        let content_end = if tab == SettingsTab::Appearance {
-            y = settings_section(g, pal, x, y, w, "当前主题");
-            g.round_fill(x, y, w, 54.0, 8.0, pal.pressed);
-            g.text(
-                &theme_name,
-                13.5,
-                pal.text,
-                x + 14.0,
-                y + 9.0,
-                w - 140.0,
-                20.0,
-                false,
-                true,
-            );
-            let source = entries.get(selected).map_or("builtin", |entry| entry.1);
-            let sw = g.measure(source, 9.5, true, false) + 16.0;
-            g.round_fill(x + w - sw - 14.0, y + 9.0, sw, 18.0, 9.0, pal.pressed);
-            g.text(
-                source,
-                9.5,
-                pal.accent,
-                x + w - sw - 6.0,
-                y + 12.0,
-                sw,
-                15.0,
-                true,
-                false,
-            );
-            let detail = path
-                .as_deref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "内置主题，随应用提供".to_owned());
-            g.text(
-                &detail,
-                10.0,
-                pal.subtle,
-                x + 14.0,
-                y + 32.0,
-                w - 28.0,
-                15.0,
-                true,
-                false,
-            );
-            y += 64.0;
-
-            let refresh = Rect::new(x + w - 92.0, y - 2.0, 92.0, 22.0);
-            let index = hits.len();
-            if is_hover(index) {
-                g.round_fill(refresh.x, refresh.y, refresh.w, refresh.h, 5.0, pal.hover);
-            }
-            g.text(
-                "重新扫描",
-                10.5,
-                pal.muted,
-                refresh.x + 20.0,
-                refresh.y + 4.0,
-                refresh.w,
-                15.0,
-                true,
-                false,
-            );
-            hits.push((refresh, SettingAction::RefreshThemes));
-            let workbench = Rect::new(x + w - 196.0, y - 2.0, 96.0, 22.0);
-            let index = hits.len();
-            if is_hover(index) {
-                g.round_fill(
-                    workbench.x,
-                    workbench.y,
-                    workbench.w,
-                    workbench.h,
-                    5.0,
-                    pal.hover,
-                );
-            }
-            g.text(
-                "主题工作台",
-                10.5,
-                pal.muted,
-                workbench.x + 16.0,
-                workbench.y + 4.0,
-                workbench.w,
-                15.0,
-                true,
-                false,
-            );
-            hits.push((workbench, SettingAction::OpenStudio));
-            g.text("主题", 11.0, pal.subtle, x, y + 5.0, w, 15.0, true, true);
-            y += 24.0;
-
-            for (entry_index, (label, source, file)) in entries.iter().enumerate() {
-                let row = Rect::new(x, y, w, 30.0);
-                let index = hits.len();
-                let active = entry_index == selected;
-                if active {
-                    g.round_fill(row.x, row.y, row.w, row.h, 6.0, pal.pressed);
-                    g.fill(row.x, row.y + 8.0, 3.0, row.h - 16.0, pal.accent);
-                } else if is_hover(index) {
-                    g.round_fill(row.x, row.y, row.w, row.h, 6.0, pal.hover);
-                }
-                g.text(
-                    label,
-                    11.5,
-                    if active { pal.text } else { pal.muted },
-                    row.x + 14.0,
-                    row.y + 6.0,
-                    row.w - 180.0,
-                    17.0,
-                    false,
-                    active,
-                );
-                if let Some(file) = file {
-                    let name = file
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    g.text(
-                        &name,
-                        9.5,
-                        pal.subtle,
-                        row.x + 14.0,
-                        row.y + 20.0,
-                        row.w - 180.0,
-                        12.0,
-                        true,
-                        false,
-                    );
-                }
-                let sw = g.measure(source, 9.0, true, false) + 14.0;
-                g.round_fill(
-                    row.right() - sw - 12.0,
-                    row.y + 7.0,
-                    sw,
-                    16.0,
-                    8.0,
-                    pal.pressed,
-                );
-                g.text(
-                    source,
-                    9.0,
-                    pal.subtle,
-                    row.right() - sw - 5.0,
-                    row.y + 9.5,
-                    sw,
-                    14.0,
-                    true,
-                    false,
-                );
-                hits.push((row, SettingAction::ApplyTheme(entry_index)));
-                y += 32.0;
-            }
-
-            y += 8.0;
-            y = settings_section(g, pal, x, y, w, "字体家族");
-            y = settings_font_row(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "界面字体",
-                self.theme.fonts.ui_family.as_deref(),
-                is_hover(hits.len()),
-            );
-            hits.push((Rect::new(x, y - 34.0, w, 34.0), SettingAction::PickUiFont));
-            y = settings_font_row(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "编辑器字体",
-                self.theme.fonts.mono_family.as_deref(),
-                is_hover(hits.len()),
-            );
-            hits.push((
-                Rect::new(x, y - 34.0, w, 34.0),
-                SettingAction::PickEditorFont,
-            ));
-
-            y += 8.0;
-            y = settings_section(g, pal, x, y, w, "排版");
-            y = settings_stepper(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "字号",
-                &format!("{:.0} px", self.theme.fonts.size),
-                is_hover(hits.len()),
-            );
-            hits.push((
-                Rect::new(x + w - 98.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepFontSize(false),
-            ));
-            hits.push((
-                Rect::new(x + w - 30.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepFontSize(true),
-            ));
-            y = settings_stepper(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "行高",
-                &format!("{:.1}", self.theme.fonts.line_height),
-                is_hover(hits.len()),
-            );
-            hits.push((
-                Rect::new(x + w - 98.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepLineHeight(false),
-            ));
-            hits.push((
-                Rect::new(x + w - 30.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepLineHeight(true),
-            ));
-
-            y += 8.0;
-            y = settings_section(g, pal, x, y, w, "布局");
-            y = settings_stepper(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "侧栏宽度",
-                &format!("{:.0} px", self.theme.metrics.sidebar_width),
-                is_hover(hits.len()),
-            );
-            hits.push((
-                Rect::new(x + w - 98.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepSidebar(false),
-            ));
-            hits.push((
-                Rect::new(x + w - 30.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepSidebar(true),
-            ));
-            y = settings_stepper(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "正文左右边距",
-                &format!("{:.0} px", self.theme.metrics.content_padding_x),
-                is_hover(hits.len()),
-            );
-            hits.push((
-                Rect::new(x + w - 98.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepPaddingX(false),
-            ));
-            hits.push((
-                Rect::new(x + w - 30.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepPaddingX(true),
-            ));
-            y = settings_stepper(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "正文顶部边距",
-                &format!("{:.0} px", self.theme.metrics.content_padding_top),
-                is_hover(hits.len()),
-            );
-            hits.push((
-                Rect::new(x + w - 98.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepPaddingTop(false),
-            ));
-            hits.push((
-                Rect::new(x + w - 30.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepPaddingTop(true),
-            ));
-
-            y += 8.0;
-            y = settings_section(g, pal, x, y, w, "圆角");
-            y = settings_stepper(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "控件圆角",
-                &format!("{:.0} px", self.theme.metrics.radius),
-                is_hover(hits.len()),
-            );
-            hits.push((
-                Rect::new(x + w - 98.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepRadius(false),
-            ));
-            hits.push((
-                Rect::new(x + w - 30.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepRadius(true),
-            ));
-            y = settings_stepper(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "卡片圆角",
-                &format!("{:.0} px", self.theme.metrics.card_radius),
-                is_hover(hits.len()),
-            );
-            hits.push((
-                Rect::new(x + w - 98.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepCardRadius(false),
-            ));
-            hits.push((
-                Rect::new(x + w - 30.0, y - 30.0, 26.0, 24.0),
-                SettingAction::StepCardRadius(true),
-            ));
-
-            y += 8.0;
-            y = settings_section(g, pal, x, y, w, "预览");
-            let preview = Rect::new(x, y, w, 64.0);
-            g.round_fill(
-                preview.x,
-                preview.y,
-                preview.w,
-                preview.h,
-                8.0,
-                pal.editor_bg,
-            );
-            g.fill(preview.x, preview.y, preview.w, 1.0, pal.border);
-            g.text(
-                "Aa 中文示例 AaBbCc 0123",
-                self.theme.fonts.size.clamp(10.0, 26.0),
-                pal.text,
-                preview.x + 14.0,
-                preview.y + 16.0,
-                preview.w - 28.0,
-                preview.h - 20.0,
-                false,
-                false,
-            );
-            y = preview.bottom() + 16.0;
-            y
-        } else {
-            y = settings_section(g, pal, x, y, w, "重载");
-            let toggle_row = Rect::new(x, y, w, 46.0);
-            let index = hits.len();
-            if is_hover(index) {
-                g.round_fill(
-                    toggle_row.x,
-                    toggle_row.y,
-                    toggle_row.w,
-                    toggle_row.h,
-                    6.0,
-                    pal.hover,
-                );
-            }
-            g.text(
-                "自动重载主题文件",
-                11.5,
-                pal.text,
-                x + 6.0,
-                y + 8.0,
-                w - 90.0,
-                17.0,
-                false,
-                false,
-            );
-            g.text(
-                "主题文件被外部保存后自动应用",
-                9.5,
-                pal.muted,
-                x + 6.0,
-                y + 25.0,
-                w - 90.0,
-                14.0,
-                true,
-                false,
-            );
-            let switch = Rect::new(x + w - 52.0, y + 12.0, 42.0, 22.0);
-            g.round_fill(
-                switch.x,
-                switch.y,
-                switch.w,
-                switch.h,
-                11.0,
-                if auto_reload { pal.accent } else { pal.pressed },
-            );
-            let knob_x = if auto_reload {
-                switch.right() - 20.0
-            } else {
-                switch.x + 2.0
-            };
-            g.round_fill(knob_x, switch.y + 2.0, 18.0, 18.0, 9.0, pal.window_bg);
-            hits.push((toggle_row, SettingAction::ToggleAutoReload));
-            y += 54.0;
-
-            let reload = Rect::new(x, y, 150.0, 30.0);
-            let index = hits.len();
-            settings_action(g, pal, reload, "立即重载当前主题", is_hover(index), false);
-            hits.push((reload, SettingAction::ReloadTheme));
-            y += 48.0;
-
-            y = settings_section(g, pal, x, y, w, "主题目录");
-            let project = self
-                .project_root()
-                .map(|root| theme::project_dir(&root).display().to_string())
-                .unwrap_or_else(|| "（未找到项目目录）".to_owned());
-            y = settings_info(g, pal, x, y, w, "项目目录", &project);
-            let global = theme::global_dir()
-                .map(|dir| dir.display().to_string())
-                .unwrap_or_else(|| "（不可用）".to_owned());
-            y = settings_info(g, pal, x, y, w, "全局目录", &global);
-
-            y += 8.0;
-            y = settings_section(g, pal, x, y, w, "启动顺序");
-            y = settings_info(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "主题选择顺序",
-                "--theme / RUSK_THEME / builtin:dark",
-            );
-            y = settings_info(
-                g,
-                pal,
-                x,
-                y,
-                w,
-                "热重载",
-                "设置对话框打开期间暂停；关闭后应用外部保存的主题。",
-            );
-            y += 16.0;
-            y
-        };
-        g.pop_clip();
-
-        let footer_y = footer;
-        g.fill(
-            panel.x + 28.0,
-            footer_y - 8.0,
-            panel.w - 56.0,
-            1.0,
-            pal.border,
-        );
-        let state_label = if dirty { "● 未保存" } else { "已同步" };
-        g.text(
-            state_label,
-            10.0,
-            if dirty { pal.accent } else { pal.subtle },
-            panel.x + 28.0,
-            footer_y + 20.0,
-            120.0,
-            15.0,
-            true,
-            false,
-        );
-        if let Some(status) = status {
-            g.text(
-                &status,
-                10.0,
-                pal.subtle,
-                panel.x + 28.0,
-                footer_y + 2.0,
-                panel.w - 500.0,
-                15.0,
-                true,
-                false,
-            );
-        }
-
-        let base_index = hits.len();
-        let mut hits_footer: Vec<(Rect, SettingAction)> = Vec::new();
-        let mut bx = panel.right() - 28.0;
-        for (label, action, primary, width) in [
-            ("保存", SettingAction::Save, true, 64.0),
-            ("另存为…", SettingAction::SaveAs, false, 84.0),
-            ("保存到全局", SettingAction::SaveGlobal, false, 100.0),
-            ("保存到项目", SettingAction::SaveProject, false, 100.0),
-            ("还原", SettingAction::ResetDraft, false, 64.0),
-        ] {
-            bx -= width;
-            let rect = Rect::new(bx, footer_y, width, 30.0);
-            settings_action(
-                g,
-                pal,
-                rect,
-                label,
-                is_hover(base_index + hits_footer.len()),
-                primary,
-            );
-            hits_footer.push((rect, action));
-            bx -= 8.0;
-        }
-        hits.extend(hits_footer);
-        let height = (content_end - content.y) + scroll;
-        let max_scroll = (height - content.h).max(0.0);
-        if let Some(settings) = self.settings.as_mut() {
-            settings.hits = hits;
-            settings.max_scroll = max_scroll;
-            settings.scroll = settings.scroll.min(max_scroll);
-        }
-    }
 }
 impl App {
     pub fn hover_at(&mut self, x: f32, y: f32) {
         let l = self.layout();
-        if self.settings.is_some() {
-            self.hover = self
-                .settings
-                .as_ref()
-                .and_then(|settings| settings.hits.iter().position(|(row, _)| row.contains(x, y)))
-                .map_or(Hover::None, Hover::Setting);
-            return;
-        }
         if self.open_menu.is_some() {
             let card = self
                 .menu_card
@@ -4788,14 +3600,6 @@ impl App {
             }
             self.hover = Hover::Menu(menu);
             return;
-        }
-        if self.inspector.open {
-            let inside = self.inspector.contains(x, y);
-            let index = self.inspector.hover_at(x, y);
-            if inside {
-                self.hover = index.map_or(Hover::None, Hover::Inspector);
-                return;
-            }
         }
         self.hover = if l.close.contains(x, y) {
             Hover::Close
@@ -4915,32 +3719,6 @@ impl App {
 
     pub fn mouse_down(&mut self, g: &mut Gfx, x: f32, y: f32, shift: bool, ctrl: bool, hwnd: HWND) {
         let l = self.layout();
-        if self.studio.is_some() {
-            let action = {
-                let studio = self.studio.as_mut().expect("studio is open");
-                studio.mouse_down(x, y, &mut self.theme, hwnd)
-            };
-            match action {
-                studio::Action::None => {}
-                studio::Action::Close => self.studio = None,
-                studio::Action::Changed => {
-                    self.pal = theme_ui::resolve(&self.theme);
-                    self.default_size = self.theme.fonts.size;
-                    self.relayout();
-                    if let Some(status) = self.studio.as_ref().and_then(studio::Studio::status) {
-                        self.status = Some(status.to_owned());
-                    }
-                }
-                studio::Action::Saved(path) => {
-                    self.pal = theme_ui::resolve(&self.theme);
-                    self.default_size = self.theme.fonts.size;
-                    self.relayout();
-                    self.theme_request = Some(path.display().to_string());
-                    self.status = Some(format!("主题已保存：{}", path.display()));
-                }
-            }
-            return;
-        }
         if self.confirm.is_some() {
             let choice = self
                 .confirm_hits
@@ -4949,24 +3727,6 @@ impl App {
                 .map(|(_, choice)| *choice);
             if let Some(choice) = choice {
                 self.close_requested = self.resolve_confirm(choice, hwnd);
-            }
-            return;
-        }
-        if self.settings.is_some() {
-            let action = self.settings.as_ref().and_then(|settings| {
-                settings
-                    .hits
-                    .iter()
-                    .find(|(row, _)| row.contains(x, y))
-                    .map(|(_, action)| *action)
-            });
-            match action {
-                Some(action) => self.apply_setting(action, hwnd),
-                None => {
-                    if !self.settings_card(&l).contains(x, y) {
-                        self.close_settings();
-                    }
-                }
             }
             return;
         }
@@ -5041,12 +3801,6 @@ impl App {
         }
         if self.open_menu.is_some() {
             self.open_menu = None;
-            return;
-        }
-        if self.inspector.open && self.inspector.contains(x, y) {
-            if let Some(text) = self.inspector.click(x, y) {
-                self.status = Some(format!("已复制 {text}"));
-            }
             return;
         }
         if self.sidebar_edge_at(x, y) {
@@ -5388,13 +4142,7 @@ impl App {
     pub fn mouse_move(&mut self, g: &mut Gfx, x: f32, y: f32) -> bool {
         self.pointer = (x, y);
         let previous = self.hover;
-        if let Some(studio) = self.studio.as_mut() {
-            return studio.update_hover(x, y);
-        }
         self.hover_at(x, y);
-        if self.settings.is_some() {
-            return previous != self.hover;
-        }
         if let Some(grab) = self.scroll_drag {
             if let Some(bar) = self.scrollbar_geometry() {
                 self.scroll = bar.drag(grab, y);
@@ -5479,28 +4227,12 @@ impl App {
     }
 
     pub fn wheel(&mut self, delta: i32, x: f32, y: f32, ctrl: bool) {
-        if let Some(studio) = self.studio.as_mut() {
-            studio.wheel(x, y, f32::from(delta as i16) / 120.0);
-            return;
-        }
-        if self.settings.is_some() {
-            let notches = f32::from(delta as i16) / 120.0;
-            if let Some(settings) = self.settings.as_mut() {
-                settings.scroll =
-                    (settings.scroll - notches * 46.0).clamp(0.0, settings.max_scroll);
-            }
-            return;
-        }
         let notches = f32::from(delta as i16) / 120.0;
         if ctrl {
             self.zoom(notches);
             return;
         }
         let l = self.layout();
-        if self.inspector.open && self.inspector.contains(x, y) {
-            self.inspector.wheel(notches);
-            return;
-        }
         if self.sidebar_open && l.sidebar.contains(x, y) {
             // Three rows a notch, at the active tab's own pitch.
             let step = match self.sidebar_tab {
@@ -5610,12 +4342,7 @@ impl App {
     /// An open panel, drop-down or dialog answers for everything, so a
     /// keystroke can never reach a field the user has navigated away from.
     pub fn input_focus(&self) -> Option<Focus> {
-        if self.settings.is_some()
-            || self.studio.is_some()
-            || self.open_menu.is_some()
-            || self.context.is_some()
-            || self.pending.is_some()
-        {
+        if self.open_menu.is_some() || self.context.is_some() || self.pending.is_some() {
             return None;
         }
         if self.rename.is_some() {
@@ -5812,10 +4539,6 @@ impl App {
 
     pub fn on_char(&mut self, c: char) {
         self.caret_on = true;
-        if let Some(studio) = self.studio.as_mut() {
-            studio.on_char(c);
-            return;
-        }
         if self.swallow_return {
             self.swallow_return = false;
             if c == '\r' || c == '\n' {
@@ -6025,44 +4748,6 @@ impl App {
             }
             return None;
         }
-        if self.settings.is_some() {
-            if vk == VK_ESCAPE.0 {
-                self.close_settings();
-            } else if ctrl && vk == VK_S.0 {
-                let path = self
-                    .settings
-                    .as_ref()
-                    .and_then(|settings| settings.path.clone())
-                    .or_else(|| self.reload_path.clone());
-                match path {
-                    Some(path) => self.write_theme(path),
-                    None => {
-                        if let Some(settings) = self.settings.as_mut() {
-                            settings.status = Some("请使用「另存为」选择主题文件".to_owned());
-                        }
-                    }
-                }
-            }
-            return None;
-        }
-        if self.studio.is_some() {
-            let action = {
-                let theme = &mut self.theme;
-                self.studio.as_mut().map_or(studio::Action::None, |studio| {
-                    studio.key(vk, ctrl, shift, theme)
-                })
-            };
-            match action {
-                studio::Action::Close => self.studio = None,
-                studio::Action::Saved(path) => {
-                    self.theme_request = Some(path.to_string_lossy().into_owned());
-                    self.note_theme_path();
-                    self.status = Some(format!("已保存 {}", path.display()));
-                }
-                studio::Action::Changed | studio::Action::None => {}
-            }
-            return None;
-        }
         // Alt+C flips case-sensitive matching wherever the focus is.
         if alt && !ctrl && vk == VK_C.0 {
             self.toggle_find_case();
@@ -6071,10 +4756,6 @@ impl App {
         // F5 re-reads the sidebar tree, for files changed outside the editor.
         if vk == VK_F5.0 && !ctrl {
             self.refresh_files();
-            return None;
-        }
-        if ctrl && vk == VK_OEM_COMMA.0 {
-            self.open_settings();
             return None;
         }
         if ctrl && vk == VK_F.0 {
@@ -6145,6 +4826,8 @@ impl App {
                 } else {
                     Command::ToggleMode
                 })
+            } else if vk == VK_L.0 && shift {
+                Some(Command::ToggleAppearance)
             } else {
                 None
             };
@@ -6802,20 +5485,6 @@ impl App {
         self.status = Some("已复制路径".to_owned());
     }
 
-    /// Right-click inside the studio resets a colour token.
-    pub fn studio_right_click(&mut self, x: f32, y: f32) -> bool {
-        let Some(studio) = self.studio.as_mut() else {
-            return false;
-        };
-        if studio.right_click(x, y, &mut self.theme) {
-            self.pal = theme_ui::resolve(&self.theme);
-            self.relayout();
-            true
-        } else {
-            false
-        }
-    }
-
     /// The file or folder under a point in the tree. Used by the right-click
     /// menu, which offers the same operations for both kinds of entry.
     pub fn entry_at(&self, x: f32, y: f32) -> Option<PathBuf> {
@@ -6958,7 +5627,7 @@ impl App {
             // Only a browsed folder is remembered; a single file reopens on
             // its own and must not turn into a tree root next launch.
             folder: self.tree_root.clone().filter(|root| root.is_dir()),
-            theme: self.theme_request.clone(),
+            light: self.appearance == Appearance::Light,
             sidebar_width: Some(self.theme.metrics.sidebar_width),
         }
     }
@@ -7089,6 +5758,20 @@ impl App {
         false
     }
 
+    /// Switch between the only two supported appearances, keeping runtime
+    /// zoom and the dragged sidebar width.
+    fn toggle_appearance(&mut self) {
+        self.appearance = self.appearance.toggled();
+        let mut theme = self.appearance.theme();
+        theme.fonts.size = self.theme.fonts.size;
+        theme.fonts.line_height = self.theme.fonts.line_height;
+        theme.metrics.sidebar_width = self.theme.metrics.sidebar_width;
+        self.theme = theme;
+        self.pal = view::palette::resolve(&self.theme);
+        self.relayout();
+        self.status = Some(format!("已切换到{}", self.appearance.label()));
+    }
+
     pub fn command(&mut self, command: Command, hwnd: HWND) -> bool {
         match command {
             Command::New => {
@@ -7128,10 +5811,7 @@ impl App {
             }
             Command::SaveAs => self.save_as(hwnd),
             Command::ExportHtml => self.export_html(hwnd),
-            Command::Settings => self.open_settings(),
-            Command::OpenStudio => self.open_theme_studio(),
-            Command::OpenThemeLab => self.open_theme_lab(),
-            Command::ToggleInspector => self.inspector.toggle(),
+            Command::ToggleAppearance => self.toggle_appearance(),
             Command::RefreshFiles => self.refresh_files(),
             Command::SortName => self.set_sort(SortMode::Name),
             Command::SortModified => self.set_sort(SortMode::Modified),
@@ -7233,7 +5913,7 @@ impl App {
                      Ctrl+A / C / X / V                全选、复制、剪切、粘贴\n\
                      Ctrl+M / Ctrl+Shift+M             源码与投影切换、阅读宽度\n\
                      Ctrl++ / Ctrl+- / Ctrl+0          放大、缩小、重置缩放\n\
-                     Ctrl+,                            设置\n\
+                     Ctrl+Shift+L                       切换暗黑、明亮外观\n\
                      F2                                重命名\n\
                      Ctrl+Enter / Ctrl+Shift+Enter     新增、删除表格行或列表项\n\
                      Ctrl+Home / Ctrl+End              文档开头、结尾",
@@ -7258,41 +5938,7 @@ fn double_click_interval() -> Duration {
     Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
 }
 
-/// Held Control key, used to ignore the backspace that Ctrl+H generates.
-/// Launch `--theme-studio` in a second instance of this executable.
-fn spawn_theme_studio(theme_request: &Option<String>) -> bool {
-    use std::os::windows::process::CommandExt;
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let mut command = std::process::Command::new(exe);
-    command.arg("--theme-studio");
-    if let Some(request) = theme_request {
-        command.arg("--theme").arg(request);
-    }
-    // Never flash a console window beside the editor.
-    command.creation_flags(0x0800_0000);
-    command.spawn().is_ok()
-}
-
-/// The badge tint for a porcelain status letter.
-fn git_badge(code: char, pal: Palette) -> theme::Color {
-    match code {
-        '?' => pal.tree_muted,
-        'A' => pal.link,
-        'D' => pal.close_hover,
-        'R' => pal.code_keyword,
-        'U' => pal.quote_bar,
-        _ => pal.status_accent,
-    }
-}
-
-fn settings_section(g: &mut Gfx, pal: Palette, x: f32, y: f32, w: f32, label: &str) -> f32 {
-    g.text(label, 10.0, pal.subtle, x, y + 4.0, w, 14.0, true, true);
-    y + 24.0
-}
-
-fn settings_action(
+fn confirm_action(
     g: &mut Gfx,
     pal: Palette,
     rect: Rect,
@@ -7323,140 +5969,16 @@ fn settings_action(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn settings_font_row(
-    g: &mut Gfx,
-    pal: Palette,
-    x: f32,
-    y: f32,
-    w: f32,
-    label: &str,
-    value: Option<&str>,
-    hovered: bool,
-) -> f32 {
-    let row = Rect::new(x, y, w, 34.0);
-    if hovered {
-        g.round_fill(row.x, row.y, row.w, row.h, 6.0, pal.hover);
+/// The badge tint for a porcelain status letter.
+fn git_badge(code: char, pal: Palette) -> Color {
+    match code {
+        '?' => pal.tree_muted,
+        'A' => pal.link,
+        'D' => pal.close_hover,
+        'R' => pal.code_keyword,
+        'U' => pal.quote_bar,
+        _ => pal.status_accent,
     }
-    g.text(
-        label,
-        11.5,
-        pal.text,
-        x + 6.0,
-        y + 9.0,
-        110.0,
-        17.0,
-        true,
-        false,
-    );
-    g.text(
-        value.unwrap_or("（系统默认）"),
-        10.5,
-        pal.muted,
-        x + 124.0,
-        y + 10.0,
-        (w - 230.0).max(20.0),
-        16.0,
-        true,
-        false,
-    );
-    let button = Rect::new(x + w - 88.0, y + 6.0, 82.0, 22.0);
-    settings_action(g, pal, button, "选择…", hovered, false);
-    y + 34.0
-}
-
-#[allow(clippy::too_many_arguments)]
-fn settings_stepper(
-    g: &mut Gfx,
-    pal: Palette,
-    x: f32,
-    y: f32,
-    w: f32,
-    label: &str,
-    value: &str,
-    hovered: bool,
-) -> f32 {
-    g.text(
-        label,
-        11.5,
-        pal.text,
-        x + 6.0,
-        y + 9.0,
-        (w - 130.0).max(20.0),
-        17.0,
-        false,
-        false,
-    );
-    let minus = Rect::new(x + w - 98.0, y + 5.0, 26.0, 24.0);
-    let plus = Rect::new(x + w - 30.0, y + 5.0, 26.0, 24.0);
-    for (rect, glyph) in [(minus, "−"), (plus, "+")] {
-        g.round_fill(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            4.0,
-            if hovered { pal.hover } else { pal.pressed },
-        );
-        g.text(
-            glyph,
-            13.0,
-            pal.muted,
-            rect.x + 9.0,
-            rect.y + 2.0,
-            14.0,
-            18.0,
-            true,
-            false,
-        );
-    }
-    let width = g.measure(value, 10.5, true, false);
-    g.text(
-        value,
-        10.5,
-        pal.muted,
-        x + w - 66.0 + (30.0 - width) / 2.0,
-        y + 10.0,
-        width + 4.0,
-        16.0,
-        true,
-        false,
-    );
-    y + 34.0
-}
-
-fn settings_info(
-    g: &mut Gfx,
-    pal: Palette,
-    x: f32,
-    y: f32,
-    w: f32,
-    label: &str,
-    value: &str,
-) -> f32 {
-    g.text(
-        label,
-        9.5,
-        pal.muted,
-        x + 6.0,
-        y + 3.0,
-        w,
-        14.0,
-        true,
-        false,
-    );
-    g.text(
-        value,
-        10.5,
-        pal.text,
-        x + 6.0,
-        y + 18.0,
-        w - 12.0,
-        16.0,
-        true,
-        false,
-    );
-    y + 42.0
 }
 
 /// The wrap budget for a text column of `width` DIPs at the given body size.
@@ -7477,7 +5999,39 @@ mod tests {
     use super::*;
 
     fn app() -> App {
-        App::new(Document::default(), theme::LoadedTheme::builtin().theme)
+        App::new(Document::default(), Appearance::Dark)
+    }
+
+    #[test]
+    fn appearance_toggle_switches_palette_and_keeps_runtime_layout() {
+        let mut app = app();
+        app.zoom(3.0);
+        app.set_sidebar_width(320.0);
+        let dark_bg = app.pal.editor_bg;
+        let zoomed_size = app.theme.fonts.size;
+        let hwnd = HWND(std::ptr::null_mut());
+
+        assert_eq!(
+            app.key(VK_L.0, true, true, false, hwnd),
+            Some(Command::ToggleAppearance)
+        );
+
+        app.command(Command::ToggleAppearance, hwnd);
+
+        assert_eq!(app.appearance, Appearance::Light);
+        assert_ne!(app.pal.editor_bg, dark_bg);
+        assert_eq!(app.pal.editor_bg, Theme::light().colors.editor.background);
+        assert_eq!(app.theme.fonts.size, zoomed_size);
+        assert_eq!(app.theme.metrics.sidebar_width, 320.0);
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.contains("明亮"))
+        );
+
+        app.toggle_appearance();
+        assert_eq!(app.appearance, Appearance::Dark);
+        assert_eq!(app.pal.editor_bg, dark_bg);
     }
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -7522,7 +6076,7 @@ mod tests {
         let original = dir.join("note.md");
         std::fs::write(&original, "# note").expect("seed document");
         let doc = Document::open(&original).expect("open document");
-        let mut app = App::new(doc, theme::LoadedTheme::builtin().theme);
+        let mut app = App::new(doc, Appearance::Dark);
 
         app.new_document(HWND(std::ptr::null_mut()));
 
@@ -7539,7 +6093,7 @@ mod tests {
         let original = dir.join("note.md");
         std::fs::write(&original, "# note").expect("seed document");
         let doc = Document::open(&original).expect("open document");
-        let mut app = App::new(doc, theme::LoadedTheme::builtin().theme);
+        let mut app = App::new(doc, Appearance::Dark);
         app.focus_editor();
         app.edit("!", EditKind::Insert);
         let hwnd = HWND(std::ptr::null_mut());
@@ -7568,7 +6122,7 @@ mod tests {
         let old_file = old_folder.join("note.md");
         std::fs::write(&old_file, "# note").expect("seed document");
         let doc = Document::open(&old_file).expect("open document");
-        let mut app = App::new(doc, theme::LoadedTheme::builtin().theme);
+        let mut app = App::new(doc, Appearance::Dark);
         app.open_folder(dir.clone());
 
         app.rename_path(old_folder.clone());
@@ -7645,10 +6199,7 @@ mod tests {
 
     #[test]
     fn find_fields_replace_the_seeded_selection_and_support_tab_and_replace() {
-        let mut app = App::new(
-            Document::from_text("alpha x alpha"),
-            theme::LoadedTheme::builtin().theme,
-        );
+        let mut app = App::new(Document::from_text("alpha x alpha"), Appearance::Dark);
         app.doc.set_selection(Selection::new(0, 5));
         app.open_find(false);
         let find = app.find.as_ref().expect("find bar");
@@ -7680,10 +6231,7 @@ mod tests {
 
     #[test]
     fn find_enter_and_shift_enter_follow_the_documented_actions() {
-        let mut app = App::new(
-            Document::from_text("x x x"),
-            theme::LoadedTheme::builtin().theme,
-        );
+        let mut app = App::new(Document::from_text("x x x"), Appearance::Dark);
         app.open_find(false);
         app.on_char('x');
         assert_eq!(app.find.as_ref().expect("find bar").current, 0);
@@ -7717,10 +6265,7 @@ mod tests {
         app.edit(" ", EditKind::Insert);
         assert_eq!(app.lines[0].text, "abc ", "trailing space");
 
-        let mut app = App::new(
-            Document::from_text("- abc"),
-            theme::LoadedTheme::builtin().theme,
-        );
+        let mut app = App::new(Document::from_text("- abc"), Appearance::Dark);
         app.focus_editor();
         app.doc.set_selection(Selection::caret(5));
         app.ensure_lines();
@@ -7795,10 +6340,7 @@ mod tests {
         std::fs::write(&file, png).expect("seed download");
 
         let source = format!("<img src='{url}' />");
-        let mut app = App::new(
-            Document::from_text(&source),
-            theme::LoadedTheme::builtin().theme,
-        );
+        let mut app = App::new(Document::from_text(&source), Appearance::Dark);
         app.focus_editor();
         app.doc.set_selection(Selection::caret(source.len()));
         app.ensure_lines();
@@ -7880,10 +6422,7 @@ mod tests {
 
     #[test]
     fn typing_into_a_two_line_empty_fence_adds_a_content_line() {
-        let mut app = App::new(
-            Document::from_text("```rust\n```\n"),
-            theme::LoadedTheme::builtin().theme,
-        );
+        let mut app = App::new(Document::from_text("```rust\n```\n"), Appearance::Dark);
         app.doc.set_selection(Selection::caret(8));
         app.edit("hello", EditKind::Insert);
         assert_eq!(app.doc.text(), "```rust\nhello\n```\n");
@@ -7894,7 +6433,7 @@ mod tests {
     fn leaving_an_unclosed_fence_commits_a_closer() {
         let mut app = App::new(
             Document::from_text("```\n```rust\nfn x() {}\n```\n"),
-            theme::LoadedTheme::builtin().theme,
+            Appearance::Dark,
         );
         app.doc.set_typing_line(Some(0));
         app.doc.set_selection(Selection::caret(10));
@@ -7958,7 +6497,7 @@ mod tests {
 
     #[test]
     fn reading_width_centres_a_narrow_column() {
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = Theme::default();
         // `measure: false` is the default reading column, `true` the wide one.
         let narrow = Layout::compute(1200.0, 800.0, 248.0, 0.0, &theme.metrics, false);
         let wide = Layout::compute(1200.0, 800.0, 248.0, 0.0, &theme.metrics, true);
@@ -7973,16 +6512,16 @@ mod tests {
 
     #[test]
     fn the_filter_keeps_only_matching_rows() {
-        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
         let mut app = app();
         app.open_folder(docs);
         assert!(app.tree.len() >= 2);
 
-        app.filter = TextField::new("arch");
+        app.filter = TextField::new("tour");
         app.sync_filter();
         assert_eq!(app.tree_visible.len(), 1);
         let kept = &app.tree[app.tree_visible[0]];
-        assert_eq!(kept.name, "ARCHITECTURE.md");
+        assert_eq!(kept.name, "tour.md");
 
         app.filter = TextField::new("no-such-document");
         app.sync_filter();
@@ -7996,7 +6535,7 @@ mod tests {
 
     #[test]
     fn the_tree_cursor_walks_the_visible_rows() {
-        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
         let mut app = app();
         app.open_folder(docs);
         let visible = app.tree_visible.clone();

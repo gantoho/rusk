@@ -48,7 +48,7 @@ pub struct Layout {
     pub close: Rect,
     /// The find/replace strip at the top of the editor. Zero-height when hidden.
     pub find: Rect,
-    pub menus: [(&'static str, Rect); 6],
+    pub menus: [(&'static str, Rect); 5],
     /// The Outline, Files and Git tabs at the top of the sidebar.
     pub tabs: [Rect; 3],
 }
@@ -59,7 +59,7 @@ impl Layout {
         h: f32,
         sidebar: f32,
         find_h: f32,
-        metrics: &theme::Metrics,
+        metrics: &view::theme::Metrics,
         measure: bool,
     ) -> Self {
         let menu = Rect::new(0.0, 0.0, w, TITLE_H);

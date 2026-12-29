@@ -17,16 +17,16 @@ pub struct Session {
     /// The folder shown in the sidebar.
     #[serde(default)]
     pub folder: Option<PathBuf>,
-    /// The theme that was selected, as a name or a path.
+    /// Whether the light appearance was selected. Dark is the default.
     #[serde(default)]
-    pub theme: Option<String>,
+    pub light: bool,
     /// The sidebar width the user last dragged to.
     #[serde(default)]
     pub sidebar_width: Option<f32>,
 }
 
 impl Session {
-    /// The per-user session file, under the same config root as the themes.
+    /// The per-user session file, under the Windows roaming config root.
     pub fn path() -> Option<PathBuf> {
         config_dir().map(|dir| dir.join("session.json"))
     }
@@ -90,7 +90,7 @@ mod tests {
         let session = Session {
             file: Some(PathBuf::from("docs/note.md")),
             folder: Some(PathBuf::from("docs")),
-            theme: Some("builtin:light".to_owned()),
+            light: true,
             sidebar_width: Some(280.0),
         };
 
@@ -105,7 +105,7 @@ mod tests {
         let mut session = Session {
             file: Some(PathBuf::from("rusk-missing-file-for-tests")),
             folder: Some(PathBuf::from("rusk-missing-folder-for-tests")),
-            theme: Some("builtin:dark".to_owned()),
+            light: false,
             sidebar_width: None,
         };
 

@@ -13,6 +13,7 @@ use view::TextMeasure;
 use view::geometry::Face;
 use view::paint::{Editor, Frame, Rect, Shape};
 use view::render::{NoImages, Wrap, build, rows};
+use view::theme::{Color, Theme};
 
 const SOURCE: &str = "# Title\n\nA paragraph with **bold**, `code` and a [link](https://example.com).\n\n\
 > quoted\n\n- [x] done\n- [ ] todo\n\n```rust\nfn main() {}\n```\n\n\
@@ -56,7 +57,7 @@ impl TextMeasure for Mono {
 fn frame(caret: usize) -> Frame {
     let mut doc = Document::from_text(SOURCE);
     doc.set_selection(Selection::caret(caret));
-    let theme = theme::LoadedTheme::builtin().theme;
+    let theme = Theme::default();
     let rendered = build(&mut doc, &theme, &NoImages);
     let rows = rows(
         &rendered.lines,
@@ -204,7 +205,7 @@ fn rect_of(rect: Rect) -> String {
     )
 }
 
-fn color_of(color: theme::Color) -> String {
+fn color_of(color: Color) -> String {
     let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!(
         "#{:02x}{:02x}{:02x}{:02x}",

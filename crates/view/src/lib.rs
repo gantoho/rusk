@@ -28,6 +28,7 @@ pub mod render;
 pub mod scroll;
 pub mod session;
 pub mod text_field;
+pub mod theme;
 
 pub use edit::{Inline, Intent, Motion, NodeCommand, Outcome};
 pub use geometry::{TextMeasure, caret_point, cell_columns, font_for, line_x, source_at};
@@ -40,3 +41,4 @@ pub use render::{
 };
 pub use scroll::Scrollbar;
 pub use text_field::TextField;
+pub use theme::{Appearance, Color, Theme};

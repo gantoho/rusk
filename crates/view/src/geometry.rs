@@ -673,7 +673,7 @@ mod tests {
             doc.insert_text("abc ", EditKind::Insert);
             doc.set_mode(mode);
             doc.set_selection(core::Selection::caret(4));
-            let theme = theme::LoadedTheme::builtin().theme;
+            let theme = crate::theme::Theme::default();
             let rendered = build(&mut doc, &theme, &NoImages);
             let line = &rendered.lines[0];
             let lay = crate::render::rows(&rendered.lines, crate::render::Wrap::none());
@@ -699,7 +699,7 @@ mod tests {
         let mut doc = Document::default();
         doc.insert_text("éé", EditKind::Insert);
         doc.set_mode(ViewMode::Source);
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         let line = &rendered.lines[0];
         let at = column_at(

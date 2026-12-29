@@ -18,7 +18,7 @@ use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use crate::images;
-use theme::Color;
+use view::theme::{Color, Theme};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -320,7 +320,7 @@ pub struct Gfx {
 }
 
 impl Gfx {
-    pub fn new(hwnd: HWND, theme: &theme::Theme) -> Result<Self> {
+    pub fn new(hwnd: HWND, theme: &Theme) -> Result<Self> {
         let d2d: ID2D1Factory =
             unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
@@ -365,7 +365,7 @@ impl Gfx {
     ///
     /// The formats cache is keyed by size/weight/slant only, so a family swap
     /// on its own would keep rendering the old font until the process restarts.
-    pub fn sync_theme(&mut self, theme: &theme::Theme) {
+    pub fn sync_theme(&mut self, theme: &Theme) {
         let mono = theme.fonts.mono_family.as_deref().map_or_else(
             || DEFAULT_MONO.to_owned(),
             |list| family(list, DEFAULT_MONO),

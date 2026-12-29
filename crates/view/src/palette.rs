@@ -1,10 +1,10 @@
 //! The resolved palette every shell draws the editor with.
 //!
-//! This is a pure projection of [`theme::Theme`] onto the semantic colours the
+//! This is a pure projection of [`crate::theme::Theme`] onto the semantic colours the
 //! editing surface needs. It is deliberately here rather than in a shell: the
 //! meaning of "selection" or "code comment" must not change with the UI toolkit.
 
-use theme::{Color, Theme};
+use crate::theme::{Color, Theme};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -104,19 +104,7 @@ pub struct Palette {
 pub fn resolve(theme: &Theme) -> Palette {
     let shell = theme.colors.shell;
     let editor = theme.colors.editor;
-    let sidebar = theme
-        .colors
-        .regions
-        .sidebar
-        .background
-        .unwrap_or(shell.sidebar_bg);
-    let tree = &theme.colors.regions.tree;
-    let tree_bg = tree.background.unwrap_or(sidebar);
-    // Every region token falls back exactly like the reference shell resolves it.
-    let status = &theme.colors.regions.status_bar;
-    let tabs = &theme.colors.regions.tabs;
-    let input = &theme.colors.regions.input;
-    let button = &theme.colors.regions.button;
+    let sidebar = shell.sidebar_bg;
     Palette {
         window_bg: shell.window_bg,
         titlebar_bg: shell.toolbar_bg,
@@ -178,32 +166,32 @@ pub fn resolve(theme: &Theme) -> Palette {
         code_number: editor.code_number,
         table_header_bg: editor.table_header_bg,
         table_rule: editor.table_rule,
-        tab_bg: tabs.background.unwrap_or(sidebar),
-        tab_text: tabs.text.unwrap_or(shell.subtle),
-        tab_active_text: tabs.active_text.unwrap_or(shell.text),
-        tab_active_bg: tabs.active_bg.unwrap_or(shell.current),
-        tab_hover_bg: tabs.hover_bg.unwrap_or(shell.hover),
-        tab_border: tabs.border.unwrap_or(shell.border),
-        tree_bg,
-        tree_text: tree.text.unwrap_or(shell.text),
-        tree_muted: tree.muted.unwrap_or(shell.muted),
-        tree_selected_bg: tree.selected_bg.unwrap_or(shell.current),
-        tree_selected_text: tree.selected_text.unwrap_or(shell.text),
-        tree_hover_bg: tree.hover_bg.unwrap_or(shell.hover),
-        status_text: status.text.unwrap_or(shell.text),
-        status_muted: status.muted.unwrap_or(shell.subtle),
-        status_accent: status.accent.unwrap_or(shell.accent),
-        status_border: status.border.unwrap_or(shell.border),
-        input_bg: input.background.unwrap_or(editor.card_bg),
-        input_text: input.text.unwrap_or(shell.text),
-        input_placeholder: input.placeholder.unwrap_or(shell.subtle),
-        input_border: input.border.unwrap_or(shell.border),
-        input_focus_border: input.focus_border.unwrap_or(shell.accent),
-        input_selection: input.selection.unwrap_or(editor.selection),
-        button_bg: button.background.unwrap_or(shell.hover),
-        button_text: button.text.unwrap_or(shell.text),
-        button_border: button.border.unwrap_or(shell.border),
-        button_hover_bg: button.hover_bg.unwrap_or(shell.pressed),
-        button_pressed_bg: button.pressed_bg.unwrap_or(shell.current),
+        tab_bg: sidebar,
+        tab_text: shell.subtle,
+        tab_active_text: shell.text,
+        tab_active_bg: shell.current,
+        tab_hover_bg: shell.hover,
+        tab_border: shell.border,
+        tree_bg: sidebar,
+        tree_text: shell.text,
+        tree_muted: shell.muted,
+        tree_selected_bg: shell.current,
+        tree_selected_text: shell.text,
+        tree_hover_bg: shell.hover,
+        status_text: shell.text,
+        status_muted: shell.subtle,
+        status_accent: shell.accent,
+        status_border: shell.border,
+        input_bg: editor.card_bg,
+        input_text: shell.text,
+        input_placeholder: shell.subtle,
+        input_border: shell.border,
+        input_focus_border: shell.accent,
+        input_selection: editor.selection,
+        button_bg: shell.hover,
+        button_text: shell.text,
+        button_border: shell.border,
+        button_hover_bg: shell.pressed,
+        button_pressed_bg: shell.current,
     }
 }

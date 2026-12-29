@@ -1,7 +1,7 @@
 //! Single-line text field model shared by the shell's inline editors.
 //!
 //! The editor surface is not the only place text is typed: the file filter,
-//! find/replace bar, Git commit box, inline rename and theme-studio fields all
+//! find/replace bar, Git commit box and inline rename fields all
 //! need the same caret, selection, deletion and clipboard rules. Keeping that
 //! model here makes those controls behave like text fields instead of
 //! append-only labels.

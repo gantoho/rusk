@@ -3,17 +3,15 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{COLORREF, HANDLE, HGLOBAL, HWND};
-use windows::Win32::Graphics::Gdi::LOGFONTW;
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::Dialogs::{
-    CC_FULLOPEN, CC_RGBINIT, CF_INITTOLOGFONTSTRUCT, CF_NOSCRIPTSEL, CF_SCREENFONTS, CHOOSECOLORW,
-    CHOOSEFONTW, ChooseColorW, ChooseFontW, GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST,
-    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
@@ -111,76 +109,6 @@ pub fn save_html_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
         w!("html"),
         suggested,
     )
-}
-
-/// Pick a theme file to write. The caller adds the extension when needed.
-pub fn save_theme_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
-    save_dialog_with(
-        hwnd,
-        w!("保存主题"),
-        "Rusk 主题 (*.toml)\0*.toml\0所有文件 (*.*)\0*.*\0\0",
-        w!("toml"),
-        suggested,
-    )
-}
-
-/// The classic colour picker, seeded with `current`.
-pub fn color_dialog(hwnd: HWND, current: theme::Color) -> Option<theme::Color> {
-    let mut custom = [COLORREF(0); 16];
-    let mut chooser: CHOOSECOLORW = unsafe { std::mem::zeroed() };
-    chooser.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
-    chooser.hwndOwner = hwnd;
-    chooser.rgbResult = COLORREF(
-        (current.b * 255.0).round() as u32
-            | (((current.g * 255.0).round() as u32) << 8)
-            | (((current.r * 255.0).round() as u32) << 16),
-    );
-    chooser.lpCustColors = custom.as_mut_ptr();
-    chooser.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if !unsafe { ChooseColorW(&mut chooser) }.as_bool() {
-        return None;
-    }
-    let value = chooser.rgbResult.0;
-    Some(theme::Color::rgba(
-        ((value >> 16) & 0xFF) as f32 / 255.0,
-        ((value >> 8) & 0xFF) as f32 / 255.0,
-        (value & 0xFF) as f32 / 255.0,
-        current.a,
-    ))
-}
-
-/// Pick a font family, seeded with `current`.
-pub fn font_dialog(hwnd: HWND, current: Option<&str>) -> Option<(String, f32)> {
-    let mut logfont: LOGFONTW = unsafe { std::mem::zeroed() };
-    logfont.lfHeight = -14;
-    if let Some(family) = current {
-        for (slot, unit) in logfont.lfFaceName.iter_mut().zip(family.encode_utf16()) {
-            *slot = unit;
-        }
-    }
-    let mut chooser: CHOOSEFONTW = unsafe { std::mem::zeroed() };
-    chooser.lStructSize = std::mem::size_of::<CHOOSEFONTW>() as u32;
-    chooser.hwndOwner = hwnd;
-    chooser.lpLogFont = &mut logfont;
-    chooser.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOSCRIPTSEL;
-    if !unsafe { ChooseFontW(&mut chooser) }.as_bool() {
-        return None;
-    }
-    let end = logfont
-        .lfFaceName
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(logfont.lfFaceName.len());
-    let family = String::from_utf16_lossy(&logfont.lfFaceName[..end])
-        .trim()
-        .to_owned();
-    if family.is_empty() {
-        None
-    } else {
-        // `iPointSize` is in tenths of a point.
-        let points = chooser.iPointSize as f32 / 10.0;
-        Some((family, points))
-    }
 }
 
 /// Pick a folder for the sidebar tree.

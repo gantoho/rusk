@@ -38,7 +38,7 @@ impl ImageSizing for NoImages {
     }
 }
 
-/// Colour classes for fenced code, mapped onto the theme's code tokens.
+/// Colour classes for fenced code, mapped onto the palette's code colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeTone {
     Comment,
@@ -395,7 +395,11 @@ impl Reveal {
 ///
 /// The result keeps **one display line per source line**; wrapping is a
 /// painting concern and is derived later by [`rows`].
-pub fn build(doc: &mut Document, theme: &theme::Theme, images: &dyn ImageSizing) -> Rendered {
+pub fn build(
+    doc: &mut Document,
+    theme: &crate::theme::Theme,
+    images: &dyn ImageSizing,
+) -> Rendered {
     let reveal = Reveal::At(doc.selection());
     build_with_reveal(doc, theme, images, reveal)
 }
@@ -408,7 +412,7 @@ pub fn build(doc: &mut Document, theme: &theme::Theme, images: &dyn ImageSizing)
 /// without any caret on screen.
 pub fn build_with_reveal(
     doc: &mut Document,
-    theme: &theme::Theme,
+    theme: &crate::theme::Theme,
     images: &dyn ImageSizing,
     reveal: Reveal,
 ) -> Rendered {
@@ -721,7 +725,7 @@ fn pair_reusable(
 fn diff_text(
     cache: &mut Cache,
     doc: &mut Document,
-    theme: &theme::Theme,
+    theme: &crate::theme::Theme,
     images: &dyn ImageSizing,
     lines: &mut Vec<Line>,
     visuals: &mut Vec<Visual>,
@@ -883,7 +887,7 @@ fn diff_text(
 pub fn update(
     cache: &mut Cache,
     doc: &mut Document,
-    theme: &theme::Theme,
+    theme: &crate::theme::Theme,
     images: &dyn ImageSizing,
     lines: &mut Vec<Line>,
     visuals: &mut Vec<Visual>,
@@ -911,7 +915,7 @@ pub fn update(
 pub fn update_with_reveal(
     cache: &mut Cache,
     doc: &mut Document,
-    theme: &theme::Theme,
+    theme: &crate::theme::Theme,
     images: &dyn ImageSizing,
     lines: &mut Vec<Line>,
     visuals: &mut Vec<Visual>,
@@ -1157,7 +1161,7 @@ fn source_lines(
     base: f32,
     line_height: f32,
     base_dir: Option<&Path>,
-    theme: &theme::Theme,
+    theme: &crate::theme::Theme,
     images: &dyn ImageSizing,
 ) -> Vec<Line> {
     let starts = line_starts(source);
@@ -1232,7 +1236,7 @@ fn projection_lines(
     base: f32,
     line_height: f32,
     base_dir: Option<&Path>,
-    theme: &theme::Theme,
+    theme: &crate::theme::Theme,
     images: &dyn ImageSizing,
 ) -> Rendered {
     let map = segment(source, parsed);
@@ -1302,7 +1306,7 @@ struct Assembler<'a> {
     base: f32,
     line_height: f32,
     base_dir: Option<&'a Path>,
-    theme: &'a theme::Theme,
+    theme: &'a crate::theme::Theme,
     images: &'a dyn ImageSizing,
 }
 
@@ -1966,7 +1970,7 @@ fn meta(
     base: f32,
     line_height: f32,
     base_dir: Option<&Path>,
-    _theme: &theme::Theme,
+    _theme: &crate::theme::Theme,
     raw: bool,
     active: Option<Selection>,
     images: &dyn ImageSizing,
@@ -3517,7 +3521,7 @@ mod tests {
         let mut doc = Document::default();
         doc.insert_text(text, EditKind::Insert);
         doc.set_selection(Selection::caret(caret));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         build(&mut doc, &theme, &NoImages)
     }
 
@@ -3528,7 +3532,7 @@ mod tests {
         visuals: &mut Vec<Visual>,
         cards: &mut Vec<usize>,
     ) {
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         update(cache, doc, &theme, &NoImages, lines, visuals, cards);
     }
 
@@ -3637,7 +3641,7 @@ mod tests {
         doc.insert_text(source, EditKind::Insert);
         // The caret on another block, so the tag is not revealed as source.
         doc.set_selection(Selection::caret(source.len()));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &RemoteSized);
 
         let line = &rendered.lines[0];
@@ -3662,7 +3666,7 @@ mod tests {
 
     #[test]
     fn an_image_keeps_its_picture_until_the_caret_edits_its_markup() {
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
 
         // Typed and left alone, the caret sits at the tag's end: show the
         // picture rather than echo the markup.
@@ -3719,7 +3723,7 @@ mod tests {
     #[test]
     fn incremental_update_matches_a_full_build() {
         let text = "# Title\n\npara with **bold** and [link](https://a.b)\n\n- item one\n- item two\n\n> quote\n\n```\ncode\n```\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n[id]: https://example.com\n\ntail\n";
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let mut doc = Document::default();
         doc.insert_text(text, EditKind::Insert);
         let mut cache = Cache::default();
@@ -3752,7 +3756,7 @@ mod tests {
 
     #[test]
     fn incremental_update_follows_edits() {
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let mut doc = Document::default();
         doc.insert_text("alpha **bold** omega\n\n# head\n", EditKind::Insert);
         doc.set_selection(Selection::caret(7));
@@ -3781,7 +3785,7 @@ mod tests {
     #[test]
     fn block_diff_matches_a_full_build_across_edits() {
         const RICH: &str = "# Title\n\nintro paragraph with **bold**, `code` and [a link](https://x.y).\n\n- one\n- two\n  - nested\n\n> quoted line\n>\n> second\n\n```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n\n![pic](a.png)\n\ntail paragraph\n\n[id]: https://example.com\n";
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let mut doc = Document::default();
         doc.insert_text(RICH, EditKind::Insert);
         let mut cache = Cache::default();
@@ -3872,7 +3876,7 @@ mod tests {
         let mut doc = Document::default();
         doc.insert_text("# Head\n\n```\ncode\n```\n", EditKind::Insert);
         doc.set_mode(ViewMode::Source);
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         assert!(rendered.visuals.is_empty());
     }
@@ -4048,7 +4052,7 @@ mod tests {
         let mut doc = Document::default();
         doc.insert_text("a **b** c", EditKind::Insert);
         doc.set_selection(Selection::caret(5));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let lines = build(&mut doc, &theme, &NoImages).lines;
         assert_eq!(lines[0].text, "a **b** c");
         doc.set_selection(Selection::caret(0));
@@ -4164,7 +4168,7 @@ mod tests {
         let mut doc = Document::default();
         doc.insert_text("```rust\nfn main() {}\n```\n", EditKind::Insert);
         doc.set_mode(ViewMode::Source);
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         assert!(rendered.lines.iter().all(|line| line.fence_lang.is_none()));
     }
@@ -4214,7 +4218,7 @@ mod tests {
         let mut doc = Document::default();
         doc.insert_text(text, EditKind::Insert);
         doc.set_selection(Selection::caret(caret));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         let layout = rows(
             &rendered.lines,

@@ -3,21 +3,15 @@
 //! Rusk's native shell: raw Win32 windowing plus Direct2D drawing.
 
 mod app;
-mod cli;
 mod clipboard_image;
 mod gfx;
 mod images;
-mod inspector;
 mod layout;
 mod menu;
 mod paint;
 mod platform;
 mod session;
-mod studio;
 mod text_input;
-mod theme_fields;
-mod theme_lab;
-mod theme_ui;
 
 /// The editor core lives in a GUI-free crate; the shell reaches it under the
 /// same `text` name it used before the split.
@@ -59,7 +53,6 @@ const MENU_FILE_RENAME: usize = 1007;
 const MENU_FILE_SAVE: usize = 1003;
 const MENU_FILE_SAVE_AS: usize = 1004;
 const MENU_FILE_EXIT: usize = 1005;
-const MENU_FILE_SETTINGS: usize = 1008;
 const MENU_EDIT_UNDO: usize = 1011;
 const MENU_EDIT_REDO: usize = 1012;
 const MENU_EDIT_CUT: usize = 1013;
@@ -81,8 +74,7 @@ const MENU_VIEW_SORT_NAME: usize = 1051;
 const MENU_VIEW_SORT_MODIFIED: usize = 1052;
 const MENU_VIEW_SORT_SIZE: usize = 1053;
 const MENU_VIEW_REFRESH: usize = 1054;
-const MENU_THEME_STUDIO: usize = 1042;
-const MENU_THEME_LAB: usize = 1043;
+const MENU_VIEW_APPEARANCE: usize = 1027;
 const MENU_HELP_SHORTCUTS: usize = 1032;
 const MENU_HELP_ABOUT: usize = 1031;
 
@@ -123,10 +115,6 @@ fn high(value: isize) -> i32 {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().map(String::as_str) == Some("theme") {
-        std::process::exit(cli::run(&argv[1..]));
-    }
-
     unsafe {
         // WIC needs an initialized apartment for the image previews.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -134,24 +122,12 @@ fn main() {
     }
 
     let mut file: Option<PathBuf> = None;
-    let mut theme_name: Option<String> = None;
-    let mut theme_dev: Option<String> = None;
-    let mut theme_studio = false;
-    let mut theme_lab = false;
-    let mut args = argv.into_iter();
-    while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--theme=") {
-            theme_name = Some(value.to_owned());
-        } else if arg == "--theme" {
-            theme_name = args.next();
-        } else if let Some(value) = arg.strip_prefix("--theme-dev=") {
-            theme_dev = Some(value.to_owned());
-        } else if arg == "--theme-dev" {
-            theme_dev = args.next();
-        } else if arg == "--theme-studio" {
-            theme_studio = true;
-        } else if arg == "--theme-lab" {
-            theme_lab = true;
+    let mut appearance: Option<view::Appearance> = None;
+    for arg in argv {
+        if arg == "--light" {
+            appearance = Some(view::Appearance::Light);
+        } else if arg == "--dark" {
+            appearance = Some(view::Appearance::Dark);
         } else if !arg.starts_with('-') && file.is_none() {
             file = Some(PathBuf::from(arg));
         }
@@ -162,28 +138,11 @@ fn main() {
         remembered = session::Session::load(&path);
         remembered.prune();
     }
-    // A remembered theme wins over the command line default, but `--theme-dev`
-    // names the theme it is inspecting and so wins over both.
-    let theme_request = theme_dev
-        .clone()
-        .or_else(|| remembered.theme.clone())
-        .or(theme_name);
-    let theme = theme::load(theme_request.as_deref(), None)
-        .map(|loaded| loaded.theme)
-        .unwrap_or_else(|_| theme::LoadedTheme::builtin().theme);
-
-    if theme_studio {
-        // The workbench gets a window of its own, the way the reference shell
-        // spawns `--theme-studio` as a separate process.
-        if let Err(error) = unsafe { run_studio(theme, theme_request) } {
-            platform::message(
-                HWND::default(),
-                "Rusk 主题工作台",
-                &format!("Rusk 主题工作台无法启动：{error}"),
-            );
-        }
-        return;
-    }
+    let appearance = appearance.unwrap_or(if remembered.light {
+        view::Appearance::Light
+    } else {
+        view::Appearance::Dark
+    });
 
     // The command line wins over the session: a bare directory opens the
     // folder in the sidebar rather than being read as a document, and any
@@ -198,28 +157,15 @@ fn main() {
         .and_then(|path| core::Document::open(path).ok())
         .unwrap_or_default();
 
-    if let Err(error) = unsafe {
-        run(
-            doc,
-            theme,
-            folder,
-            theme_request,
-            theme_dev.is_some(),
-            theme_lab,
-            remembered.sidebar_width,
-        )
-    } {
+    if let Err(error) = unsafe { run(doc, appearance, folder, remembered.sidebar_width) } {
         platform::message(HWND::default(), "Rusk", &format!("Rusk 无法启动：{error}"));
     }
 }
 
 unsafe fn run(
     doc: core::Document,
-    theme: theme::Theme,
+    appearance: view::Appearance,
     folder: Option<PathBuf>,
-    theme_request: Option<String>,
-    theme_dev: bool,
-    theme_lab: bool,
     sidebar_width: Option<f32>,
 ) -> windows::core::Result<()> {
     let module = unsafe { GetModuleHandleW(None)? };
@@ -240,20 +186,12 @@ unsafe fn run(
     };
     let _ = unsafe { RegisterClassW(&class) };
 
-    let mut app = App::new(doc, theme);
-    app.set_theme_request(theme_request);
+    let mut app = App::new(doc, appearance);
     if let Some(width) = sidebar_width {
         app.set_sidebar_width(width);
     }
     if let Some(folder) = folder {
         app.open_folder(folder);
-    }
-    if theme_dev {
-        app.open_studio_at_startup();
-        app.inspector.toggle();
-    }
-    if theme_lab {
-        app.open_theme_lab();
     }
     let state = Box::into_raw(Box::new(Window {
         hwnd: HWND::default(),
@@ -371,369 +309,6 @@ fn window_icon(instance: HINSTANCE) -> HICON {
     }
     .map(|handle| HICON(handle.0))
     .unwrap_or_default()
-}
-
-/// The Theme Studio in a window of its own: its own state, window procedure
-/// and paint loop, so the workbench never blocks the editor window.
-struct StudioWindow {
-    hwnd: HWND,
-    gfx: Option<gfx::Gfx>,
-    studio: studio::Studio,
-    theme: theme::Theme,
-    pal: theme_ui::Palette,
-}
-
-/// Run the Theme Studio as a standalone top-level window, the way the reference
-/// shell spawns `--theme-studio` as a separate process.
-unsafe fn run_studio(
-    theme: theme::Theme,
-    theme_request: Option<String>,
-) -> windows::core::Result<()> {
-    let module = unsafe { GetModuleHandleW(None)? };
-    let instance = HINSTANCE(module.0);
-    let class_name = w!("RuskStudioWindow");
-
-    let class = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(studio_wndproc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: instance,
-        hIcon: window_icon(instance),
-        hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
-        hbrBackground: Default::default(),
-        lpszMenuName: PCWSTR::null(),
-        lpszClassName: class_name,
-    };
-    let _ = unsafe { RegisterClassW(&class) };
-
-    let pal = theme_ui::resolve(&theme);
-    // A theme *file* pins the draft to that file; the project root, found
-    // from the working directory, answers "save to project".
-    let path = theme_request
-        .as_deref()
-        .filter(|request| PathBuf::from(request).is_file())
-        .map(PathBuf::from);
-    let root = std::env::current_dir()
-        .ok()
-        .and_then(|dir| theme::project_root(&dir));
-    let studio = studio::Studio::new(&theme, path, root);
-
-    let state = Box::into_raw(Box::new(StudioWindow {
-        hwnd: HWND::default(),
-        gfx: None,
-        studio,
-        theme,
-        pal,
-    }));
-
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_APPWINDOW,
-            class_name,
-            w!("Rusk 主题工作台"),
-            WS_OVERLAPPEDWINDOW,
-            0,
-            0,
-            1320,
-            900,
-            None,
-            None,
-            Some(instance),
-            Some(state as *const c_void),
-        )?
-    };
-    unsafe {
-        (*state).hwnd = hwnd;
-    }
-
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let scale = dpi as f32 / 96.0;
-    let width = (1320.0 * scale) as i32;
-    let height = (900.0 * scale) as i32;
-    let mut frame = RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-    let _ = unsafe {
-        AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW, dpi)
-    };
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let x = ((screen_w - width) / 2).max(0);
-    let y = ((screen_h - height) / 2).max(0);
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
-
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
-    }
-
-    let mut message = MSG::default();
-    while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-    Ok(())
-}
-
-/// A window position in client coordinates, converted to DIPs.
-fn studio_dip(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
-    let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
-    let scale = 96.0 / dpi;
-    (low(lparam.0) as f32 * scale, high(lparam.0) as f32 * scale)
-}
-
-/// Keep the native title bar in step with the draft's dirty state.
-fn sync_studio_title(state: &StudioWindow) {
-    let title = if state.studio.dirty(&state.theme) {
-        "Rusk 主题工作台 •"
-    } else {
-        "Rusk 主题工作台"
-    };
-    unsafe {
-        let _ = SetWindowTextW(state.hwnd, PCWSTR(wide(title).as_ptr()));
-    }
-}
-
-/// A studio action that left the workbench open: the palette may have to
-/// follow a saved theme, and the title always follows the draft.
-fn studio_refresh(state: &mut StudioWindow) {
-    state.pal = theme_ui::resolve(&state.theme);
-    sync_studio_title(state);
-}
-
-fn paint_studio(state: &mut StudioWindow) {
-    let mut paintstruct = PAINTSTRUCT::default();
-    unsafe {
-        let _ = BeginPaint(state.hwnd, &mut paintstruct);
-    }
-    let mut client = RECT::default();
-    unsafe {
-        let _ = GetClientRect(state.hwnd, &mut client);
-    }
-    let dpi = unsafe { GetDpiForWindow(state.hwnd) } as f32;
-    let scale = 96.0 / dpi;
-    let w = client.right as f32 * scale;
-    let h = client.bottom as f32 * scale;
-
-    if state.gfx.is_none() {
-        let theme = state.theme.clone();
-        state.gfx = gfx::Gfx::new(state.hwnd, &theme).ok();
-    }
-    if let Some(g) = state.gfx.as_mut() {
-        g.resize(
-            state.hwnd,
-            client.right.max(1) as u32,
-            client.bottom.max(1) as u32,
-            dpi,
-        );
-        g.sync_theme(&state.theme);
-        if g.begin(state.hwnd) {
-            // The studio veils whatever sits behind it; on its own window the
-            // veil falls on the plain shell colour.
-            g.clear(state.pal.window_bg);
-            state.studio.draw(g, w, h, &state.theme, &state.pal);
-            g.end();
-        }
-    }
-    unsafe {
-        let _ = EndPaint(state.hwnd, &paintstruct);
-    }
-}
-
-unsafe extern "system" fn studio_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut StudioWindow;
-    if msg == WM_NCCREATE && !pointer.is_null() {
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
-        }
-        return LRESULT(1);
-    }
-    let state = unsafe { &mut *pointer };
-
-    match msg {
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            paint_studio(state);
-            LRESULT(0)
-        }
-        WM_SIZE => unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            LRESULT(0)
-        },
-        WM_DPICHANGED => {
-            let suggested = lparam.0 as *const RECT;
-            if !suggested.is_null() {
-                let rect = unsafe { *suggested };
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let (x, y) = studio_dip(hwnd, lparam);
-            if state.studio.update_hover(x, y) {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            let (x, y) = studio_dip(hwnd, lparam);
-            unsafe {
-                SetCapture(hwnd);
-            }
-            let action = state.studio.mouse_down(x, y, &mut state.theme, hwnd);
-            match action {
-                studio::Action::None => {}
-                studio::Action::Close => {
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                    return LRESULT(0);
-                }
-                studio::Action::Changed | studio::Action::Saved(_) => studio_refresh(state),
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => unsafe {
-            let _ = ReleaseCapture();
-            LRESULT(0)
-        },
-        WM_RBUTTONUP => {
-            let (x, y) = studio_dip(hwnd, lparam);
-            if state.studio.right_click(x, y, &mut state.theme) {
-                studio_refresh(state);
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEWHEEL => {
-            let mut point = POINT {
-                x: low(lparam.0),
-                y: high(lparam.0),
-            };
-            let _ = unsafe { ScreenToClient(hwnd, &mut point) };
-            let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
-            let scale = 96.0 / dpi;
-            let x = point.x as f32 * scale;
-            let y = point.y as f32 * scale;
-            let delta = ((wparam.0 >> 16) & 0xffff) as i16;
-            let notches = f32::from(delta) / 120.0;
-            state.studio.wheel(x, y, notches);
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_SETCURSOR => {
-            if (lparam.0 as u16) as u32 == HTCLIENT {
-                let (x, y) = studio_dip(hwnd, lparam);
-                let id = if state.studio.over_field(x, y) {
-                    IDC_IBEAM
-                } else {
-                    IDC_ARROW
-                };
-                if let Ok(cursor) = unsafe { LoadCursorW(None, id) } {
-                    unsafe {
-                        SetCursor(Some(cursor));
-                    }
-                    return LRESULT(1);
-                }
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
-            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-            // Alt with no chord belongs to the window menu, not the studio.
-            if (lparam.0 & (1 << 29)) != 0 && !ctrl {
-                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-            }
-            let vk = wparam.0 as u16;
-            let action = state.studio.key(vk, ctrl, shift, &mut state.theme);
-            match action {
-                studio::Action::None => {}
-                studio::Action::Close => {
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                    return LRESULT(0);
-                }
-                studio::Action::Changed | studio::Action::Saved(_) => studio_refresh(state),
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_CHAR => {
-            // The editor shell merges surrogate pairs before this point; the
-            // studio only edits names and search terms, so a lone half is
-            // dropped rather than tracked.
-            if let Some(c) = char::from_u32(wparam.0 as u32) {
-                state.studio.on_char(c);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe {
-                PostQuitMessage(0);
-            }
-            LRESULT(0)
-        }
-        WM_NCDESTROY => {
-            if !pointer.is_null() {
-                unsafe {
-                    drop(Box::from_raw(pointer));
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                }
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
 }
 
 fn sync_title(state: &Window) {
@@ -1095,21 +670,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             complete_composition(hwnd);
             state.app.clear_composition();
             let l = state.app.layout();
-            if state.app.settings_open() {
-                let Window { app, gfx, .. } = state;
-                if let Some(g) = gfx.as_mut() {
-                    app.mouse_down(g, x, y, shift, ctrl, hwnd);
-                }
-                if state.app.input_focus() != focus_before {
-                    cancel_composition(hwnd);
-                    state.app.clear_composition();
-                }
-                sync_ime(state);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                return LRESULT(0);
-            }
             state.pressed = if l.close.contains(x, y) {
                 Some(Pressed::Close)
             } else if l.maximize.contains(x, y) {
@@ -1145,12 +705,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_RBUTTONUP => {
             let (x, y) = dip(state, lparam);
-            if state.app.studio_right_click(x, y) {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                return LRESULT(0);
-            }
             // The tree's menu is the app's own card so it follows the theme.
             // It takes the keyboard from the editor, so any half-typed IME
             // composition is cancelled rather than committed later.
@@ -1197,10 +751,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
 
-            if state.app.settings_open() {
-                state.app.mouse_up();
-                return LRESULT(0);
-            }
             state.app.mouse_up();
             LRESULT(0)
         }
@@ -1245,9 +795,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if (lparam.0 as u16) as u32 == HTCLIENT {
                 let l = state.app.layout();
                 let (x, y) = state.pointer;
-                let id = if state.app.settings_open() {
-                    IDC_ARROW
-                } else if state.app.sidebar_edge_at(x, y) {
+                let id = if state.app.sidebar_edge_at(x, y) {
                     IDC_SIZEWE
                 } else if state.app.over_link(x, y) {
                     IDC_HAND
@@ -1386,12 +934,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // 530 ms per half-cycle gives the reference widget's 1.06 s caret
                 // blink (`subsec_millis() % 1060 < 530`), not a flat second.
                 SetTimer(Some(hwnd), 1, 530, None);
-                SetTimer(
-                    Some(hwnd),
-                    2,
-                    theme_lab::POLL_INTERVAL.as_millis() as u32,
-                    None,
-                );
             }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1404,7 +946,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             cancel_composition(hwnd);
             unsafe {
                 let _ = KillTimer(Some(hwnd), 1);
-                let _ = KillTimer(Some(hwnd), 2);
             }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1412,15 +953,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == 1 {
-                let blonk = state.app.blink();
-                let themed = state.app.poll_theme();
-                if blonk || themed {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                }
-            } else if wparam.0 == 2 && state.app.poll_lab() {
+            if wparam.0 == 1 && state.app.blink() {
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -1519,8 +1052,8 @@ fn paint(state: &mut Window) {
             client.bottom.max(1) as u32,
             dpi,
         );
-        // A theme edit can swap the font families between frames; adopt them
-        // before any cached face or cell metric is read this frame.
+        // Adopt the current appearance's font families before reading any
+        // cached face or cell metric this frame.
         g.sync_theme(&state.app.theme);
         if g.begin(state.hwnd) {
             state.app.zoomed = unsafe { IsZoomed(state.hwnd) }.as_bool();
@@ -1542,9 +1075,7 @@ fn command_for(id: usize) -> Option<Command> {
         MENU_FILE_SAVE => Some(Command::Save),
         MENU_FILE_SAVE_AS => Some(Command::SaveAs),
         MENU_FILE_EXIT => Some(Command::Quit),
-        MENU_FILE_SETTINGS => Some(Command::Settings),
-        MENU_THEME_STUDIO => Some(Command::OpenStudio),
-        MENU_THEME_LAB => Some(Command::OpenThemeLab),
+        MENU_VIEW_APPEARANCE => Some(Command::ToggleAppearance),
         MENU_VIEW_SORT_NAME => Some(Command::SortName),
         MENU_VIEW_SORT_MODIFIED => Some(Command::SortModified),
         MENU_VIEW_SORT_SIZE => Some(Command::SortSize),

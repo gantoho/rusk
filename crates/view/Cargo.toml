@@ -9,5 +9,4 @@ repository.workspace = true
 
 [dependencies]
 core.workspace = true
-theme.workspace = true
 unicode-linebreak = "0.1"

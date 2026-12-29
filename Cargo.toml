@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "crates/core",
-    "crates/theme",
     "crates/view",
     "crates/workbench",
     "crates/native",
@@ -17,7 +16,6 @@ repository = "https://github.com/gantoho/rusk"
 
 [workspace.dependencies]
 core = { path = "crates/core" }
-theme = { path = "crates/theme" }
 view = { path = "crates/view" }
 workbench = { path = "crates/workbench" }
 

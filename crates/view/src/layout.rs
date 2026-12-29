@@ -17,7 +17,7 @@ pub const MEASURE_WIDE: f32 = 1100.0;
 /// The padding grows until the measure fits, then holds the column at the
 /// measure in the middle, like the reference shell.
 #[must_use]
-pub fn column(editor: Rect, find_h: f32, metrics: &theme::Metrics, wide: bool) -> Rect {
+pub fn column(editor: Rect, find_h: f32, metrics: &crate::theme::Metrics, wide: bool) -> Rect {
     let base = metrics.content_padding_x;
     let gutter = metrics.scrollbar_gutter;
     let target = if wide { MEASURE_WIDE } else { MEASURE };
@@ -41,8 +41,8 @@ pub fn column(editor: Rect, find_h: f32, metrics: &theme::Metrics, wide: bool) -
 mod tests {
     use super::*;
 
-    fn metrics() -> theme::Metrics {
-        theme::LoadedTheme::builtin().theme.metrics
+    fn metrics() -> crate::theme::Metrics {
+        crate::theme::Theme::default().metrics
     }
 
     #[test]

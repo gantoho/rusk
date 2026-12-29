@@ -5,7 +5,7 @@
 //! model; instead every supported language is described by a small scanner
 //! configuration: comment markers, string delimiters and a keyword list. The
 //! scanner is line-based and reports byte ranges with a [`Kind`], which the
-//! editor maps onto the `editor.code_*` theme tokens.
+//! editor maps onto the fixed `editor.code_*` colours.
 
 use std::ops::Range;
 

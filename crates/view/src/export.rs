@@ -4,8 +4,8 @@
 //! export wraps the canonical Markdown in the current theme's editor palette
 //! and typography so a saved page still looks like the document being edited.
 
+use crate::theme::{Color, Theme};
 use core::markdown::{InlineMarker, MarkerKind, parse};
-use theme::{Color, Theme};
 
 /// Render `source` as a complete UTF-8 HTML document styled with `theme`.
 #[must_use]
@@ -240,7 +240,7 @@ mod tests {
     use super::*;
 
     fn theme() -> Theme {
-        theme::LoadedTheme::builtin().theme
+        crate::theme::Theme::default()
     }
 
     #[test]

@@ -393,7 +393,7 @@ mod tests {
         let mut doc = Document::default();
         doc.insert_text(text, EditKind::Insert);
         doc.set_selection(Selection::caret(caret));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         let rows = rows(
             &rendered.lines,
@@ -481,7 +481,7 @@ mod tests {
         let mut doc = Document::default();
         doc.insert_text(text, EditKind::Insert);
         doc.set_selection(Selection::caret(0));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         let table = rows(
             &rendered.lines,

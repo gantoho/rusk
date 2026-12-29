@@ -57,14 +57,14 @@ pub enum Shape {
     Fill {
         rect: Rect,
         radius: f32,
-        color: theme::Color,
+        color: crate::theme::Color,
     },
     /// A hairline border around a rounded rectangle.
     Stroke {
         rect: Rect,
         radius: f32,
         width: f32,
-        color: theme::Color,
+        color: crate::theme::Color,
     },
     /// A straight segment.
     Line {
@@ -73,7 +73,7 @@ pub enum Shape {
         x2: f32,
         y2: f32,
         width: f32,
-        color: theme::Color,
+        color: crate::theme::Color,
     },
     /// Text drawn inside `rect`; `max_w` bounds layout, `h` bounds the face box.
     Text {
@@ -83,7 +83,7 @@ pub enum Shape {
         bold: bool,
         italic: bool,
         face: Face,
-        color: theme::Color,
+        color: crate::theme::Color,
     },
     /// A decoded image drawn into `rect`.
     Image { path: PathBuf, rect: Rect },
@@ -1068,7 +1068,7 @@ fn fill_card(
     y: f32,
     w: f32,
     h: f32,
-    bg: theme::Color,
+    bg: crate::theme::Color,
     palette: &Palette,
 ) {
     shapes.push(Shape::Fill {
@@ -1084,7 +1084,7 @@ fn fill_card(
     });
 }
 
-fn line_color(palette: &Palette, kind: Kind, level: Option<u8>) -> theme::Color {
+fn line_color(palette: &Palette, kind: Kind, level: Option<u8>) -> crate::theme::Color {
     match kind {
         Kind::Heading(_) => {
             let index = level.unwrap_or(1).clamp(1, 6) as usize - 1;
@@ -1103,9 +1103,9 @@ fn line_color(palette: &Palette, kind: Kind, level: Option<u8>) -> theme::Color 
 fn run_color(
     palette: &Palette,
     style: InlineStyle,
-    base: theme::Color,
+    base: crate::theme::Color,
     header: bool,
-) -> theme::Color {
+) -> crate::theme::Color {
     if style.syntax {
         palette.syntax
     } else if style.image {
@@ -1137,7 +1137,7 @@ fn run_color(
     }
 }
 
-fn code_color(palette: &Palette, tone: CodeTone) -> theme::Color {
+fn code_color(palette: &Palette, tone: CodeTone) -> crate::theme::Color {
     match tone {
         CodeTone::Comment => palette.code_comment,
         CodeTone::Keyword => palette.code_keyword,
@@ -1192,7 +1192,7 @@ mod tests {
                       | a | b |\n|---|---|\n| 1 | 2 |\n";
         let mut doc = Document::from_text(source);
         doc.set_selection(Selection::caret(0));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         let rows = rows(
             &rendered.lines,
@@ -1261,7 +1261,7 @@ mod tests {
     ) -> (Frame, crate::render::Rendered) {
         let mut doc = Document::from_text(source);
         doc.set_selection(Selection::caret(caret));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, images);
         let rows = rows(
             &rendered.lines,
@@ -1330,7 +1330,7 @@ mod tests {
     fn a_highlight_span_paints_its_background_under_the_text() {
         let source = "a ==b== c\n";
         let (frame, rendered) = image_frame(source, &NoImages);
-        let palette = crate::palette::resolve(&theme::LoadedTheme::builtin().theme);
+        let palette = crate::palette::resolve(&crate::theme::Theme::default());
         assert!(
             rendered.lines[0].runs.iter().any(|run| run.style.highlight),
             "the projected run carries the highlight style"
@@ -1408,7 +1408,7 @@ mod tests {
         let source = format!("![cap]({path})\n");
         let mut doc = Document::from_text(&source);
         doc.set_selection(Selection::caret(source.len()));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &FixedImages);
         let rows = rows(
             &rendered.lines,
@@ -1479,7 +1479,7 @@ mod tests {
     fn a_wrapped_row_restarts_its_columns_at_the_left_edge() {
         let mut doc = Document::from_text("alpha beta gamma delta epsilon\n");
         doc.set_selection(Selection::caret(0));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         // Twelve columns force the paragraph onto several visual rows.
         let rows = rows(
@@ -1521,7 +1521,7 @@ mod tests {
         let source = "alpha beta gamma\n";
         let mut doc = Document::from_text(source);
         doc.set_selection(Selection::new(0, 5));
-        let theme = theme::LoadedTheme::builtin().theme;
+        let theme = crate::theme::Theme::default();
         let rendered = build(&mut doc, &theme, &NoImages);
         let rows = rows(
             &rendered.lines,

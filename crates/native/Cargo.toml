@@ -13,12 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 core.workspace = true
-theme.workspace = true
 view.workspace = true
 workbench.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tiny_http = "0.12"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

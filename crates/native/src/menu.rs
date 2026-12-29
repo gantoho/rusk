@@ -14,10 +14,7 @@ pub enum Command {
     Save,
     SaveAs,
     ExportHtml,
-    Settings,
-    OpenStudio,
-    OpenThemeLab,
-    ToggleInspector,
+    ToggleAppearance,
     RefreshFiles,
     SortName,
     SortModified,
@@ -57,19 +54,11 @@ pub enum Menu {
     Edit,
     Format,
     View,
-    Theme,
     Help,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 6] = [
-        Menu::File,
-        Menu::Edit,
-        Menu::Format,
-        Menu::View,
-        Menu::Theme,
-        Menu::Help,
-    ];
+    pub const ALL: [Menu; 5] = [Menu::File, Menu::Edit, Menu::Format, Menu::View, Menu::Help];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -77,7 +66,6 @@ impl Menu {
             Menu::Edit => "编辑",
             Menu::Format => "格式",
             Menu::View => "视图",
-            Menu::Theme => "主题",
             Menu::Help => "帮助",
         }
     }
@@ -88,8 +76,7 @@ impl Menu {
             Menu::Edit => 1,
             Menu::Format => 2,
             Menu::View => 3,
-            Menu::Theme => 4,
-            Menu::Help => 5,
+            Menu::Help => 4,
         }
     }
 }
@@ -115,8 +102,6 @@ pub fn menu_rows(menu: Menu) -> &'static [MenuRow] {
             Cmd(Command::SaveAs),
             Cmd(Command::ExportHtml),
             Cmd(Command::Rename),
-            Sep,
-            Cmd(Command::Settings),
             Sep,
             Cmd(Command::Quit),
         ],
@@ -155,6 +140,7 @@ pub fn menu_rows(menu: Menu) -> &'static [MenuRow] {
             Cmd(Command::ToggleMode),
             Cmd(Command::ToggleSidebar),
             Cmd(Command::ToggleMeasure),
+            Cmd(Command::ToggleAppearance),
             Sep,
             Cmd(Command::ZoomIn),
             Cmd(Command::ZoomOut),
@@ -164,12 +150,6 @@ pub fn menu_rows(menu: Menu) -> &'static [MenuRow] {
             Cmd(Command::SortModified),
             Cmd(Command::SortSize),
             Cmd(Command::RefreshFiles),
-        ],
-        Menu::Theme => &[
-            Cmd(Command::OpenStudio),
-            Cmd(Command::OpenThemeLab),
-            Sep,
-            Cmd(Command::ToggleInspector),
         ],
         Menu::Help => &[Cmd(Command::Shortcuts), Cmd(Command::About)],
     }
@@ -185,10 +165,7 @@ pub fn command_meta(command: Command) -> (&'static str, &'static str) {
         Command::Save => ("保存", "Ctrl+S"),
         Command::SaveAs => ("另存为…", "Ctrl+Shift+S"),
         Command::ExportHtml => ("导出 HTML…", ""),
-        Command::Settings => ("设置…", "Ctrl+,"),
-        Command::OpenStudio => ("主题工作台…", ""),
-        Command::OpenThemeLab => ("主题实验室（浏览器）…", ""),
-        Command::ToggleInspector => ("主题检查器", ""),
+        Command::ToggleAppearance => ("切换暗黑 / 明亮主题", "Ctrl+Shift+L"),
         Command::RefreshFiles => ("刷新文件树", "F5"),
         Command::SortName => ("按名称排序", ""),
         Command::SortModified => ("按修改时间排序", ""),
